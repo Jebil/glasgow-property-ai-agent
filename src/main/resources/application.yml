@@ -44,6 +44,7 @@ property-agent:
     vision-model: gemma4:e4b
     ranking-model: gemma4:e4b
     embedding-model: nomic-embed-text
+    chat-num-ctx: 8192
     timeout-seconds: 90
     floorplan-max-dimension: 1280
     photo-max-dimension: 768

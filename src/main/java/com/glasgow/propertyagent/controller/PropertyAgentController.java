@@ -187,7 +187,9 @@ public class PropertyAgentController {
                             stationService.resolveNearestStation(e.getLatitude(), e.getLongitude(), e.getAddress());
                         StationProfile st = match.station();
                         if (!Objects.equals(e.getNearestStationName(), st.stationName())
-                                || Math.abs(e.getDistanceToStationMiles() - match.distanceToStationMiles()) > 0.05) {
+                                || Math.abs(e.getDistanceToStationMiles() - match.distanceToStationMiles()) > 0.05
+                                || e.isStationFreeParking() != st.freeParkAndRide()
+                                || !Objects.equals(e.getStationAccessibilityCategory(), st.accessibilityCategory())) {
                             e.setNearestStationName(st.stationName());
                             e.setDistanceToStationMiles(match.distanceToStationMiles());
                             e.setFastestTrainMins(st.fastestTrainToGlasgowCentralMins());

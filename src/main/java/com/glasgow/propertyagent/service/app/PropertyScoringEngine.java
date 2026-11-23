@@ -456,7 +456,12 @@ public class PropertyScoringEngine {
                     "Free Park & Ride at " + station.stationName() + " (" + station.parkAndRideSpaces() + " spaces)"
                 );
             }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has paid parking only");
+            if (station.parkAndRideSpaces() > 0) {
+                String fee = (station.parkingFeeSummary() != null && !station.parkingFeeSummary().isBlank())
+                    ? station.parkingFeeSummary() : "paid parking";
+                return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has paid station parking (" + fee + ")");
+            }
+            return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has no station car park (no free Park & Ride)");
         }
 
         if (STEP_FREE_PATTERN.matcher(ruleLower).find()) {

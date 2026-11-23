@@ -9,6 +9,8 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -33,14 +35,38 @@ public class StationCommuteService {
     private final Map<String, SubwayHub> subwayRegistry = new LinkedHashMap<>();
     private List<ScotRailStationConfig> scotrailStationConfigs = List.of();
     private List<SubwayHub> subwayHubList = List.of();
+    private List<PublicPaidCarPark> publicPaidCarParks = List.of();
 
     public record SubwayHub(
         String name,
         double lat,
         double lon,
         boolean hasParkAndRide,
-        int circleIndex // 0..14 around the 15-station SPT Subway loop (24 mins full circle, ~1.6 mins/station)
-    ) {}
+        int circleIndex, // 0..14 around the 15-station SPT Subway loop (24 mins full circle, ~1.6 mins/station)
+        Integer prSpaces,
+        String parkingFeeSummary,
+        String parkingOperator,
+        String parkingInfoUrl,
+        String parkingLocation,
+        String stationFacilities
+    ) {
+        public SubwayHub(String name, double lat, double lon, boolean hasParkAndRide, int circleIndex) {
+            this(name, lat, lon, hasParkAndRide, circleIndex, null, null, null, null, "", "");
+        }
+
+        public SubwayHub(
+                String name,
+                double lat,
+                double lon,
+                boolean hasParkAndRide,
+                int circleIndex,
+                Integer prSpaces,
+                String parkingFeeSummary,
+                String parkingOperator,
+                String parkingInfoUrl) {
+            this(name, lat, lon, hasParkAndRide, circleIndex, prSpaces, parkingFeeSummary, parkingOperator, parkingInfoUrl, "", "");
+        }
+    }
 
     public record ModeOption(
         String mode,               // "Train", "Subway", "Train + Subway", "Bus"
@@ -111,12 +137,29 @@ public class StationCommuteService {
         String accessCat,
         String notes,
         double lat,
-        double lon
+        double lon,
+        String parkingFeeSummary,
+        String parkingOperator,
+        String parkingInfoUrl,
+        String parkingLocation,
+        String stationFacilities
+    ) {}
+
+    public record PublicPaidCarPark(
+        String name,
+        String operator,
+        String address,
+        double lat,
+        double lon,
+        int spaces,
+        String feeSummary,
+        String notes
     ) {}
 
     public record TransitNetworkDataset(
         List<ScotRailStationConfig> scotrailStations,
         List<SubwayHub> subwayHubs,
+        List<PublicPaidCarPark> publicPaidCarParks,
         Map<String, double[]> additionalLocations
     ) {}
 
@@ -143,7 +186,9 @@ public class StationCommuteService {
                 for (ScotRailStationConfig s : dataset.scotrailStations()) {
                     reg(s.name(), s.corridor(), s.corridorGroup(), s.queenStPrimary(),
                         s.fastestMins(), s.avgMins(), s.tphPeak(), s.freePr(),
-                        s.prSpaces(), s.accessCat(), s.notes(), s.lat(), s.lon());
+                        s.prSpaces(), s.accessCat(), s.notes(), s.lat(), s.lon(),
+                        s.parkingFeeSummary(), s.parkingOperator(), s.parkingInfoUrl(),
+                        s.parkingLocation(), s.stationFacilities());
                 }
             }
             if (dataset.subwayHubs() != null) {
@@ -154,6 +199,9 @@ public class StationCommuteService {
                     registerSubway(hub);
                 }
             }
+            if (dataset.publicPaidCarParks() != null) {
+                this.publicPaidCarParks = Collections.unmodifiableList(dataset.publicPaidCarParks());
+            }
             if (dataset.additionalLocations() != null) {
                 dataset.additionalLocations().forEach((k, coords) -> {
                     if (k != null && coords != null && coords.length >= 2) {
@@ -161,11 +209,150 @@ public class StationCommuteService {
                     }
                 });
             }
-            log.info("Loaded Strathclyde transit network dataset: {} ScotRail stations, {} Subway hubs, {} total destination aliases",
-                stationRegistry.size(), subwayRegistry.size(), centerLocationCoordinates.size());
+            populateNearestFreeParkAndRides();
+            populateNearestPaidParkings();
+            log.info("Loaded Strathclyde transit network dataset: {} ScotRail stations, {} Subway hubs, {} paid car parks, {} total destination aliases",
+                stationRegistry.size(), subwayRegistry.size(), publicPaidCarParks.size(), centerLocationCoordinates.size());
         } catch (Exception e) {
             throw new IllegalStateException("Failed to load " + TRANSIT_NETWORK_RESOURCE + ": " + e.getMessage(), e);
         }
+    }
+
+    private void populateNearestFreeParkAndRides() {
+        List<Map.Entry<String, StationProfile>> freeEntries = new ArrayList<>();
+        for (Map.Entry<String, StationProfile> entry : stationRegistry.entrySet()) {
+            if (entry.getValue().freeParkAndRide() && stationCoordinates.containsKey(entry.getKey())) {
+                freeEntries.add(entry);
+            }
+        }
+        if (freeEntries.isEmpty()) return;
+
+        for (Map.Entry<String, StationProfile> entry : new ArrayList<>(stationRegistry.entrySet())) {
+            StationProfile st = entry.getValue();
+            if (st.freeParkAndRide()) continue;
+            double[] coords = stationCoordinates.get(entry.getKey());
+            if (coords == null || coords.length < 2) continue;
+
+            StationProfile closest = null;
+            double bestDist = Double.MAX_VALUE;
+            for (Map.Entry<String, StationProfile> freeEntry : freeEntries) {
+                double[] fc = stationCoordinates.get(freeEntry.getKey());
+                double dist = roundOneDecimal(haversineMiles(coords[0], coords[1], fc[0], fc[1]));
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    closest = freeEntry.getValue();
+                }
+            }
+            if (closest != null) {
+                String locRaw = closest.parkingLocation() != null ? closest.parkingLocation().trim() : "";
+                int parenIdx = locRaw.indexOf(" (");
+                String conciseLoc = parenIdx > 0 ? locRaw.substring(0, parenIdx).trim() : locRaw;
+                String summary = !conciseLoc.isBlank()
+                    ? String.format(Locale.ROOT, "%s (%.1f mi, %d free spaces — %s)",
+                        closest.stationName(), bestDist, closest.parkAndRideSpaces(), conciseLoc)
+                    : String.format(Locale.ROOT, "%s (%.1f mi, %d free spaces)",
+                        closest.stationName(), bestDist, closest.parkAndRideSpaces());
+                stationRegistry.put(entry.getKey(), new StationProfile(
+                    st.stationName(),
+                    st.corridor(),
+                    st.fastestTrainToGlasgowCentralMins(),
+                    st.averageTrainToGlasgowCentralMins(),
+                    st.trainsPerHourPeak(),
+                    st.freeParkAndRide(),
+                    st.parkAndRideSpaces(),
+                    st.accessibilityCategory(),
+                    st.accessibilityNotes(),
+                    st.parkingFeeSummary(),
+                    st.parkingOperator(),
+                    st.parkingInfoUrl(),
+                    summary,
+                    st.parkingLocation(),
+                    st.stationFacilities(),
+                    st.nearestPaidParking()
+                ));
+            }
+        }
+    }
+
+    private void populateNearestPaidParkings() {
+        if (publicPaidCarParks == null || publicPaidCarParks.isEmpty()) return;
+        for (Map.Entry<String, StationProfile> entry : new ArrayList<>(stationRegistry.entrySet())) {
+            StationProfile st = entry.getValue();
+            if (st.freeParkAndRide() || st.parkAndRideSpaces() > 0) continue;
+            double[] coords = stationCoordinates.get(entry.getKey());
+            if (coords == null || coords.length < 2) continue;
+
+            String paidSummary = formatNearestPaidParkingSummary(coords[0], coords[1]);
+            if (!paidSummary.isBlank()) {
+                stationRegistry.put(entry.getKey(), new StationProfile(
+                    st.stationName(),
+                    st.corridor(),
+                    st.fastestTrainToGlasgowCentralMins(),
+                    st.averageTrainToGlasgowCentralMins(),
+                    st.trainsPerHourPeak(),
+                    st.freeParkAndRide(),
+                    st.parkAndRideSpaces(),
+                    st.accessibilityCategory(),
+                    st.accessibilityNotes(),
+                    st.parkingFeeSummary(),
+                    st.parkingOperator(),
+                    st.parkingInfoUrl(),
+                    st.nearestFreeParkAndRide(),
+                    st.parkingLocation(),
+                    st.stationFacilities(),
+                    paidSummary
+                ));
+            }
+        }
+    }
+
+    private List<Map.Entry<PublicPaidCarPark, Double>> findNearestPaidCarParks(double lat, double lon, int limit) {
+        if (publicPaidCarParks == null || publicPaidCarParks.isEmpty()) return List.of();
+        List<Map.Entry<PublicPaidCarPark, Double>> ranked = new ArrayList<>();
+        for (PublicPaidCarPark cp : publicPaidCarParks) {
+            double d = roundOneDecimal(haversineMiles(lat, lon, cp.lat(), cp.lon()));
+            ranked.add(Map.entry(cp, d));
+        }
+        ranked.sort(Comparator.comparingDouble(Map.Entry::getValue));
+        return ranked.subList(0, Math.min(limit, ranked.size()));
+    }
+
+    private String formatNearestPaidParkingSummary(double lat, double lon) {
+        List<Map.Entry<PublicPaidCarPark, Double>> ranked = findNearestPaidCarParks(lat, lon, 12);
+        if (ranked.isEmpty()) return "";
+
+        Map.Entry<PublicPaidCarPark, Double> primary = ranked.get(0);
+        PublicPaidCarPark p1 = primary.getKey();
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "%s (%s, %.1f mi — %s • %s)",
+            p1.name(), p1.operator(), primary.getValue(), p1.address(), p1.feeSummary()));
+
+        boolean primaryIsMajor = isMajorBrandOrMultiStorey(p1);
+        Map.Entry<PublicPaidCarPark, Double> secondary = null;
+        if (!primaryIsMajor) {
+            for (int i = 1; i < ranked.size(); i++) {
+                Map.Entry<PublicPaidCarPark, Double> cand = ranked.get(i);
+                if (cand.getValue() <= 1.5 && isMajorBrandOrMultiStorey(cand.getKey())) {
+                    secondary = cand;
+                    break;
+                }
+            }
+        }
+        if (secondary == null && ranked.size() > 1 && ranked.get(1).getValue() <= 2.5) {
+            secondary = ranked.get(1);
+        }
+        if (secondary != null) {
+            PublicPaidCarPark p2 = secondary.getKey();
+            sb.append(String.format(Locale.ROOT, " | Alt: %s (%.1f mi — %s • %s)",
+                p2.name(), secondary.getValue(), p2.address(), p2.feeSummary()));
+        }
+        return sb.toString();
+    }
+
+    private static boolean isMajorBrandOrMultiStorey(PublicPaidCarPark cp) {
+        String combined = (cp.name() + " " + cp.operator()).toLowerCase(Locale.ROOT);
+        return combined.contains("q-park") || combined.contains("ncp") || combined.contains("multi-storey")
+            || combined.contains("apcoa") || combined.contains("st enoch centre");
     }
 
     private void reg(
@@ -181,8 +368,31 @@ public class StationCommuteService {
             String accessCat,
             String notes,
             double lat,
-            double lon) {
-        StationProfile profile = new StationProfile(name, corridor, fastestMins, avgMins, tphPeak, freePr, prSpaces, accessCat, notes);
+            double lon,
+            String parkingFeeSummary,
+            String parkingOperator,
+            String parkingInfoUrl,
+            String parkingLocation,
+            String stationFacilities) {
+        String effectiveFee = (parkingFeeSummary != null && !parkingFeeSummary.isBlank())
+            ? parkingFeeSummary
+            : (freePr ? "Free Park & Ride" : (prSpaces > 0 ? "Paid station car park" : "No station car park"));
+        String effectiveOperator = (parkingOperator != null && !parkingOperator.isBlank())
+            ? parkingOperator
+            : (freePr ? "ScotRail / SPT" : (prSpaces > 0 ? "ScotRail / Local Council" : "None"));
+        String effectiveUrl = (parkingInfoUrl != null && !parkingInfoUrl.isBlank())
+            ? parkingInfoUrl
+            : "https://www.scotrail.co.uk/stations-and-facilities";
+        String effectiveLocation = (parkingLocation != null && !parkingLocation.isBlank())
+            ? parkingLocation.trim()
+            : "";
+        String effectiveFacilities = (stationFacilities != null && !stationFacilities.isBlank())
+            ? stationFacilities.trim()
+            : "";
+        StationProfile profile = new StationProfile(
+            name, corridor, fastestMins, avgMins, tphPeak, freePr, prSpaces, accessCat, notes,
+            effectiveFee, effectiveOperator, effectiveUrl, "", effectiveLocation, effectiveFacilities, ""
+        );
         String key = name.toLowerCase();
         stationRegistry.put(key, profile);
         stationCoordinates.put(key, new double[]{lat, lon});
@@ -214,6 +424,10 @@ public class StationCommuteService {
         return subwayHubList;
     }
 
+    public List<PublicPaidCarPark> getPublicPaidCarParks() {
+        return publicPaidCarParks;
+    }
+
     public StationProfile resolveStation(String rawStationName) {
         if (rawStationName == null || rawStationName.isBlank()) {
             return stationRegistry.get("rutherglen");
@@ -233,6 +447,202 @@ public class StationCommuteService {
             return stationRegistry.get(bestKey);
         }
         return new StationProfile(rawStationName, "Greater Glasgow ScotRail Network", 25, 30, 2, false, 0, "B", "ScotRail regional / suburban stop");
+    }
+
+    public double[] resolveStationCoordinates(String stationName) {
+        if (stationName == null || stationName.isBlank()) return null;
+        String lower = stationName.toLowerCase(Locale.ROOT).trim();
+        double[] exact = stationCoordinates.get(lower);
+        if (exact != null) return exact;
+        String bestKey = null;
+        for (String key : stationCoordinates.keySet()) {
+            if (lower.contains(key) && (bestKey == null || key.length() > bestKey.length())) {
+                bestKey = key;
+            }
+        }
+        if (bestKey != null) return stationCoordinates.get(bestKey);
+        SubwayHub hub = subwayRegistry.get(lower);
+        if (hub != null) return new double[]{hub.lat(), hub.lon()};
+        for (Map.Entry<String, SubwayHub> e : subwayRegistry.entrySet()) {
+            if (lower.contains(e.getKey()) || e.getKey().contains(lower)) {
+                return new double[]{e.getValue().lat(), e.getValue().lon()};
+            }
+        }
+        return null;
+    }
+
+    public Map<String, Object> lookupStationDetails(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) return null;
+        String lower = rawQuery.toLowerCase(Locale.ROOT).trim();
+        String cleaned = lower
+            .replace("station", "")
+            .replace("scotrail", "")
+            .replace("train", "")
+            .replace("p&r", "")
+            .trim();
+        if (cleaned.isBlank()) cleaned = lower;
+
+        StationProfile matchedStation = null;
+        boolean mentionsSubway = lower.contains("subway") || lower.contains("spt");
+        if (!mentionsSubway) {
+            matchedStation = stationRegistry.get(cleaned);
+            if (matchedStation == null) {
+                String bestKey = null;
+                for (String key : stationRegistry.keySet()) {
+                    if ((lower.contains(key) || key.contains(cleaned)) && (bestKey == null || key.length() > bestKey.length())) {
+                        bestKey = key;
+                    }
+                }
+                if (bestKey != null) {
+                    matchedStation = stationRegistry.get(bestKey);
+                }
+            }
+        }
+
+        if (matchedStation != null) {
+            String key = matchedStation.stationName().toLowerCase(Locale.ROOT);
+            double[] coords = stationCoordinates.get(key);
+            String parkingStatus = matchedStation.parkingStatus();
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("kind", "SCOTRAIL_STATION");
+            out.put("stationName", matchedStation.stationName());
+            out.put("corridor", matchedStation.corridor());
+            if (coords != null && coords.length >= 2) {
+                out.put("latitude", coords[0]);
+                out.put("longitude", coords[1]);
+                out.put("googleMapsUrl", String.format(Locale.ROOT, "https://www.google.com/maps/search/?api=1&query=%.4f,%.4f", coords[0], coords[1]));
+            }
+            out.put("fastestTrainToGlasgowCentralMins", matchedStation.fastestTrainToGlasgowCentralMins());
+            out.put("averageTrainToGlasgowCentralMins", matchedStation.averageTrainToGlasgowCentralMins());
+            out.put("trainsPerHourPeak", matchedStation.trainsPerHourPeak());
+            out.put("parkingStatus", parkingStatus);
+            out.put("freeParkAndRide", matchedStation.freeParkAndRide());
+            out.put("parkAndRideSpaces", matchedStation.parkAndRideSpaces());
+            out.put("parkingFeeSummary", matchedStation.parkingFeeSummary());
+            out.put("parkingOperator", matchedStation.parkingOperator());
+            out.put("parkingLocation", matchedStation.parkingLocation() != null ? matchedStation.parkingLocation() : "");
+            out.put("stationFacilities", matchedStation.stationFacilities() != null ? matchedStation.stationFacilities() : "");
+            out.put("parkingInfoUrl", matchedStation.parkingInfoUrl());
+            out.put("accessibilityCategory", matchedStation.accessibilityCategory());
+            out.put("accessibilityCategoryMeaning", describeAccessibilityCategory(matchedStation.accessibilityCategory()));
+            out.put("accessibilityNotes", matchedStation.accessibilityNotes());
+
+            if (!matchedStation.freeParkAndRide() && coords != null && coords.length >= 2) {
+                List<Map.Entry<StationProfile, Double>> nearbyFree = new ArrayList<>();
+                for (Map.Entry<String, double[]> e : stationCoordinates.entrySet()) {
+                    StationProfile candidate = stationRegistry.get(e.getKey());
+                    if (candidate == null || !candidate.freeParkAndRide()) continue;
+                    double dist = roundOneDecimal(haversineMiles(coords[0], coords[1], e.getValue()[0], e.getValue()[1]));
+                    nearbyFree.add(Map.entry(candidate, dist));
+                }
+                nearbyFree.sort(Comparator.comparingDouble(Map.Entry::getValue));
+                List<Map<String, Object>> altList = new ArrayList<>();
+                for (int i = 0; i < Math.min(3, nearbyFree.size()); i++) {
+                    StationProfile alt = nearbyFree.get(i).getKey();
+                    Map<String, Object> altMap = new LinkedHashMap<>();
+                    altMap.put("stationName", alt.stationName());
+                    altMap.put("distanceMiles", nearbyFree.get(i).getValue());
+                    altMap.put("parkAndRideSpaces", alt.parkAndRideSpaces());
+                    altMap.put("parkingLocation", alt.parkingLocation() != null ? alt.parkingLocation() : "");
+                    altMap.put("accessibilityCategory", alt.accessibilityCategory());
+                    altMap.put("fastestTrainMins", alt.fastestTrainToGlasgowCentralMins());
+                    altList.add(altMap);
+                }
+                out.put("nearbyFreeParkAndRideStations", altList);
+            }
+            if (!matchedStation.freeParkAndRide() && matchedStation.parkAndRideSpaces() == 0) {
+                if (matchedStation.nearestPaidParking() != null && !matchedStation.nearestPaidParking().isBlank()) {
+                    out.put("nearestPaidParking", matchedStation.nearestPaidParking());
+                }
+                if (coords != null && coords.length >= 2) {
+                    out.put("nearbyPaidCarParks", buildNearbyPaidCarParkList(coords[0], coords[1]));
+                }
+                out.put("googleMapsParkingSearchUrl", buildGoogleMapsParkingSearchUrl(matchedStation.stationName() + " Station Glasgow"));
+            }
+            return out;
+        }
+
+        SubwayHub matchedSubway = subwayRegistry.get(lower);
+        if (matchedSubway == null) {
+            String bestSubKey = null;
+            for (String key : subwayRegistry.keySet()) {
+                String shortKey = key.replaceAll("\\(.*?\\)", "").replace("subway", "").replace("p&r", "").replace("rail &", "").replace("hub", "").trim();
+                if (lower.contains(key) || (!shortKey.isBlank() && lower.contains(shortKey)) || key.contains(cleaned)) {
+                    if (bestSubKey == null || key.length() > bestSubKey.length()) {
+                        bestSubKey = key;
+                    }
+                }
+            }
+            if (bestSubKey != null) {
+                matchedSubway = subwayRegistry.get(bestSubKey);
+            }
+        }
+        if (matchedSubway != null) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("kind", "SPT_SUBWAY");
+            out.put("stationName", matchedSubway.name());
+            out.put("latitude", matchedSubway.lat());
+            out.put("longitude", matchedSubway.lon());
+            out.put("googleMapsUrl", String.format(Locale.ROOT, "https://www.google.com/maps/search/?api=1&query=%.4f,%.4f", matchedSubway.lat(), matchedSubway.lon()));
+            out.put("hasParkAndRide", matchedSubway.hasParkAndRide());
+            out.put("parkAndRideSpaces", matchedSubway.prSpaces() != null ? matchedSubway.prSpaces() : 0);
+            out.put("parkingFeeSummary", matchedSubway.parkingFeeSummary() != null && !matchedSubway.parkingFeeSummary().isBlank()
+                ? matchedSubway.parkingFeeSummary()
+                : (matchedSubway.hasParkAndRide() ? "Paid SPT Subway Park & Ride" : "No Subway car park"));
+            out.put("parkingOperator", matchedSubway.parkingOperator() != null && !matchedSubway.parkingOperator().isBlank()
+                ? matchedSubway.parkingOperator()
+                : (matchedSubway.hasParkAndRide() ? "SPT" : "None"));
+            out.put("parkingLocation", matchedSubway.parkingLocation() != null ? matchedSubway.parkingLocation() : "");
+            out.put("stationFacilities", matchedSubway.stationFacilities() != null ? matchedSubway.stationFacilities() : "");
+            out.put("parkingInfoUrl", matchedSubway.parkingInfoUrl() != null && !matchedSubway.parkingInfoUrl().isBlank()
+                ? matchedSubway.parkingInfoUrl()
+                : "https://www.spt.co.uk/travel-with-spt/subway/park-and-ride/");
+            if (!matchedSubway.hasParkAndRide()) {
+                String paidSummary = formatNearestPaidParkingSummary(matchedSubway.lat(), matchedSubway.lon());
+                if (!paidSummary.isBlank()) {
+                    out.put("nearestPaidParking", paidSummary);
+                }
+                out.put("nearbyPaidCarParks", buildNearbyPaidCarParkList(matchedSubway.lat(), matchedSubway.lon()));
+                out.put("googleMapsParkingSearchUrl", buildGoogleMapsParkingSearchUrl(matchedSubway.name() + " Glasgow"));
+            }
+            return out;
+        }
+        return null;
+    }
+
+    private List<Map<String, Object>> buildNearbyPaidCarParkList(double lat, double lon) {
+        List<Map<String, Object>> paidList = new ArrayList<>();
+        for (Map.Entry<PublicPaidCarPark, Double> e : findNearestPaidCarParks(lat, lon, 3)) {
+            PublicPaidCarPark cp = e.getKey();
+            Map<String, Object> cpMap = new LinkedHashMap<>();
+            cpMap.put("name", cp.name());
+            cpMap.put("operator", cp.operator());
+            cpMap.put("distanceMiles", e.getValue());
+            cpMap.put("address", cp.address());
+            cpMap.put("spaces", cp.spaces());
+            cpMap.put("feeSummary", cp.feeSummary());
+            cpMap.put("notes", cp.notes());
+            paidList.add(cpMap);
+        }
+        return paidList;
+    }
+
+    private static String buildGoogleMapsParkingSearchUrl(String queryTarget) {
+        return "https://www.google.com/maps/search/?api=1&query=" + URLEncoder.encode("paid parking near " + queryTarget, StandardCharsets.UTF_8);
+    }
+
+    private static String describeAccessibilityCategory(String cat) {
+        if (cat == null) return "ORR accessibility category not specified";
+        return switch (cat.trim().toUpperCase(Locale.ROOT)) {
+            case "A" -> "Category A: Full step-free access to all platforms (lifts or level/ramp access)";
+            case "B1" -> "Category B1: Step-free access to all platforms via long or steep ramps";
+            case "B2" -> "Category B2: Partial step-free access (some platforms only, or stepped footbridge)";
+            case "B3" -> "Category B3: Step-free access to one platform only (stairs to other platform)";
+            case "B" -> "Category B: Partial step-free access (verify platform access on ScotRail)";
+            case "C" -> "Category C: Stepped access only (no step-free route)";
+            default -> "ORR Category " + cat;
+        };
     }
 
     public double[] resolveCenterCoordinates(String centerLocation) {
@@ -862,13 +1272,26 @@ public class StationCommuteService {
             String accessMode = sd.distMiles() <= 0.65 ? "Walkable" : "Drive / Park & Ride";
             String parkingInfo = st.freeParkAndRide()
                 ? ("Free Park & Ride (" + st.parkAndRideSpaces() + " spaces)")
-                : (st.parkAndRideSpaces() > 0 ? "Paid parking (" + st.parkAndRideSpaces() + " spaces)" : "Street/No station car park");
+                : (st.parkAndRideSpaces() > 0
+                    ? "Paid parking (" + st.parkAndRideSpaces() + " spaces — " + st.parkingFeeSummary() + ")"
+                    : (st.parkingFeeSummary() != null && !st.parkingFeeSummary().isBlank() ? st.parkingFeeSummary() : "Street/No station car park"));
+
+            String locationPart = (st.parkingLocation() != null && !st.parkingLocation().isBlank())
+                ? " | Location: " + st.parkingLocation()
+                : "";
+            String facilitiesPart = (st.stationFacilities() != null && !st.stationFacilities().isBlank())
+                ? " | Details: " + st.stationFacilities()
+                : "";
+            String paidParkingPart = (st.nearestPaidParking() != null && !st.nearestPaidParking().isBlank())
+                ? " | Nearest Paid Parking: " + st.nearestPaidParking()
+                : "";
 
             sb.append(String.format(Locale.ROOT,
-                "   - Option #%d: %s Station (%.1f mi — %s) | Line: %s | Route to %s: %d mins door-to-target (%d mins on train, %s peak) | Parking: %s | Step-Free ORR Category %s (%s)\n",
+                "   - Option #%d: %s Station (%.1f mi — %s) | Line: %s | Route to %s: %d mins door-to-target (%d mins on train, %s peak) | Parking: %s | Step-Free ORR Category %s (%s)%s%s%s\n",
                 i + 1, st.stationName(), sd.distMiles(), accessMode, st.corridor(), targetLabel,
                 railOpt.doorToTargetMins(), railOpt.inVehicleMins(), railOpt.frequencyLabel(),
-                parkingInfo, st.accessibilityCategory(), st.accessibilityNotes()
+                parkingInfo, st.accessibilityCategory(), st.accessibilityNotes(),
+                locationPart, facilitiesPart, paidParkingPart
             ));
         }
 

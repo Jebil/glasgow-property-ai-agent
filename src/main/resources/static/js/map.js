@@ -248,7 +248,7 @@ window.GlasgowTransitMap = (function () {
                         y: pt.y,
                         r: r + 4,
                         title: '🚆 ' + st.name + ' (' + st.tphPeak + '/hr peak)',
-                        subtitle: st.fastestMins + 'm fastest • ' + (st.freePr ? ('Free P&R (' + st.prSpaces + ' sp)') : 'No Free P&R') + ' • Cat ' + st.accessCat
+                        subtitle: st.fastestMins + 'm fastest • ' + (st.freePr ? ('Free P&R (' + st.prSpaces + ' sp)') : (st.prSpaces > 0 ? ('Paid P&R (' + st.prSpaces + ' sp' + (st.parkingFeeSummary ? ' • ' + st.parkingFeeSummary.split('(')[0].trim() : '') + ')') : 'No station car park')) + ' • Cat ' + st.accessCat + (st.parkingLocation ? ' • ' + st.parkingLocation.split('(')[0].trim() : '')
                     });
                 }
             }
@@ -283,7 +283,7 @@ window.GlasgowTransitMap = (function () {
                         y: pt.y,
                         r: 7,
                         title: '🚇 ' + h.name,
-                        subtitle: 'SPT Subway Circle (every 4m peak)' + (h.hasParkAndRide ? ' • Subway P&R' : '')
+                        subtitle: 'SPT Subway Circle (every 4m peak)' + (h.hasParkAndRide ? (' • Subway P&R' + (h.parkingFeeSummary ? ': ' + h.parkingFeeSummary.split(';')[0].trim() : '')) : '') + (h.parkingLocation ? ' • ' + h.parkingLocation.split('(')[0].trim() : '')
                     });
                 }
             }

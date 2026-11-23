@@ -3,6 +3,7 @@ package com.glasgow.propertyagent.service.ai;
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
 import com.glasgow.propertyagent.service.app.ReadOnlySqlExecutor;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
+import com.glasgow.propertyagent.service.app.StationCommuteService;
 
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
 import org.slf4j.Logger;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * AI chat assistant for custom property search, dynamic database querying,
@@ -73,7 +75,9 @@ public class ChatAssistantService {
     private final WebSearchClient webClient;
     private final RightmoveScraperService scraperService;
     private final BuyerWorkflowService buyerWorkflowService;
+    private final StationCommuteService stationCommuteService;
     private final String chatModel;
+    private final int chatNumCtx;
 
     public ChatAssistantService(
             OllamaApiClient ollama,
@@ -83,7 +87,21 @@ public class ChatAssistantService {
             ReadOnlySqlExecutor sqlExecutor,
             WebSearchClient webClient,
             String chatModel) {
-        this(ollama, objectMapper, jdbcTemplate, embeddingService, sqlExecutor, webClient, null, null, chatModel);
+        this(ollama, objectMapper, jdbcTemplate, embeddingService, sqlExecutor, webClient, null, null, null, chatModel, 8192);
+    }
+
+    public ChatAssistantService(
+            OllamaApiClient ollama,
+            ObjectMapper objectMapper,
+            JdbcTemplate jdbcTemplate,
+            PropertyEmbeddingService embeddingService,
+            ReadOnlySqlExecutor sqlExecutor,
+            WebSearchClient webClient,
+            RightmoveScraperService scraperService,
+            BuyerWorkflowService buyerWorkflowService,
+            String chatModel) {
+        this(ollama, objectMapper, jdbcTemplate, embeddingService, sqlExecutor, webClient,
+            scraperService, buyerWorkflowService, null, chatModel, 8192);
     }
 
     @Autowired
@@ -96,7 +114,9 @@ public class ChatAssistantService {
             WebSearchClient webClient,
             @Autowired(required = false) RightmoveScraperService scraperService,
             @Autowired(required = false) BuyerWorkflowService buyerWorkflowService,
-            @Value("${property-agent.ollama.chat-model:${property-agent.ollama.ranking-model:gemma4:e4b}}") String chatModel) {
+            @Autowired(required = false) StationCommuteService stationCommuteService,
+            @Value("${property-agent.ollama.chat-model:${property-agent.ollama.ranking-model:gemma4:e4b}}") String chatModel,
+            @Value("${property-agent.ollama.chat-num-ctx:8192}") int chatNumCtx) {
         this.ollama = ollama;
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.jdbcClient = jdbcTemplate != null ? JdbcClient.create(jdbcTemplate) : null;
@@ -105,7 +125,9 @@ public class ChatAssistantService {
         this.webClient = webClient;
         this.scraperService = scraperService;
         this.buyerWorkflowService = buyerWorkflowService;
+        this.stationCommuteService = stationCommuteService;
         this.chatModel = chatModel;
+        this.chatNumCtx = Math.max(4096, Math.min(32768, chatNumCtx));
     }
 
     @FunctionalInterface
@@ -142,6 +164,19 @@ public class ChatAssistantService {
             return emptyResp;
         }
 
+        String latestUserMessage = "";
+        for (int i = history.size() - 1; i >= 0; i--) {
+            ChatMessage m = history.get(i);
+            if (m != null && !"assistant".equalsIgnoreCase(m.role()) && m.content() != null && !m.content().isBlank()) {
+                latestUserMessage = m.content().trim();
+                break;
+            }
+        }
+        long chatStartMs = System.currentTimeMillis();
+        int topCount = request.topResults() == null ? 0 : request.topResults().size();
+        log.info("Chat start: model='{}', numCtx={}, historyMsgs={}, topResults={}, prompt='{}'",
+            chatModel, chatNumCtx, convo.size() - 1, topCount, truncate(latestUserMessage.replaceAll("\\s+", " "), 200));
+
         boolean useTools = true;
         String notice = "";
         StringBuilder accumulatedThinking = new StringBuilder();
@@ -151,6 +186,7 @@ public class ChatAssistantService {
                     "round", round + 1,
                     "message", round == 0 ? "AI is analyzing your request..." : "AI is synthesizing tool results (step " + (round + 1) + ")..."
                 ));
+                long roundStartMs = System.currentTimeMillis();
                 JsonNode resp;
                 try {
                     resp = ollama.postChatJson(buildOllamaBody(convo, useTools));
@@ -164,6 +200,10 @@ public class ChatAssistantService {
                         throw e;
                     }
                 }
+                long roundMs = System.currentTimeMillis() - roundStartMs;
+                int promptTokens = resp.path("prompt_eval_count").asInt(-1);
+                int evalTokens = resp.path("eval_count").asInt(-1);
+                String doneReason = resp.path("done_reason").asString("");
 
                 JsonNode msg = resp.path("message");
                 String rawThinking = msg.path("thinking").isTextual() ? msg.path("thinking").asString("")
@@ -174,6 +214,14 @@ public class ChatAssistantService {
                     listener.onEvent("thinking", Map.of("thinking", accumulatedThinking.toString()));
                 }
                 JsonNode toolCalls = msg.path("tool_calls");
+                int toolCount = toolCalls.isArray() ? toolCalls.size() : 0;
+                log.info("Chat round {}/{} ({}ms): model='{}', promptTokens={}, evalTokens={}, numCtx={}, doneReason='{}', toolCalls={}",
+                    round + 1, MAX_TOOL_ROUNDS, roundMs, chatModel, promptTokens, evalTokens, chatNumCtx, doneReason, toolCount);
+                if ((promptTokens > 0 && promptTokens >= (int) (chatNumCtx * 0.90)) || "length".equalsIgnoreCase(doneReason)) {
+                    log.warn("Chat context near/at limit (promptTokens={} / numCtx={}, doneReason='{}') — Ollama may truncate earlier prompt/tool context!",
+                        promptTokens, chatNumCtx, doneReason);
+                }
+
                 if (!useTools || !toolCalls.isArray() || toolCalls.size() == 0) {
                     String reply = msg.path("content").asString("").trim();
                     String thinking = accumulatedThinking.toString();
@@ -186,7 +234,12 @@ public class ChatAssistantService {
                             reply = (reply.substring(0, start) + reply.substring(end + 8)).trim();
                         }
                     }
-                    if (reply.isEmpty()) reply = "I couldn't produce an answer — please try rephrasing.";
+                    if (reply.isEmpty()) {
+                        log.warn("Chat produced empty content after {} round(s) (tools={})", round + 1, trace);
+                        reply = "I couldn't produce an answer — please try rephrasing.";
+                    }
+                    log.info("Chat finished in {}ms ({} round(s), {} tool call(s), {} action(s), replyChars={})",
+                        System.currentTimeMillis() - chatStartMs, round + 1, trace.size(), actions.size(), reply.length());
                     ChatResponse finalResp = new ChatResponse(notice + reply, actions, trace, thinking, chatModel);
                     listener.onEvent("done", finalResp);
                     return finalResp;
@@ -206,7 +259,14 @@ public class ChatAssistantService {
                     trace.add(traceEntry);
                     listener.onEvent("tool", Map.of("name", name, "trace", traceEntry, "tool", traceEntry));
                     List<Map<String, Object>> top = request.topResults() == null ? List.of() : request.topResults();
-                    String result = executeTool(name, args, actions, top);
+                    long toolStartMs = System.currentTimeMillis();
+                    String result = executeTool(name, args, actions, top, latestUserMessage);
+                    long toolMs = System.currentTimeMillis() - toolStartMs;
+                    log.info("Chat tool '{}' completed in {}ms (args={}, resultChars={})",
+                        name, toolMs, truncate(safeJson(args), 220), result.length());
+                    if (result.contains("\"error\":")) {
+                        log.warn("Chat tool '{}' returned error payload: {}", name, truncate(result, 300));
+                    }
                     Map<String, Object> toolMsg = new LinkedHashMap<>();
                     toolMsg.put("role", "tool");
                     toolMsg.put("tool_name", name);
@@ -214,6 +274,8 @@ public class ChatAssistantService {
                     convo.add(toolMsg);
                 }
             }
+            log.warn("Chat hit MAX_TOOL_ROUNDS ({}) in {}ms without final answer; trace={}",
+                MAX_TOOL_ROUNDS, System.currentTimeMillis() - chatStartMs, trace);
             ChatResponse maxRoundResp = new ChatResponse(
                 notice + "I used several tools but couldn't finish — please narrow the question.",
                 actions, trace, accumulatedThinking.toString(), chatModel
@@ -221,7 +283,7 @@ public class ChatAssistantService {
             listener.onEvent("done", maxRoundResp);
             return maxRoundResp;
         } catch (Exception e) {
-            log.warn("Chat assistant failed: {}", e.getMessage());
+            log.warn("Chat assistant failed after {}ms: {}", System.currentTimeMillis() - chatStartMs, e.getMessage(), e);
             ChatResponse errResp = new ChatResponse("The local AI model is unavailable right now (" + e.getMessage()
                 + "). Check that Ollama is running.", actions, trace, accumulatedThinking.toString(), chatModel);
             listener.onEvent("done", errResp);
@@ -236,7 +298,7 @@ public class ChatAssistantService {
         body.put("stream", false);
         body.put("think", false);
         body.put("keep_alive", "30m");
-        body.put("options", Map.of("num_ctx", 4096, "temperature", 0.3));
+        body.put("options", Map.of("num_ctx", chatNumCtx, "temperature", 0.3));
         if (withTools) body.put("tools", toolDefinitions());
         return body;
     }
@@ -259,10 +321,13 @@ public class ChatAssistantService {
                  * "property #1", "the first property", or "first house" -> use the listing_id from Property #1.
                  * "property #2" -> use the listing_id from Property #2.
                  * Or if an address is mentioned (e.g. "Buchanan Gardens"), use the listing_id for that address.
-               - NEVER ask the user to provide the listing_id when referring to property #1, #2, 'the first property', or an address shown on screen! Look it up yourself and call get_property_evidence immediately with that listing_id.
-               - From get_property_evidence, inspect metadataSource ('VISION_LLM', 'TEXT_LLM', or 'HEURISTIC'), metadataModel, extractedFeatures, and visionAndReasoningTranscript.
+               - NEVER ask the user to provide the listing_id when referring to property #1, #2, 'the first property', or an address shown on screen! Look it up yourself and call get_property_evidence immediately with that listing_id (optionally passing focus='<keyword>' e.g. 'parking', 'wc', 'garden').
+               - From get_property_evidence, inspect metadataSource ('VISION_LLM', 'TEXT_LLM', or 'HEURISTIC'), metadataModel, extractedFeatures, visionAndReasoningTranscript, and stationParkingProfile.
                - Explain clearly whether the Vision LLM (gemma) analyzed the listing photos and floorplan images directly (e.g. photo 4 shows private tarmac driveway with dropped kerb), whether it was identified via floorplan layout or heuristic regex patterns, or whether it was found in the portal's key features.
-            3. Full Application Access:
+            3. Station Parking & Accessibility Badges ("Free P&R (<Station>) • Cat A", "Paid Parking (<Station>) • Cat A", "Paid P&R (<Station>) • Cat A", "No Station Car Park (<Station>) • Cat A"):
+               - These badges describe the **nearest ScotRail train station's Park & Ride car park and ORR step-free accessibility category** (Cat A = full step-free lifts/level access, Cat B1/B2 = partial/ramp access) — NOT the house's private driveway/off-street parking!
+               - When asked about a station badge, station parking fees, spaces, or where that station is located, call get_station_info (or get_property / get_property_evidence) to report the station's exact location/coordinates, car park spaces, curated fee/operator summary, ORR accessibility meaning, and nearby free Park & Ride alternatives. For live/up-to-date tariffs or nearby street/commercial car parks, call web_search%s and cite the source URL.
+            4. Full Application Access:
                - To launch a portal scrape for newly listed homes, call trigger_fetch.
                - To check running scrape progress, call get_job_status. To cancel it, call cancel_job.
                - To check recent system logs or error traces, call get_logs.
@@ -270,10 +335,11 @@ public class ChatAssistantService {
                - To pop open a property's detail/floorplan modal in the user's browser, call open_property_in_ui.
                - To clear or reset the active chat session history in the UI, call clear_session.
                - To change search criteria or filter cutoffs in the UI, call apply_filters.
-            4. For external facts (mortgage interest rates, Scottish LBTT/ADS tax rules, current news) call web_search%s, then cite the source URL.
-            5. Be concise (a short paragraph or bullet points). Format prices in GBP (£).
+            5. For external facts (mortgage interest rates, Scottish LBTT/ADS tax rules, current parking tariffs, news) call web_search%s, then cite the source URL.
+            6. Be concise (a short paragraph or bullet points). Format prices in GBP (£).
             """.formatted(
                 LocalDate.now(),
+                webClient != null && webClient.isEnabled() ? "" : " (currently disabled)",
                 webClient != null && webClient.isEnabled() ? " (and fetch_webpage for details)" : " (currently disabled)"
             ));
 
@@ -284,14 +350,16 @@ public class ChatAssistantService {
                 Prefer run_sql for counts, averages, price drops (previous_price_gbp > price_gbp), comparisons and any custom \
                 filter; use search_properties for fuzzy text/semantic matching. Write valid PostgreSQL, always include LIMIT, \
                 select only the columns you need (avoid the 'embedding', 'llm_response_log' and raw description columns unless \
-                essential), and base answers strictly on returned rows. If a query errors, read the error and retry.
+                essential), and base answers strictly on returned rows. Note: station_free_parking is the nearest train station's \
+                Park & Ride flag, whereas property-level parking/layout fields (drivewayCarCapacity, garageType, extractedHighlights) \
+                live inside metadata_json (TEXT column — cast as metadata_json::jsonb in PostgreSQL). If a query errors, read the error and retry.
                 SCHEMA (table(column type, ...)  -- row count):
                 """);
             sb.append(sqlExecutor.describeSchema());
         }
 
         sb.append("\nCURRENT UI FILTERS (what the user currently has applied):\n");
-        sb.append(truncate(safeJson(request.filters() == null ? Map.of() : request.filters()), 3500)).append('\n');
+        sb.append(truncate(safeJson(request.filters() == null ? Map.of() : request.filters()), 1800)).append('\n');
 
         List<Map<String, Object>> top = request.topResults() == null ? List.of() : request.topResults();
         if (!top.isEmpty()) {
@@ -305,8 +373,20 @@ public class ChatAssistantService {
                   .append(", Price: £").append(r.get("priceGbp"))
                   .append(", Type: ").append(r.get("type"))
                   .append(", Score: ").append(r.get("score"))
-                  .append(", Commute: ").append(r.get("doorToTargetMins")).append(" mins to Central via ").append(r.get("station"))
-                  .append('\n');
+                  .append(", Commute: ").append(r.get("doorToTargetMins")).append(" mins to Central via ").append(r.get("station"));
+                Object catObj = r.get("stationAccessibilityCategory");
+                Object spacesObj = r.get("stationParkingSpaces");
+                Object freeObj = r.get("stationFreeParking");
+                if (catObj != null || spacesObj != null || freeObj != null) {
+                    boolean isFree = Boolean.TRUE.equals(freeObj);
+                    int spaces = intOr(spacesObj, 0);
+                    String pLabel = isFree ? "Free P&R (" + spaces + " sp)" : (spaces > 0 ? "Paid P&R (" + spaces + " sp)" : "No station car park");
+                    String cat = str(catObj);
+                    sb.append(" [Station: ").append(pLabel);
+                    if (!cat.isBlank()) sb.append(", Cat ").append(cat);
+                    sb.append("]");
+                }
+                sb.append('\n');
                 n++;
             }
         }
@@ -337,11 +417,21 @@ public class ChatAssistantService {
             List.of("listing_id")));
 
         tools.add(tool("get_property_evidence",
-            "Retrieve the full AI vision transcript, visual notes on each photo and floorplan, heuristic reasoning, and verification badge for a property. "
+            "Retrieve the full AI vision transcript, visual notes on each photo and floorplan, heuristic reasoning, station Park & Ride details, and verification badge for a property. "
                 + "Use this when the user asks WHY or HOW a feature was marked (e.g. 'why is property #1 marked with offstreet parking', 'how did you mark it as offstreet parking when property description doesn't say that', 'where is the downstairs WC'). "
                 + "Pass the listing_id (e.g. 'RM-148821473') or property index (e.g. '#1', '1', 'first') from the top ranked results. NEVER ask the user for the listing_id!",
-            Map.of("listing_id", prop("string", "Listing ID from search_properties or index like '#1', '1' from top results")),
+            Map.of(
+                "listing_id", prop("string", "Listing ID from search_properties or index like '#1', '1' from top results"),
+                "focus", prop("string", "Optional keyword or topic to prioritize in the vision transcript (e.g. 'parking', 'driveway', 'wc', 'garden', 'kitchen')")
+            ),
             List.of("listing_id")));
+
+        if (stationCommuteService != null) {
+            tools.add(tool("get_station_info",
+                "Look up a Greater Glasgow ScotRail train station or SPT Subway hub: exact location/coordinates, Park & Ride status (free vs paid vs no car park), parking spaces, parking fees/operator, ORR step-free accessibility category (Cat A/B1/B2), and nearby free Park & Ride alternatives.",
+                Map.of("station_name", prop("string", "Station name, e.g. 'Bridgeton', 'Paisley Gilmour Street', 'Hamilton Central', 'Shields Road'")),
+                List.of("station_name")));
+        }
 
         tools.add(tool("get_logs",
             "Read recent application log lines (from ./logs/property-agent.log). Useful to check errors, scrape events, transit lookups, or background worker activity.",
@@ -445,11 +535,16 @@ public class ChatAssistantService {
     }
 
     public String executeTool(String name, Map<String, Object> args, List<Map<String, Object>> actions, List<Map<String, Object>> topResults) {
+        return executeTool(name, args, actions, topResults, "");
+    }
+
+    public String executeTool(String name, Map<String, Object> args, List<Map<String, Object>> actions, List<Map<String, Object>> topResults, String userContextQuery) {
         try {
             return switch (name == null ? "" : name) {
                 case "search_properties" -> toolSearchProperties(args);
                 case "get_property" -> toolGetProperty(args, topResults);
-                case "get_property_evidence" -> toolGetPropertyEvidence(args, topResults);
+                case "get_property_evidence" -> toolGetPropertyEvidence(args, topResults, userContextQuery);
+                case "get_station_info" -> toolGetStationInfo(args);
                 case "get_logs" -> toolGetLogs(args);
                 case "apply_filters" -> toolApplyFilters(args, actions);
                 case "run_sql" -> toolRunSql(args);
@@ -483,7 +578,7 @@ public class ChatAssistantService {
                 }
                 semanticIds.addAll(ids);
             } catch (Exception e) {
-                log.debug("Semantic search unavailable for chat: {}", e.getMessage());
+                log.warn("Semantic search unavailable for chat: {}", e.getMessage());
             }
         }
 
@@ -558,7 +653,7 @@ public class ChatAssistantService {
         List<Map<String, Object>> rows = jdbcClient.sql("""
             SELECT listing_id, title, address, property_type, price_gbp, bedrooms, price_qualifier,
                    nearest_station_name, distance_to_station_miles, estimated_door_to_central_mins,
-                   station_free_parking, raw_description, metadata_json, rightmove_url
+                   station_free_parking, station_accessibility_category, raw_description, metadata_json, rightmove_url
             FROM indexed_properties WHERE listing_id = ?
             """).param(id).query((rs, i) -> {
                 Map<String, Object> m = new LinkedHashMap<>();
@@ -569,10 +664,21 @@ public class ChatAssistantService {
                 m.put("priceGbp", rs.getInt("price_gbp"));
                 m.put("priceQualifier", rs.getString("price_qualifier"));
                 m.put("bedrooms", rs.getInt("bedrooms"));
-                m.put("nearestStation", rs.getString("nearest_station_name"));
-                m.put("distanceToStationMiles", rs.getDouble("distance_to_station_miles"));
+                String nearestStation = rs.getString("nearest_station_name");
+                m.put("nearestStation", nearestStation);
+                m.put("distanceToStationMiles", doubleOr(rs.getObject("distance_to_station_miles"), 0.0));
                 m.put("doorToCentralMins", rs.getInt("estimated_door_to_central_mins"));
-                m.put("freeStationParking", rs.getBoolean("station_free_parking"));
+                m.put("freeStationParking", Boolean.TRUE.equals(rs.getObject("station_free_parking")));
+                String accessCat = rs.getString("station_accessibility_category");
+                if (accessCat != null && !accessCat.isBlank()) {
+                    m.put("stationAccessibilityCategory", accessCat);
+                }
+                if (stationCommuteService != null && nearestStation != null && !nearestStation.isBlank()) {
+                    Map<String, Object> stationDetails = stationCommuteService.lookupStationDetails(nearestStation);
+                    if (stationDetails != null) {
+                        m.put("stationProfile", stationDetails);
+                    }
+                }
                 m.put("description", truncate(String.valueOf(rs.getString("raw_description")), 1500));
                 m.put("extractedMetadata", truncate(String.valueOf(rs.getString("metadata_json")), 1200));
                 m.put("url", rs.getString("rightmove_url"));
@@ -581,7 +687,7 @@ public class ChatAssistantService {
         return rows.isEmpty() ? "{\"error\":\"No property with that listing_id\"}" : safeJson(rows.get(0));
     }
 
-    private String toolGetPropertyEvidence(Map<String, Object> args, List<Map<String, Object>> topResults) {
+    private String toolGetPropertyEvidence(Map<String, Object> args, List<Map<String, Object>> topResults, String userContextQuery) {
         if (jdbcClient == null) return "{\"error\":\"Database unavailable\"}";
         String rawId = str(args.get("listing_id"));
         if (rawId.isBlank()) rawId = str(args.get("property_number"));
@@ -589,8 +695,11 @@ public class ChatAssistantService {
         if (rawId.isBlank()) rawId = str(args.get("address"));
         String id = resolveListingId(rawId, topResults, jdbcClient);
         if (id.isBlank()) return "{\"error\":\"listing_id is required\"}";
+        String focus = str(args.get("focus"));
+        String effectiveFocus = focus.isBlank() ? str(userContextQuery) : focus;
         List<Map<String, Object>> rows = jdbcClient.sql("""
             SELECT listing_id, title, address, property_type, price_gbp,
+                   nearest_station_name, distance_to_station_miles, station_free_parking, station_accessibility_category,
                    metadata_source, metadata_model, analyzed_at,
                    metadata_json, llm_response_log, raw_description
             FROM indexed_properties WHERE listing_id = ?
@@ -601,6 +710,22 @@ public class ChatAssistantService {
                 m.put("address", rs.getString("address"));
                 m.put("propertyType", rs.getString("property_type"));
                 m.put("priceGbp", rs.getInt("price_gbp"));
+                String nearestStation = rs.getString("nearest_station_name");
+                if (nearestStation != null && !nearestStation.isBlank()) {
+                    m.put("nearestStation", nearestStation);
+                    m.put("distanceToStationMiles", doubleOr(rs.getObject("distance_to_station_miles"), 0.0));
+                    m.put("stationFreeParking", Boolean.TRUE.equals(rs.getObject("station_free_parking")));
+                    String accessCat = rs.getString("station_accessibility_category");
+                    if (accessCat != null && !accessCat.isBlank()) {
+                        m.put("stationAccessibilityCategory", accessCat);
+                    }
+                    if (stationCommuteService != null) {
+                        Map<String, Object> stationDetails = stationCommuteService.lookupStationDetails(nearestStation);
+                        if (stationDetails != null) {
+                            m.put("stationParkingProfile", stationDetails);
+                        }
+                    }
+                }
                 m.put("metadataSource", rs.getString("metadata_source")); // "VISION_LLM", "TEXT_LLM", "HEURISTIC"
                 m.put("metadataModel", rs.getString("metadata_model"));
                 m.put("analyzedAt", rs.getString("analyzed_at"));
@@ -613,11 +738,149 @@ public class ChatAssistantService {
                     m.put("extractedFeaturesRaw", metaRaw);
                 }
                 String llmLog = rs.getString("llm_response_log");
-                m.put("visionAndReasoningTranscript", truncate(llmLog != null && !llmLog.isBlank() ? llmLog : "No LLM transcript recorded (heuristic extraction used).", 4000));
+                m.put("visionAndReasoningTranscript", extractFocusedTranscript(llmLog, effectiveFocus, 6000));
                 m.put("descriptionExcerpt", truncate(String.valueOf(rs.getString("raw_description")), 1000));
                 return m;
             }).list();
         return rows.isEmpty() ? "{\"error\":\"No property with listing_id " + id + "\"}" : safeJson(rows.get(0));
+    }
+
+    private String toolGetStationInfo(Map<String, Object> args) {
+        if (stationCommuteService == null) {
+            return "{\"error\":\"Station commute service unavailable in this environment\"}";
+        }
+        String stationName = str(args.get("station_name"));
+        if (stationName.isBlank()) stationName = str(args.get("station"));
+        if (stationName.isBlank()) return "{\"error\":\"station_name is required\"}";
+        Map<String, Object> details = stationCommuteService.lookupStationDetails(stationName);
+        if (details == null) {
+            return "{\"error\":" + safeJson("No Greater Glasgow station found matching '" + stationName + "'") + "}";
+        }
+        return safeJson(details);
+    }
+
+    public static String extractFocusedTranscript(String llmLog, String focusQuery, int maxChars) {
+        if (llmLog == null || llmLog.isBlank()) {
+            return "No LLM transcript recorded (heuristic extraction used).";
+        }
+        int budget = Math.max(1000, maxChars);
+        if (llmLog.length() <= budget) {
+            return llmLog;
+        }
+
+        int jsonMarkerIdx = llmLog.indexOf("=== FINAL SYNTHESIZED LLM JSON");
+        String bodyPart = jsonMarkerIdx >= 0 ? llmLog.substring(0, jsonMarkerIdx).trim() : llmLog;
+        String jsonFooter = jsonMarkerIdx >= 0 ? llmLog.substring(jsonMarkerIdx).trim() : "";
+        int maxFooterChars = Math.min(2000, budget / 3);
+        if (jsonFooter.length() > maxFooterChars) {
+            jsonFooter = truncate(jsonFooter, maxFooterChars);
+        }
+        String footerBlock = jsonFooter.isEmpty() ? "" : "\n\n" + jsonFooter;
+
+        String[] lines = bodyPart.split("\\r?\\n");
+        Set<String> keywords = extractFocusKeywords(focusQuery);
+        int markerReserve = 200;
+        int bodyBudget = Math.max(300, budget - footerBlock.length() - markerReserve);
+
+        Set<Integer> selected = new TreeSet<>();
+        int usedChars = 0;
+
+        if (!keywords.isEmpty()) {
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                if (line.isBlank()) continue;
+                if (lineContainsAny(line.toLowerCase(Locale.ROOT), keywords)) {
+                    int cost = line.length() + 1;
+                    if (usedChars + cost <= bodyBudget || selected.isEmpty()) {
+                        selected.add(i);
+                        usedChars += cost;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < lines.length; i++) {
+            if (selected.contains(i) || lines[i].isBlank()) continue;
+            if (lines[i].startsWith("===") || lines[i].startsWith("Floorplan ")) {
+                int cost = lines[i].length() + 1;
+                if (usedChars + cost <= bodyBudget) {
+                    selected.add(i);
+                    usedChars += cost;
+                }
+            }
+        }
+
+        for (int i = 0; i < lines.length; i++) {
+            if (selected.contains(i) || lines[i].isBlank()) continue;
+            int cost = lines[i].length() + 1;
+            if (usedChars + cost <= bodyBudget) {
+                selected.add(i);
+                usedChars += cost;
+            }
+        }
+
+        StringBuilder bodyOut = new StringBuilder();
+        int prevIdx = -1;
+        for (int idx : selected) {
+            if (prevIdx >= 0 && idx - prevIdx > 1) {
+                int omitted = idx - prevIdx - 1;
+                bodyOut.append("... [").append(omitted)
+                       .append(" other photo/transcript line(s) omitted; pass focus='<keyword>' to inspect] ...\n");
+            }
+            bodyOut.append(lines[idx]).append('\n');
+            prevIdx = idx;
+        }
+        if (prevIdx >= 0 && lines.length - 1 - prevIdx > 0) {
+            int omitted = lines.length - 1 - prevIdx;
+            bodyOut.append("... [").append(omitted)
+                   .append(" other photo/transcript line(s) omitted; pass focus='<keyword>' to inspect] ...\n");
+        }
+        String bodyStr = bodyOut.toString().trim();
+        int maxBodyAllowed = Math.max(0, budget - footerBlock.length());
+        if (bodyStr.length() > maxBodyAllowed) {
+            bodyStr = maxBodyAllowed <= 1 ? "" : bodyStr.substring(0, maxBodyAllowed - 1) + "…";
+        }
+        return (bodyStr + footerBlock).trim();
+    }
+
+    private static Set<String> extractFocusKeywords(String focusQuery) {
+        if (focusQuery == null || focusQuery.isBlank()) return Set.of();
+        Set<String> stopWords = Set.of(
+            "the", "and", "for", "with", "why", "how", "was", "is", "are", "this", "that",
+            "what", "where", "when", "who", "which", "property", "house", "home", "does",
+            "did", "has", "have", "had", "marked", "mark", "show", "shows", "from", "into",
+            "about", "not", "no", "it", "of", "in", "on", "to", "at", "by", "or", "first", "paid"
+        );
+        Set<String> keywords = new LinkedHashSet<>();
+        for (String tok : focusQuery.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
+            if (tok.length() >= 2 && !stopWords.contains(tok)) {
+                keywords.add(tok);
+            }
+        }
+        String qLower = focusQuery.toLowerCase(Locale.ROOT);
+        if (qLower.contains("park") || qLower.contains("driveway") || qLower.contains("garage") || qLower.contains("car")) {
+            keywords.addAll(List.of("park", "driveway", "garage", "kerb", "car", "off-street", "off street", "vehicle", "bay"));
+        }
+        if (qLower.contains("wc") || qLower.contains("toilet") || qLower.contains("cloakroom") || qLower.contains("bath") || qLower.contains("ensuite")) {
+            keywords.addAll(List.of("wc", "cloakroom", "toilet", "bathroom", "ensuite", "en-suite", "ground floor"));
+        }
+        if (qLower.contains("garden") || qLower.contains("lawn") || qLower.contains("patio") || qLower.contains("sightline") || qLower.contains("exten")) {
+            keywords.addAll(List.of("garden", "lawn", "patio", "french", "bi-fold", "rear", "south", "fence", "deck", "sightline", "extend"));
+        }
+        if (qLower.contains("kitchen") || qLower.contains("utility") || qLower.contains("island")) {
+            keywords.addAll(List.of("kitchen", "worktop", "diner", "island", "utility", "quartz", "cabinetry"));
+        }
+        if (qLower.contains("bed") || qLower.contains("study") || qLower.contains("office")) {
+            keywords.addAll(List.of("bedroom", "king", "double", "wardrobe", "study", "office", "desk"));
+        }
+        return keywords;
+    }
+
+    private static boolean lineContainsAny(String lowerLine, Set<String> keywords) {
+        for (String kw : keywords) {
+            if (lowerLine.contains(kw)) return true;
+        }
+        return false;
     }
 
     private String toolGetLogs(Map<String, Object> args) {
@@ -653,7 +916,7 @@ public class ChatAssistantService {
             out.put("lineCount", tail.size());
             out.put("lines", tail);
             if (!filter.isBlank()) out.put("filter", filter);
-            return safeJson(out);
+            return truncate(safeJson(out), 8000);
         } catch (Exception e) {
             return "{\"error\":" + safeJson("Error reading log tail: " + e.getMessage()) + "}";
         }
@@ -868,11 +1131,13 @@ public class ChatAssistantService {
             out.put("rows", r.rows());
             out.put("rowCount", r.rows().size());
             if (r.truncated()) out.put("note", "Result truncated at the row cap; add filters/LIMIT or aggregate.");
-            return truncate(safeJson(out), 12000);
+            return truncate(safeJson(out), 8000);
         } catch (IllegalArgumentException rejected) {
+            log.warn("Chat run_sql rejected ({}): {}", rejected.getMessage(), truncate(sql.replaceAll("\\s+", " "), 200));
             return "{\"error\":" + safeJson("Query rejected: " + rejected.getMessage()) + "}";
         } catch (Exception e) {
             String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            log.warn("Chat run_sql failed ({}): {}", truncate(msg.replaceAll("\\s+", " "), 200), truncate(sql.replaceAll("\\s+", " "), 200));
             return "{\"error\":" + safeJson("SQL error: " + truncate(msg.replaceAll("\\s+", " "), 400)) + "}";
         }
     }

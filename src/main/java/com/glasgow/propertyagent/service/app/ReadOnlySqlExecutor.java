@@ -200,7 +200,13 @@ public class ReadOnlySqlExecutor {
 
     public QueryResult execute(String rawSql) throws Exception {
         if (dataSource == null) throw new IllegalStateException("Database unavailable");
-        String sql = validate(rawSql);
+        final String sql;
+        try {
+            sql = validate(rawSql);
+        } catch (IllegalArgumentException rejected) {
+            log.warn("Read-only SQL rejected ({}): {}", rejected.getMessage(), compactSql(rawSql));
+            throw rejected;
+        }
         long start = System.currentTimeMillis();
         try (Connection c = dataSource.getConnection()) {
             boolean oldAutoCommit = c.getAutoCommit();
@@ -212,14 +218,27 @@ public class ReadOnlySqlExecutor {
                     st.execute("SET LOCAL statement_timeout = " + timeoutMs);
                     st.setMaxRows(maxRows + 1);
                     try (ResultSet rs = st.executeQuery(sql)) {
-                        return readResult(rs, start);
+                        QueryResult result = readResult(rs, start);
+                        log.info("Read-only SQL executed in {}ms (rows={}, truncated={}): {}",
+                            result.elapsedMs(), result.rows().size(), result.truncated(), compactSql(sql));
+                        return result;
                     }
                 }
             } finally {
                 try { c.rollback(); } catch (Exception ignored) { }
                 try { c.setAutoCommit(oldAutoCommit); c.setReadOnly(oldReadOnly); } catch (Exception ignored) { }
             }
+        } catch (Exception e) {
+            long elapsed = System.currentTimeMillis() - start;
+            log.warn("Read-only SQL failed after {}ms ({}): {}", elapsed, e.getMessage(), compactSql(sql));
+            throw e;
         }
+    }
+
+    private static String compactSql(String sql) {
+        if (sql == null) return "";
+        String single = sql.replaceAll("\\s+", " ").trim();
+        return single.length() > 240 ? single.substring(0, 240) + "…" : single;
     }
 
     private QueryResult readResult(ResultSet rs, long start) throws Exception {

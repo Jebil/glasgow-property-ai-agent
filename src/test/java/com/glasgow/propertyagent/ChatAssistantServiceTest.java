@@ -5,10 +5,12 @@ import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
 import com.glasgow.propertyagent.service.ai.WebSearchClient;
 import com.glasgow.propertyagent.service.ai.ChatAssistantService;
 import com.glasgow.propertyagent.service.app.ReadOnlySqlExecutor;
+import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
+import com.glasgow.propertyagent.model.StationProfile;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import tools.jackson.databind.JsonNode;
@@ -16,6 +18,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import javax.sql.DataSource;
 import java.io.File;
+import java.io.InputStream;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -29,8 +32,11 @@ import java.sql.ResultSetMetaData;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -178,6 +184,14 @@ class ChatAssistantServiceTest {
                     Object val = row.get(methodArgs[0]);
                     return val instanceof Number n ? n.intValue() : 0;
                 }
+                if ("getDouble".equals(name) && methodArgs != null && methodArgs.length == 1) {
+                    Object val = row.get(methodArgs[0]);
+                    return val instanceof Number n ? n.doubleValue() : 0.0;
+                }
+                if ("getBoolean".equals(name) && methodArgs != null && methodArgs.length == 1) {
+                    Object val = row.get(methodArgs[0]);
+                    return val instanceof Boolean b ? b : false;
+                }
                 if ("getObject".equals(name) && methodArgs != null && methodArgs.length == 1) {
                     return row.get(methodArgs[0]);
                 }
@@ -220,6 +234,11 @@ class ChatAssistantServiceTest {
         t.openPropertyInUiQueuesOpenPropertyAction();
         t.clearSessionToolEmitsClearSessionAction();
         t.chatExtractsThinkingSeparatelyFromReply();
+        t.chatStreamListenerEmitsStatusThinkingToolAndDoneEvents();
+        t.stationInfoToolAndPropertyEvidenceExposeStationParkingAndFees();
+        t.all143StationsAnd15SubwayHubsHaveExplicitConsistentParkingMetadata();
+        t.getPropertyEvidencePreservesTailDrivewayPhotoAndSynthesisJsonWhenTranscriptIsLong();
+        t.chatUsesConfiguredNumCtxAndPromptExplainsStationBadgesAndJsonbSql();
         System.out.println("ALL ChatAssistantServiceTest checks PASSED successfully!");
     }
 
@@ -676,5 +695,399 @@ class ChatAssistantServiceTest {
         assertTrue(tools.get(0).startsWith("apply_filters "));
         assertEquals(1, dones.size());
         assertEquals(resp.reply(), dones.get(0).reply());
+    }
+
+    @Test
+    void stationInfoToolAndPropertyEvidenceExposeStationParkingAndFees() {
+        StationCommuteService stationService = new StationCommuteService(null, om);
+        Map<String, Object> fakeRow = new LinkedHashMap<>();
+        fakeRow.put("listing_id", "RM-BRIDGETON-1");
+        fakeRow.put("title", "4 Bed Detached House");
+        fakeRow.put("address", "Springbank Crescent, Belvidere Village, Glasgow, G31 4PZ");
+        fakeRow.put("property_type", "Detached");
+        fakeRow.put("price_gbp", 350000);
+        fakeRow.put("nearest_station_name", "Bridgeton");
+        fakeRow.put("distance_to_station_miles", 0.6);
+        fakeRow.put("station_free_parking", false);
+        fakeRow.put("station_accessibility_category", "A");
+        fakeRow.put("metadata_source", "VISION_LLM");
+        fakeRow.put("metadata_model", "gemma4:e4b");
+        fakeRow.put("analyzed_at", "2026-11-23T10:00:00Z");
+        fakeRow.put("metadata_json", "{\"drivewayCarCapacity\":2}");
+        fakeRow.put("llm_response_log", "Photo [1/1]: Modern detached house.");
+        fakeRow.put("raw_description", "Modern family home in Belvidere Village.");
+
+        ChatAssistantService svc = new ChatAssistantService(
+            new FakeOllama(om), om, fakeJdbcTemplate(fakeRow), null, null,
+            new WebSearchClient(false, 5000), null, null, stationService, "gemma4:e4b", 8192
+        );
+
+        assertTrue(svc.toolDefinitions().stream()
+            .anyMatch(t -> "get_station_info".equals(((Map<?, ?>) t.get("function")).get("name"))));
+
+        String bridgetonJson = svc.executeTool("get_station_info", Map.of("station_name", "Bridgeton"), new ArrayList<>());
+        assertTrue(bridgetonJson.contains("NO_STATION_CAR_PARK"));
+        assertTrue(bridgetonJson.contains("\"parkAndRideSpaces\":0"));
+        assertTrue(bridgetonJson.contains("55.8492"));
+        assertTrue(bridgetonJson.contains("Category C"));
+        assertTrue(bridgetonJson.contains("G40 1BN"));
+        assertTrue(bridgetonJson.contains("CRS: BDG"));
+        assertTrue(bridgetonJson.contains("Shettleston"));
+        assertTrue(bridgetonJson.contains("Cambuslang"));
+        assertTrue(bridgetonJson.contains("\"nearestPaidParking\""));
+        assertTrue(bridgetonJson.contains("\"nearbyPaidCarParks\""));
+        assertTrue(bridgetonJson.contains("Morrisons Barrack Street"));
+        assertTrue(bridgetonJson.contains("Duke Street Multi-Storey"));
+        assertTrue(bridgetonJson.contains("\"googleMapsParkingSearchUrl\""));
+        assertTrue(bridgetonJson.contains("google.com/maps/search/?api=1&query=paid+parking+near+"));
+
+        String argyleJson = svc.executeTool("get_station_info", Map.of("station_name", "Argyle Street"), new ArrayList<>());
+        assertTrue(argyleJson.contains("NO_STATION_CAR_PARK"));
+        assertTrue(argyleJson.contains("\"nearbyPaidCarParks\""));
+        assertTrue(argyleJson.contains("Q-Park") || argyleJson.contains("NCP"));
+        assertTrue(argyleJson.contains("\"googleMapsParkingSearchUrl\""));
+
+        String bishopbriggsJson = svc.executeTool("get_station_info", Map.of("station_name", "Bishopbriggs"), new ArrayList<>());
+        assertTrue(bishopbriggsJson.contains("Kenmure Drive"));
+        assertTrue(bishopbriggsJson.contains("G64 2RJ"));
+
+        String exhibitionJson = svc.executeTool("get_station_info", Map.of("station_name", "Exhibition Centre"), new ArrayList<>());
+        assertTrue(exhibitionJson.contains("SEC"));
+        assertTrue(exhibitionJson.contains("G3 8GS"));
+
+        String partickJson = svc.executeTool("get_station_info", Map.of("station_name", "Partick"), new ArrayList<>());
+        assertTrue(partickJson.contains("Morrisons Partick"));
+        assertTrue(partickJson.contains("G11 6BB"));
+
+        assertEquals("", stationService.resolveStation("Cambuslang").nearestPaidParking());
+        assertEquals("", stationService.resolveStation("Rutherglen").nearestPaidParking());
+
+        String stEnochJson = svc.executeTool("get_station_info", Map.of("station_name", "St Enoch Subway"), new ArrayList<>());
+        assertTrue(stEnochJson.contains("SPT_SUBWAY"));
+        assertTrue(stEnochJson.contains("\"nearbyPaidCarParks\""));
+        assertTrue(stEnochJson.contains("Q-Park") || stEnochJson.contains("St Enoch Centre"));
+        assertTrue(stEnochJson.contains("\"googleMapsParkingSearchUrl\""));
+
+        String cambuslangJson = svc.executeTool("get_station_info", Map.of("station_name", "Cambuslang"), new ArrayList<>());
+        assertTrue(cambuslangJson.contains("FREE_PARK_AND_RIDE"));
+        assertTrue(cambuslangJson.contains("\"parkAndRideSpaces\":256"));
+        assertTrue(cambuslangJson.contains("Bridge Street"));
+        assertTrue(cambuslangJson.contains("G72 7EA"));
+        assertTrue(cambuslangJson.contains("CRS: CBL"));
+
+        String bellshillJson = svc.executeTool("get_station_info", Map.of("station_name", "Bellshill"), new ArrayList<>());
+        assertTrue(bellshillJson.contains("FREE_PARK_AND_RIDE"));
+        assertTrue(bellshillJson.contains("\"parkAndRideSpaces\":177"));
+        assertTrue(bellshillJson.contains("Rooney Way"));
+        assertTrue(bellshillJson.contains("ML4 1BF"));
+        assertTrue(bellshillJson.contains("CRS: BLH"));
+
+        String garrowhillJson = svc.executeTool("get_station_info", Map.of("station_name", "Garrowhill"), new ArrayList<>());
+        assertTrue(garrowhillJson.contains("NO_STATION_CAR_PARK"));
+        assertTrue(garrowhillJson.contains("\"parkAndRideSpaces\":0"));
+        assertTrue(garrowhillJson.contains("G69 1AA"));
+        assertTrue(garrowhillJson.contains("CRS: GAR"));
+
+        String rutherglenJson = svc.executeTool("get_station_info", Map.of("station_name", "Rutherglen"), new ArrayList<>());
+        assertTrue(rutherglenJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(rutherglenJson.contains("\"parkAndRideSpaces\":104"));
+        assertTrue(rutherglenJson.contains("£1.20/day"));
+        assertTrue(rutherglenJson.contains("Regent Drive"));
+        assertTrue(rutherglenJson.contains("G73 1BH"));
+        assertTrue(rutherglenJson.contains("30811"));
+        assertTrue(rutherglenJson.contains("CRS: RUT"));
+
+        String paisleyJson = svc.executeTool("get_station_info", Map.of("station_name", "Paisley Gilmour Street"), new ArrayList<>());
+        assertTrue(paisleyJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(paisleyJson.contains("\"parkAndRideSpaces\":75"));
+        assertTrue(paisleyJson.contains("£3.00/day"));
+        assertTrue(paisleyJson.contains("Old Sneddon Street"));
+        assertTrue(paisleyJson.contains("PA1 1BS"));
+        assertTrue(paisleyJson.contains("CRS: PYG"));
+        assertTrue(paisleyJson.contains("ScotRail"));
+
+        String hamiltonJson = svc.executeTool("get_station_info", Map.of("station_name", "Hamilton Central"), new ArrayList<>());
+        assertTrue(hamiltonJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(hamiltonJson.contains("£6.50/day"));
+        assertTrue(hamiltonJson.contains("Duke Street"));
+        assertTrue(hamiltonJson.contains("ML3 7DT"));
+        assertTrue(hamiltonJson.contains("CRS: HNC"));
+        assertTrue(hamiltonJson.contains("South Lanarkshire Council"));
+
+        String motherwellJson = svc.executeTool("get_station_info", Map.of("station_name", "Motherwell"), new ArrayList<>());
+        assertTrue(motherwellJson.contains("FREE_PARK_AND_RIDE"));
+        assertTrue(motherwellJson.contains("ML1 1BL"));
+        assertTrue(motherwellJson.contains("North Lanarkshire Council"));
+        assertTrue(motherwellJson.contains("CRS: MTH"));
+
+        String hairmyresJson = svc.executeTool("get_station_info", Map.of("station_name", "Hairmyres"), new ArrayList<>());
+        assertTrue(hairmyresJson.contains("FREE_PARK_AND_RIDE"));
+        assertTrue(hairmyresJson.contains("\"parkAndRideSpaces\":518"));
+        assertTrue(hairmyresJson.contains("Redwood Drive"));
+        assertTrue(hairmyresJson.contains("G74 5QG"));
+        assertTrue(hairmyresJson.contains("CRS: HMY"));
+
+        String gourockJson = svc.executeTool("get_station_info", Map.of("station_name", "Gourock"), new ArrayList<>());
+        assertTrue(gourockJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(gourockJson.contains("£3.00/day"));
+        assertTrue(gourockJson.contains("PA19 1QR"));
+
+        String airdrieJson = svc.executeTool("get_station_info", Map.of("station_name", "Airdrie"), new ArrayList<>());
+        assertTrue(airdrieJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(airdrieJson.contains("£1.50/day"));
+        assertTrue(airdrieJson.contains("ML6 9EX"));
+
+        String westertonJson = svc.executeTool("get_station_info", Map.of("station_name", "Westerton"), new ArrayList<>());
+        assertTrue(westertonJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(westertonJson.contains("G61 1PA"));
+
+        String helensburghJson = svc.executeTool("get_station_info", Map.of("station_name", "Helensburgh Central"), new ArrayList<>());
+        assertTrue(helensburghJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(helensburghJson.contains("£3.00/day"));
+        assertTrue(helensburghJson.contains("G84 7QF"));
+
+        String greenockWestJson = svc.executeTool("get_station_info", Map.of("station_name", "Greenock West"), new ArrayList<>());
+        assertTrue(greenockWestJson.contains("PAID_STATION_CAR_PARK"));
+        assertTrue(greenockWestJson.contains("£2.00/day"));
+        assertTrue(greenockWestJson.contains("PA15 1TE"));
+
+        Map<String, String> verifiedFreeStations = Map.of(
+            "Port Glasgow", "PA14 5JN",
+            "Hawkhead", "PA2 7BB",
+            "Jordanhill", "G13 1QL",
+            "Drumry", "G81 2PJ",
+            "Clarkston", "G76 8NE"
+        );
+        for (Map.Entry<String, String> e : verifiedFreeStations.entrySet()) {
+            String freeJson = svc.executeTool("get_station_info", Map.of("station_name", e.getKey()), new ArrayList<>());
+            assertTrue(freeJson.contains("FREE_PARK_AND_RIDE"), "Expected FREE_PARK_AND_RIDE for " + e.getKey());
+            assertTrue(freeJson.contains(e.getValue()), "Expected postcode " + e.getValue() + " for " + e.getKey());
+        }
+
+        for (String noParkStation : List.of("Bishopbriggs", "Cathcart", "Springburn")) {
+            String noParkJson = svc.executeTool("get_station_info", Map.of("station_name", noParkStation), new ArrayList<>());
+            assertTrue(noParkJson.contains("NO_STATION_CAR_PARK"), "Expected NO_STATION_CAR_PARK for " + noParkStation);
+            assertTrue(noParkJson.contains("\"parkAndRideSpaces\":0"), "Expected 0 spaces for " + noParkStation);
+        }
+
+        String shieldsJson = svc.executeTool("get_station_info", Map.of("station_name", "Shields Road"), new ArrayList<>());
+        assertTrue(shieldsJson.contains("SPT_SUBWAY"));
+        assertTrue(shieldsJson.contains("360 Scotland Street"));
+        assertTrue(shieldsJson.contains("G5 8QF"));
+        assertTrue(shieldsJson.contains("£8.15/day"));
+        assertTrue(shieldsJson.contains("£4.75"));
+
+        String evidenceJson = svc.executeTool(
+            "get_property_evidence",
+            Map.of("listing_id", "#1"),
+            new ArrayList<>(),
+            List.of(Map.of("listingId", "RM-BRIDGETON-1", "address", "Springbank Crescent"))
+        );
+        assertTrue(evidenceJson.contains("stationParkingProfile"));
+        assertTrue(evidenceJson.contains("Bridgeton"));
+        assertTrue(evidenceJson.contains("NO_STATION_CAR_PARK"));
+        assertTrue(evidenceJson.contains("G40 1BN"));
+    }
+
+    @Test
+    void getPropertyEvidencePreservesTailDrivewayPhotoAndSynthesisJsonWhenTranscriptIsLong() {
+        StringBuilder transcript = new StringBuilder();
+        transcript.append("=== PER-IMAGE VISION LLM RESPONSES (gemma4:e4b, think=false) ===\n");
+        transcript.append("Floorplan [1/34] (floorplan-01.png): Ground floor hall, WC, lounge, kitchen/diner.\n");
+        for (int i = 2; i <= 32; i++) {
+            transcript.append("Photo [").append(i).append("/34] (photo-").append(i).append(".jpg): ")
+                .append("Spacious internal room with neutral painted walls, double glazing, radiator, carpeted flooring, and modern recessed lighting throughout the living space. ")
+                .append("This room comfortably accommodates standard family furniture with good natural light from the large window.\n");
+        }
+        transcript.append("Photo [33/34] (photo-30.jpg): Rear and side exterior featuring a gravel driveway for 2 cars and timber boundary fence.\n");
+        transcript.append("Photo [34/34] (photo-31.jpg): Slate-tiled roof extension.\n\n");
+        transcript.append("=== FINAL SYNTHESIZED LLM JSON (gemma4:e4b) ===\n");
+        transcript.append("{\"hasDownstairsWc\":true,\"drivewayCarCapacity\":2,\"garageType\":\"None\"}");
+
+        assertTrue(transcript.length() > 8000);
+
+        Map<String, Object> fakeRow = new LinkedHashMap<>();
+        fakeRow.put("listing_id", "RM-92072379");
+        fakeRow.put("title", "4 Bed Detached");
+        fakeRow.put("address", "12 Sample Drive");
+        fakeRow.put("property_type", "Detached");
+        fakeRow.put("price_gbp", 410000);
+        fakeRow.put("metadata_source", "VISION_LLM");
+        fakeRow.put("metadata_model", "gemma4:e4b");
+        fakeRow.put("analyzed_at", "2026-11-23T10:49:58Z");
+        fakeRow.put("metadata_json", "{\"drivewayCarCapacity\":2}");
+        fakeRow.put("llm_response_log", transcript.toString());
+        fakeRow.put("raw_description", "Modern family home.");
+
+        FakeOllama fake = new FakeOllama(om);
+        fake.script.add("""
+            {"message":{"role":"assistant","content":"","tool_calls":[
+              {"function":{"name":"get_property_evidence","arguments":{"listing_id":"#1"}}}]}}
+            """);
+        fake.script.add("""
+            {"message":{"role":"assistant","content":"Photo 33 shows a gravel driveway for 2 cars."}}
+            """);
+
+        ChatAssistantService svc = new ChatAssistantService(
+            fake, om, fakeJdbcTemplate(fakeRow), null, null, new WebSearchClient(false, 5000), "gemma4:e4b"
+        );
+
+        String focused = ChatAssistantService.extractFocusedTranscript(transcript.toString(), "why does it say driveway parking", 6000);
+        assertTrue(focused.length() <= 6000);
+        assertTrue(focused.contains("Photo [33/34]"));
+        assertTrue(focused.contains("gravel driveway for 2 cars"));
+        assertTrue(focused.contains("=== FINAL SYNTHESIZED LLM JSON (gemma4:e4b) ==="));
+        assertTrue(focused.contains("\"drivewayCarCapacity\":2"));
+
+        ChatAssistantService.ChatResponse resp = svc.chat(new ChatAssistantService.ChatRequest(
+            List.of(new ChatAssistantService.ChatMessage("user", "why does property #1 say driveway parking?")),
+            Map.of("maxPrice", 450000),
+            List.of(Map.of("listingId", "RM-92072379", "address", "12 Sample Drive"))
+        ));
+        assertTrue(resp.reply().contains("gravel driveway"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> secondMsgs = (List<Map<String, Object>>) fake.requests.get(1).get("messages");
+        String toolPayload = String.valueOf(secondMsgs.get(secondMsgs.size() - 1).get("content"));
+        assertTrue(toolPayload.contains("gravel driveway for 2 cars"));
+        assertTrue(toolPayload.contains("FINAL SYNTHESIZED LLM JSON"));
+    }
+
+    @Test
+    void chatUsesConfiguredNumCtxAndPromptExplainsStationBadgesAndJsonbSql() {
+        FakeOllama fakeDefault = new FakeOllama(om);
+        fakeDefault.script.add("{\"message\":{\"role\":\"assistant\",\"content\":\"Ok.\"}}");
+        ChatAssistantService defaultSvc = service(fakeDefault, true);
+        defaultSvc.chat(request("hi"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> optsDefault = (Map<String, Object>) fakeDefault.requests.get(0).get("options");
+        assertEquals(8192, optsDefault.get("num_ctx"));
+
+        FakeOllama fakeCustom = new FakeOllama(om);
+        fakeCustom.script.add("{\"message\":{\"role\":\"assistant\",\"content\":\"Ok.\"}}");
+        ChatAssistantService customSvc = new ChatAssistantService(
+            fakeCustom, om, (JdbcTemplate) null, null, new FakeSql(),
+            new WebSearchClient(true, 5000), null, null, new StationCommuteService(null, om),
+            "gemma4:e4b", 12288
+        );
+        customSvc.chat(request("hi"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> optsCustom = (Map<String, Object>) fakeCustom.requests.get(0).get("options");
+        assertEquals(12288, optsCustom.get("num_ctx"));
+
+        String prompt = customSvc.buildSystemPrompt(new ChatAssistantService.ChatRequest(
+            List.of(new ChatAssistantService.ChatMessage("user", "explain paid parking")),
+            Map.of("maxPrice", 450000),
+            List.of(Map.of(
+                "listingId", "RM-1",
+                "address", "Springbank Crescent",
+                "priceGbp", 350000,
+                "type", "Detached",
+                "score", 96,
+                "doorToTargetMins", 12,
+                "station", "Bridgeton",
+                "stationFreeParking", false,
+                "stationParkingSpaces", 0,
+                "stationAccessibilityCategory", "A"
+            ))
+        ));
+        assertTrue(prompt.contains("Paid Parking (<Station>) • Cat A"));
+        assertTrue(prompt.contains("get_station_info"));
+        assertTrue(prompt.contains("metadata_json::jsonb"));
+        assertTrue(prompt.contains("No station car park, Cat A"));
+    }
+
+    @Test
+    void all143StationsAnd15SubwayHubsHaveExplicitConsistentParkingMetadata() throws Exception {
+        JsonNode root;
+        try (InputStream is = StationCommuteService.class.getResourceAsStream("/data/glasgow-transit-network.json")) {
+            assertNotNull(is, "Missing /data/glasgow-transit-network.json");
+            root = om.readTree(is);
+        }
+        JsonNode scotrailNodes = root.path("scotrailStations");
+        JsonNode subwayNodes = root.path("subwayHubs");
+        JsonNode paidCarParkNodes = root.path("publicPaidCarParks");
+        assertEquals(143, scotrailNodes.size());
+        assertEquals(15, subwayNodes.size());
+        assertTrue(paidCarParkNodes.size() >= 50, "Expected >=50 publicPaidCarParks, got " + paidCarParkNodes.size());
+
+        StationCommuteService stationService = new StationCommuteService(null, om);
+        Pattern ukPostcodePattern = Pattern.compile(".*\\b[A-Z]{1,2}[0-9][0-9A-Z]? [0-9][A-Z]{2}\\b.*");
+
+        for (JsonNode cpNode : paidCarParkNodes) {
+            String cpName = cpNode.path("name").asString("");
+            String cpOp = cpNode.path("operator").asString("");
+            String cpAddr = cpNode.path("address").asString("");
+            String cpFee = cpNode.path("feeSummary").asString("");
+            double cpLat = cpNode.path("lat").asDouble(0.0);
+            double cpLon = cpNode.path("lon").asDouble(0.0);
+            assertFalse(cpName.isBlank(), "Paid car park name blank");
+            assertFalse(cpOp.isBlank(), "Paid car park operator blank: " + cpName);
+            assertTrue(ukPostcodePattern.matcher(cpAddr).matches(), "Invalid/missing UK postcode for paid car park " + cpName + ": " + cpAddr);
+            assertFalse(cpFee.isBlank(), "Paid car park feeSummary blank: " + cpName);
+            assertTrue(cpLat != 0.0 && cpLon != 0.0, "Missing lat/lon for paid car park: " + cpName);
+        }
+
+        Set<String> validAccessCats = Set.of("A", "B1", "B2", "B3", "C");
+        int freeCount = 0;
+        int paidCount = 0;
+        int noCarParkCount = 0;
+
+        for (JsonNode stNode : scotrailNodes) {
+            String name = stNode.path("name").asString("");
+            assertFalse(name.isBlank(), "Station name blank");
+            assertFalse(stNode.path("parkingFeeSummary").asString("").isBlank(), "Missing parkingFeeSummary in JSON for " + name);
+            assertFalse(stNode.path("parkingOperator").asString("").isBlank(), "Missing parkingOperator in JSON for " + name);
+            assertFalse(stNode.path("parkingInfoUrl").asString("").isBlank(), "Missing parkingInfoUrl in JSON for " + name);
+            String loc = stNode.path("parkingLocation").asString("");
+            String fac = stNode.path("stationFacilities").asString("");
+            assertFalse(loc.isBlank(), "Missing parkingLocation in JSON for " + name);
+            assertTrue(ukPostcodePattern.matcher(loc).matches(), "Missing/invalid UK postcode in parkingLocation for " + name + ": " + loc);
+            assertFalse(fac.isBlank(), "Missing stationFacilities in JSON for " + name);
+            assertTrue(fac.contains("CRS: "), "Missing CRS code in stationFacilities for " + name + ": " + fac);
+
+            StationProfile p = stationService.resolveStation(name);
+            assertEquals(name, p.stationName());
+            assertTrue(validAccessCats.contains(p.accessibilityCategory()), "Invalid ORR accessCat for " + name + ": " + p.accessibilityCategory());
+            assertEquals(loc, p.parkingLocation());
+            assertEquals(fac, p.stationFacilities());
+            String feeLower = p.parkingFeeSummary().toLowerCase(Locale.ROOT);
+            if (p.freeParkAndRide()) {
+                freeCount++;
+                assertTrue(p.parkAndRideSpaces() > 0, "Free P&R station must have >0 spaces: " + name);
+                assertEquals("FREE_PARK_AND_RIDE", p.parkingStatus(), name);
+                assertTrue(feeLower.contains("free"), "Free P&R fee summary must indicate free: " + name);
+                assertEquals("", p.nearestPaidParking(), "Free P&R station must not set nearestPaidParking: " + name);
+            } else if (p.parkAndRideSpaces() > 0) {
+                paidCount++;
+                assertEquals("PAID_STATION_CAR_PARK", p.parkingStatus(), name);
+                assertFalse(p.parkingFeeSummary().isBlank(), name);
+                assertFalse(p.parkingFeeSummary().startsWith("No "), "Paid station cannot say 'No ...': " + name);
+                assertFalse(p.nearestFreeParkAndRide().isBlank(), "Paid station must include nearestFreeParkAndRide: " + name);
+                assertEquals("", p.nearestPaidParking(), "Paid station car park must not set nearestPaidParking: " + name);
+            } else {
+                noCarParkCount++;
+                assertEquals("NO_STATION_CAR_PARK", p.parkingStatus(), name);
+                assertTrue(p.parkingFeeSummary().contains("No "), "Zero-space station fee summary should state 'No ...': " + name);
+                assertFalse(p.nearestFreeParkAndRide().isBlank(), "No-car-park station must include nearestFreeParkAndRide: " + name);
+                assertFalse(p.nearestPaidParking().isBlank(), "No-car-park station must include nearestPaidParking: " + name);
+            }
+        }
+        assertEquals(70, freeCount);
+        assertEquals(8, paidCount);
+        assertEquals(65, noCarParkCount);
+
+        for (JsonNode hubNode : subwayNodes) {
+            String name = hubNode.path("name").asString("");
+            assertFalse(name.isBlank(), "Subway hub name blank");
+            assertTrue(hubNode.has("prSpaces") && hubNode.get("prSpaces").isNumber(), "Missing prSpaces for subway " + name);
+            assertFalse(hubNode.path("parkingFeeSummary").asString("").isBlank(), "Missing parkingFeeSummary for subway " + name);
+            assertFalse(hubNode.path("parkingOperator").asString("").isBlank(), "Missing parkingOperator for subway " + name);
+            assertFalse(hubNode.path("parkingInfoUrl").asString("").isBlank(), "Missing parkingInfoUrl for subway " + name);
+            String loc = hubNode.path("parkingLocation").asString("");
+            String fac = hubNode.path("stationFacilities").asString("");
+            assertFalse(loc.isBlank(), "Missing parkingLocation for subway " + name);
+            assertTrue(ukPostcodePattern.matcher(loc).matches(), "Missing/invalid UK postcode for subway " + name + ": " + loc);
+            assertFalse(fac.isBlank(), "Missing stationFacilities for subway " + name);
+        }
     }
 }

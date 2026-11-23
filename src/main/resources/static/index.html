@@ -960,8 +960,9 @@
                                 </template>
 
                                 <span class="px-2.5 py-1 rounded-md font-semibold border"
-                                      :class="prop.stationProfile?.freeParkAndRide ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'"
-                                      x-text="(prop.stationProfile?.freeParkAndRide ? '🅿️ Free P&R (' + prop.nearestStationName + ')' : '🅿️ Paid Parking (' + prop.nearestStationName + ')') + ' • Cat ' + (prop.stationProfile?.accessibilityCategory || 'B')"></span>
+                                      :class="prop.stationProfile?.freeParkAndRide ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : ((prop.stationProfile?.parkAndRideSpaces || 0) > 0 ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-slate-100 text-slate-700 border-slate-300')"
+                                      :title="(prop.stationProfile?.parkingFeeSummary || '') + (prop.stationProfile?.parkingOperator && prop.stationProfile.parkingOperator !== 'None' ? ' • Operator: ' + prop.stationProfile.parkingOperator : '') + (prop.stationProfile?.parkingLocation ? ' • Location: ' + prop.stationProfile.parkingLocation : '') + (prop.stationProfile?.stationFacilities ? ' • ' + prop.stationProfile.stationFacilities : '') + (prop.stationProfile?.nearestPaidParking ? ' • Nearest Paid Parking: ' + prop.stationProfile.nearestPaidParking : '') + (prop.stationProfile?.nearestFreeParkAndRide ? ' • Nearest Free P&R: ' + prop.stationProfile.nearestFreeParkAndRide : '') + (prop.stationProfile?.accessibilityNotes ? ' • ' + prop.stationProfile.accessibilityNotes : '')"
+                                      x-text="(prop.stationProfile?.freeParkAndRide ? ('🅿️ Free P&R (' + prop.nearestStationName + ')') : ((prop.stationProfile?.parkAndRideSpaces || 0) > 0 ? ('🅿️ Paid P&R (' + prop.nearestStationName + ': ' + (prop.stationProfile?.parkingFeeSummary || 'Paid').split('(')[0].trim() + ')') : ('🚆 No Station Car Park (' + prop.nearestStationName + ')'))) + ' • Cat ' + (prop.stationProfile?.accessibilityCategory || 'B')"></span>
 
                                 <span class="px-2.5 py-1 rounded-md font-semibold border"
                                       :class="prop.metadata.directGardenAccessFromLiving ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'"
@@ -1247,6 +1248,43 @@
                                 <span x-text="getCommuteButtonLabel(selectedProperty.listingId)"></span>
                             </button>
                         </div>
+
+                        <template x-if="selectedProperty.stationProfile">
+                            <div class="bg-slate-800/80 border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] text-slate-200 space-y-1">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <span class="font-semibold text-emerald-300"
+                                          x-text="'🚆 Nearest Station: ' + (selectedProperty.stationProfile.stationName || selectedProperty.nearestStationName) + ' (' + Number(selectedProperty.distanceToStationMiles || 0).toFixed(1) + ' mi)' + (selectedProperty.stationProfile.corridor ? ' • ' + selectedProperty.stationProfile.corridor : '') + (selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins ? ' • ' + selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins + 'm fastest (' + (selectedProperty.stationProfile.trainsPerHourPeak || 0) + '/hr peak)' : '')"></span>
+                                    <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-medium"
+                                          x-text="'ORR Cat ' + (selectedProperty.stationProfile.accessibilityCategory || 'B') + (selectedProperty.stationProfile.accessibilityNotes ? ' — ' + selectedProperty.stationProfile.accessibilityNotes : '')"></span>
+                                </div>
+                                <div class="text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <span class="font-semibold"
+                                          :class="selectedProperty.stationProfile.freeParkAndRide ? 'text-emerald-300' : ((selectedProperty.stationProfile.parkAndRideSpaces || 0) > 0 ? 'text-amber-300' : 'text-slate-400')"
+                                          x-text="selectedProperty.stationProfile.freeParkAndRide ? ('🅿️ Free Park & Ride (' + selectedProperty.stationProfile.parkAndRideSpaces + ' spaces)') : ((selectedProperty.stationProfile.parkAndRideSpaces || 0) > 0 ? ('🅿️ Paid Station Car Park (' + selectedProperty.stationProfile.parkAndRideSpaces + ' spaces)') : '🚫 No Station Car Park')"></span>
+                                    <span x-show="selectedProperty.stationProfile.parkingFeeSummary"
+                                          x-text="'• ' + selectedProperty.stationProfile.parkingFeeSummary"></span>
+                                    <span x-show="selectedProperty.stationProfile.parkingOperator && selectedProperty.stationProfile.parkingOperator !== 'None'"
+                                          class="text-slate-400"
+                                          x-text="'(' + selectedProperty.stationProfile.parkingOperator + ')'"></span>
+                                </div>
+                                <div x-show="selectedProperty.stationProfile.parkingLocation"
+                                     class="text-slate-300 text-[11px]"
+                                     x-text="'📍 Location: ' + selectedProperty.stationProfile.parkingLocation"></div>
+                                <div x-show="selectedProperty.stationProfile.stationFacilities"
+                                     class="text-slate-400 text-[11px]"
+                                     x-text="'ℹ️ Station & Parking Info: ' + selectedProperty.stationProfile.stationFacilities"></div>
+                                <div x-show="selectedProperty.stationProfile.nearestPaidParking"
+                                     class="text-amber-300/90 text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <span x-text="'💳 Nearest Paid Parking: ' + selectedProperty.stationProfile.nearestPaidParking"></span>
+                                    <a :href="'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent('paid parking near ' + (selectedProperty.stationProfile.stationName || selectedProperty.nearestStationName) + ' Station Glasgow')"
+                                       target="_blank" rel="noopener noreferrer"
+                                       class="underline text-sky-300 hover:text-sky-200 font-medium shrink-0">Search Google Maps ↗</a>
+                                </div>
+                                <div x-show="selectedProperty.stationProfile.nearestFreeParkAndRide"
+                                     class="text-emerald-300/90 text-[11px]"
+                                     x-text="'🅿️ Nearest Free P&R: ' + selectedProperty.stationProfile.nearestFreeParkAndRide"></div>
+                            </div>
+                        </template>
 
                         <div x-show="isCommuteLoading(selectedProperty.listingId)"
                              class="bg-emerald-950/60 border border-emerald-500/40 p-3 rounded-lg text-emerald-200 text-xs flex items-center gap-2.5 animate-pulse">

@@ -889,7 +889,14 @@ window.propertyAgentApp = function propertyAgentApp() {
                 bedrooms: r.bedrooms,
                 score: r.overallScore,
                 doorToTargetMins: r.doorToTargetMins,
-                station: r.nearestStationName
+                station: r.nearestStationName,
+                stationFreeParking: !!(r.stationProfile && r.stationProfile.freeParkAndRide),
+                stationParkingSpaces: r.stationProfile ? (r.stationProfile.parkAndRideSpaces || 0) : 0,
+                stationParkingFee: r.stationProfile ? (r.stationProfile.parkingFeeSummary || '') : '',
+                stationAccessibilityCategory: r.stationProfile ? (r.stationProfile.accessibilityCategory || '') : '',
+                stationParkingLocation: r.stationProfile ? (r.stationProfile.parkingLocation || '') : '',
+                stationFacilities: r.stationProfile ? (r.stationProfile.stationFacilities || '') : '',
+                stationNearestPaidParking: r.stationProfile ? (r.stationProfile.nearestPaidParking || '') : ''
             }));
             return { filters: f, topResults: top };
         },

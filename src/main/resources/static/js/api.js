@@ -158,7 +158,7 @@ window.PropertyAgentApi = (function () {
                         donePayload = parsed;
                         if (h.onDone) h.onDone(parsed);
                     } else if (eventName === 'error') {
-                        const err = new Error(parsed.message || 'Chat stream failed');
+                        const err = new Error(parsed.error || parsed.message || 'Chat stream failed');
                         err.isStreamError = true;
                         throw err;
                     }
