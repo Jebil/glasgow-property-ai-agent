@@ -29,13 +29,19 @@ import java.util.regex.Pattern;
 public class ScottishOfferAndLbttService {
 
     private static final Pattern EXPLICIT_HR_VALUE_PATTERN = Pattern.compile(
-        "home\\s+report\\s+(?:valuation|value|val)?[^£0-9]{0,35}£\\s*([0-9]{2,3}(?:,[0-9]{3})+|\\d{3}\\s*k\\b)",
-        Pattern.CASE_INSENSITIVE
+        "(?i)(?:home\\s*report(?:\\s*(?:\\d{4}\\s*)?(?:valuation|value|val|figure|price|survey))?|\\bhr\\s*(?:valuation|value|val))\\s*(?:of|is|at|:|-|–|\\s)*[^£0-9\\n]{0,20}£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{5,7}|[0-9]{2,3}(?:\\.[0-9]+)?\\s*k\\b)"
     );
 
     private static final Pattern BELOW_HR_PATTERN = Pattern.compile(
-        "£\\s*([0-9]{1,3}(?:,[0-9]{3})+|\\d{1,2}\\s*k)\\s+(?:below|under)\\s+home\\s+report",
-        Pattern.CASE_INSENSITIVE
+        "(?i)£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\\.[0-9]+)?\\s*k\\b|[0-9]{4,6})\\s+(?:below|under)\\s+(?:the\\s+)?(?:home\\s*report|hr\\b)"
+    );
+
+    private static final Pattern EXTERIOR_AREA_CONTEXT_PATTERN = Pattern.compile(
+        "(?i)\\b(?:garden|plot|site|land|grounds|patio|deck|decking|driveway|garage|outbuilding|paddock|acre|acres|courtyard|balcony|terrace)\\b"
+    );
+
+    private static final Pattern INTERNAL_AREA_CONTEXT_PATTERN = Pattern.compile(
+        "(?i)\\b(?:floor\\s*area|internal\\s*(?:floor\\s*)?area|gia|gross\\s*internal|approx(?:\\.|imately)?\\s*(?:total\\s*)?(?:floor|internal)|living\\s*space|accommodation)\\b"
     );
 
     private static final Pattern FLOOR_AREA_SQM_PATTERN = Pattern.compile(
@@ -112,21 +118,26 @@ public class ScottishOfferAndLbttService {
 
         int premiumPctApplied;
         int closingPrice;
-        if (isFixedPrice && userOverridePct == null) {
-            premiumPctApplied = 0;
-            closingPrice = asking;
+        if (isFixedPrice) {
+            if (userOverridePct != null && userOverridePct < 0) {
+                premiumPctApplied = userOverridePct;
+                closingPrice = Math.max(0, (int) Math.round(asking * (1.0 + (userOverridePct / 100.0))));
+            } else {
+                premiumPctApplied = 0;
+                closingPrice = asking;
+            }
         } else if (userOverridePct != null) {
             premiumPctApplied = userOverridePct;
-            closingPrice = (int) Math.round(asking * (1.0 + (userOverridePct / 100.0)));
-        } else if (hrVerified && estimatedHr > asking) {
-            // When Home Report is already set above "Offers Over" marketing price (classic Scottish pricing),
-            // properties in top-tier areas typically close ~2% above HR, or right around HR elsewhere
+            closingPrice = Math.max(0, (int) Math.round(asking * (1.0 + (userOverridePct / 100.0))));
+        } else if (hrVerified) {
+            // Properties with a verified Home Report (including HR <= asking) close ~2% above HR in top-tier
+            // catchments or right around HR valuation elsewhere — avoiding any artificial cliff when HR <= asking.
             boolean isTopTier = schoolAndArea != null && "TOP_TIER".equalsIgnoreCase(schoolAndArea.attainmentTier());
             closingPrice = isTopTier ? (int) Math.round(estimatedHr * 1.02) : estimatedHr;
             premiumPctApplied = asking > 0 ? (int) Math.round(((closingPrice - asking) * 100.0) / asking) : 0;
         } else {
-            premiumPctApplied = isFixedPrice ? 0 : areaTypicalPct;
-            closingPrice = (int) Math.round(asking * (1.0 + (premiumPctApplied / 100.0)));
+            premiumPctApplied = areaTypicalPct;
+            closingPrice = Math.max(0, (int) Math.round(asking * (1.0 + (premiumPctApplied / 100.0))));
         }
 
         int offersOverPremiumGbp = Math.max(0, closingPrice - asking);
@@ -183,7 +194,7 @@ public class ScottishOfferAndLbttService {
         Matcher m1 = EXPLICIT_HR_VALUE_PATTERN.matcher(rawDescription);
         if (m1.find()) {
             Integer val = parseGbpToken(m1.group(1));
-            if (val != null && val >= 40_000 && val <= 5_000_000) {
+            if (val != null && val >= 50_000 && val <= 5_000_000) {
                 return val;
             }
         }
@@ -191,7 +202,7 @@ public class ScottishOfferAndLbttService {
         Matcher m2 = BELOW_HR_PATTERN.matcher(rawDescription);
         if (m2.find() && askingPrice > 0) {
             Integer discount = parseGbpToken(m2.group(1));
-            if (discount != null && discount > 0 && discount <= 250_000) {
+            if (discount != null && discount > 0 && discount <= 500_000) {
                 return askingPrice + discount;
             }
         }
@@ -201,27 +212,42 @@ public class ScottishOfferAndLbttService {
     public Double extractFloorAreaSqmFromDescription(String rawDescription) {
         if (rawDescription == null || rawDescription.isBlank()) return null;
 
-        Matcher sqmMatcher = FLOOR_AREA_SQM_PATTERN.matcher(rawDescription);
-        if (sqmMatcher.find()) {
-            try {
-                double sqm = Double.parseDouble(sqmMatcher.group(1));
-                if (sqm >= 30.0 && sqm <= 1_200.0) {
-                    return Math.round(sqm * 10.0) / 10.0;
-                }
-            } catch (NumberFormatException ignored) {}
+        Double sqmCandidate = selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQM_PATTERN, 1.0);
+        if (sqmCandidate != null) {
+            return sqmCandidate;
         }
 
-        Matcher sqftMatcher = FLOOR_AREA_SQFT_PATTERN.matcher(rawDescription);
-        if (sqftMatcher.find()) {
+        return selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQFT_PATTERN, 0.092903);
+    }
+
+    private static Double selectBestFloorAreaCandidate(String text, Pattern pattern, double factorToSqm) {
+        Matcher matcher = pattern.matcher(text);
+        Double firstNeutral = null;
+        while (matcher.find()) {
             try {
-                double sqft = Double.parseDouble(sqftMatcher.group(1).replace(",", ""));
-                double sqm = sqft * 0.092903;
-                if (sqm >= 30.0 && sqm <= 1_200.0) {
+                double rawVal = Double.parseDouble(matcher.group(1).replace(",", ""));
+                double sqm = rawVal * factorToSqm;
+                if (sqm < 25.0 || sqm > 800.0) {
+                    continue;
+                }
+                int winStart = Math.max(0, matcher.start() - 55);
+                int winEnd = Math.min(text.length(), matcher.end() + 35);
+                String window = text.substring(winStart, winEnd);
+                boolean hasInternalContext = INTERNAL_AREA_CONTEXT_PATTERN.matcher(window).find();
+                boolean hasExteriorContext = EXTERIOR_AREA_CONTEXT_PATTERN.matcher(window).find();
+
+                if (hasInternalContext) {
                     return Math.round(sqm * 10.0) / 10.0;
+                }
+                if (hasExteriorContext) {
+                    continue;
+                }
+                if (firstNeutral == null) {
+                    firstNeutral = Math.round(sqm * 10.0) / 10.0;
                 }
             } catch (NumberFormatException ignored) {}
         }
-        return null;
+        return firstNeutral;
     }
 
     private static Integer parseGbpToken(String token) {
@@ -229,8 +255,8 @@ public class ScottishOfferAndLbttService {
         String clean = token.toLowerCase(Locale.ROOT).replace(",", "").trim();
         try {
             if (clean.endsWith("k")) {
-                int thousands = Integer.parseInt(clean.substring(0, clean.length() - 1).trim());
-                return thousands * 1_000;
+                double thousands = Double.parseDouble(clean.substring(0, clean.length() - 1).trim());
+                return (int) Math.round(thousands * 1_000.0);
             }
             return Integer.parseInt(clean);
         } catch (NumberFormatException e) {

@@ -3,6 +3,14 @@ package com.glasgow.propertyagent.service.app;
 import com.glasgow.propertyagent.entity.UserPropertyStateEntity;
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
 import com.glasgow.propertyagent.repository.UserPropertyStateRepository;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -14,19 +22,27 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * FEAT-05 & FEAT-06: Manages persistent buyer shortlist, hide/dismiss, viewing status/notes,
- * and inspected Home Report fields in PostgreSQL (with in-memory fallback for standalone unit tests).
+ * FEAT-05 & FEAT-06 / B4-11: Manages persistent buyer shortlist, hide/dismiss, viewing status/notes,
+ * and inspected Home Report fields in PostgreSQL with validated DTOs and atomic upsert support.
  */
 @Service
 public class BuyerWorkflowService {
 
+    private static final Logger log = LoggerFactory.getLogger(BuyerWorkflowService.class);
+    private static final Set<String> ALLOWED_VIEWING_STATUSES = Set.of("NONE", "BOOKED", "VISITED", "OFFER_PLACED");
+
     public record WorkflowUpdateRequest(
         Boolean shortlisted,
         Boolean hidden,
+        @Pattern(regexp = "^(?i)(NONE|BOOKED|VISITED|OFFER_PLACED)?$", message = "viewingStatus must be NONE, BOOKED, VISITED, or OFFER_PLACED")
         String viewingStatus,
+        @Size(max = 4000, message = "viewingNotes cannot exceed 4000 characters")
         String viewingNotes,
+        @Min(0) @Max(20_000_000)
         Integer homeReportValuationGbp,
+        @DecimalMin("0.0") @DecimalMax("5000.0")
         Double floorAreaSqm,
+        @Pattern(regexp = "^(?i)[A-H]?$", message = "councilTaxBand must be A-H")
         String councilTaxBand
     ) {}
 
@@ -38,7 +54,6 @@ public class BuyerWorkflowService {
 
     private final UserPropertyStateRepository repository;
     private final ObjectMapper objectMapper;
-    // Fallback store when repository is null in standalone non-Spring unit tests
     private final Map<String, UserPropertyStateEntity> fallbackMemoryStore = new ConcurrentHashMap<>();
 
     public BuyerWorkflowService() {
@@ -83,35 +98,82 @@ public class BuyerWorkflowService {
 
     @Transactional
     public BuyerWorkflowState updateWorkflow(String listingId, WorkflowUpdateRequest req) {
-        UserPropertyStateEntity entity = findOrCreate(listingId);
-        if (req.shortlisted() != null) {
-            entity.setShortlisted(req.shortlisted());
-            if (req.shortlisted()) {
-                entity.setHidden(false);
-            }
+        if (listingId == null || listingId.isBlank() || listingId.length() > 128) {
+            throw new IllegalArgumentException("Valid listingId (<= 128 characters) is required");
         }
-        if (req.hidden() != null) {
-            entity.setHidden(req.hidden());
-            if (req.hidden()) {
-                entity.setShortlisted(false);
-            }
+        if (req == null) {
+            throw new IllegalArgumentException("Workflow update body is required");
         }
+        Boolean effShortlisted = req.shortlisted();
+        Boolean effHidden = req.hidden();
+        if (Boolean.TRUE.equals(effShortlisted)) {
+            effHidden = false;
+        } else if (Boolean.TRUE.equals(effHidden)) {
+            effShortlisted = false;
+        }
+
+        String effViewingStatus = null;
         if (req.viewingStatus() != null && !req.viewingStatus().isBlank()) {
-            entity.setViewingStatus(req.viewingStatus().trim().toUpperCase(Locale.ROOT));
+            String upper = req.viewingStatus().trim().toUpperCase(Locale.ROOT);
+            if (!ALLOWED_VIEWING_STATUSES.contains(upper)) {
+                throw new IllegalArgumentException("Invalid viewingStatus: " + req.viewingStatus());
+            }
+            effViewingStatus = upper;
         }
-        if (req.viewingNotes() != null) {
-            entity.setViewingNotes(req.viewingNotes());
-        }
-        if (req.homeReportValuationGbp() != null) {
-            entity.setHomeReportValuationGbp(req.homeReportValuationGbp() > 0 ? req.homeReportValuationGbp() : null);
-        }
-        if (req.floorAreaSqm() != null) {
-            entity.setFloorAreaSqm(req.floorAreaSqm() > 0 ? req.floorAreaSqm() : null);
-        }
+
+        String effTaxBand = null;
         if (req.councilTaxBand() != null) {
-            entity.setCouncilTaxBand(req.councilTaxBand().isBlank() ? null : req.councilTaxBand().trim().toUpperCase(Locale.ROOT));
+            if (!req.councilTaxBand().isBlank()) {
+                String upperBand = req.councilTaxBand().trim().toUpperCase(Locale.ROOT);
+                if (!upperBand.matches("^[A-H]$")) {
+                    throw new IllegalArgumentException("Invalid councilTaxBand (must be A-H): " + req.councilTaxBand());
+                }
+                effTaxBand = upperBand;
+            }
         }
-        entity.setUpdatedAt(Instant.now());
+
+        Integer effHrVal = req.homeReportValuationGbp() != null
+            ? (req.homeReportValuationGbp() > 0 ? req.homeReportValuationGbp() : null)
+            : null;
+        Double effFloorSqm = req.floorAreaSqm() != null
+            ? (req.floorAreaSqm() > 0 ? req.floorAreaSqm() : null)
+            : null;
+        Instant now = Instant.now();
+
+        if (repository != null) {
+            try {
+                int affected = repository.upsertWorkflowStateAtomic(
+                    listingId,
+                    effShortlisted,
+                    effHidden,
+                    effViewingStatus,
+                    req.viewingNotes() != null,
+                    req.viewingNotes(),
+                    req.homeReportValuationGbp() != null,
+                    effHrVal,
+                    req.floorAreaSqm() != null,
+                    effFloorSqm,
+                    req.councilTaxBand() != null,
+                    effTaxBand,
+                    now
+                );
+                if (affected > 0) {
+                    return repository.findById(listingId).map(this::toDto).orElse(BuyerWorkflowState.empty());
+                }
+            } catch (Exception upsertEx) {
+                log.debug("Atomic workflow upsert fell back to JPA read-modify-save for {}: {}", listingId, upsertEx.getMessage());
+            }
+        }
+
+        UserPropertyStateEntity entity = findOrCreate(listingId);
+        if (effShortlisted != null) entity.setShortlisted(effShortlisted);
+        if (effHidden != null) entity.setHidden(effHidden);
+        if (effViewingStatus != null) entity.setViewingStatus(effViewingStatus);
+        if (req.viewingNotes() != null) entity.setViewingNotes(req.viewingNotes());
+        if (req.homeReportValuationGbp() != null) entity.setHomeReportValuationGbp(effHrVal);
+        if (req.floorAreaSqm() != null) entity.setFloorAreaSqm(effFloorSqm);
+        if (req.councilTaxBand() != null) entity.setCouncilTaxBand(effTaxBand);
+        entity.setUpdatedAt(now);
         return toDto(saveEntity(entity));
     }
 
@@ -140,6 +202,7 @@ public class BuyerWorkflowService {
                 analysis.repairWarnings() != null ? analysis.repairWarnings() : List.of()
             ));
         } catch (Exception e) {
+            log.debug("Failed serializing Home Report repair warnings for {}: {}", listingId, e.getMessage());
             entity.setHrRepairWarningsJson("[]");
         }
         entity.setHrSummary(analysis.summary());
@@ -149,11 +212,15 @@ public class BuyerWorkflowService {
 
     public WorkflowSummary getSummary() {
         if (repository != null) {
-            return new WorkflowSummary(
-                repository.countByShortlistedTrueAndHiddenFalse(),
-                repository.countByHiddenTrue(),
-                repository.countByHomeReportValuationGbpIsNotNull()
-            );
+            UserPropertyStateRepository.WorkflowSummaryProjection counts = repository.fetchWorkflowSummaryCounts();
+            if (counts != null) {
+                return new WorkflowSummary(
+                    counts.getShortlistedCount(),
+                    counts.getHiddenCount(),
+                    counts.getHomeReportCount()
+                );
+            }
+            return new WorkflowSummary(0L, 0L, 0L);
         }
         long shortlisted = fallbackMemoryStore.values().stream().filter(e -> e.isShortlisted() && !e.isHidden()).count();
         long hidden = fallbackMemoryStore.values().stream().filter(UserPropertyStateEntity::isHidden).count();
@@ -189,7 +256,9 @@ public class BuyerWorkflowService {
         if (e.getHrRepairWarningsJson() != null && !e.getHrRepairWarningsJson().isBlank()) {
             try {
                 warnings = objectMapper.readValue(e.getHrRepairWarningsJson(), new TypeReference<List<String>>() {});
-            } catch (Exception ignored) {}
+            } catch (Exception ex) {
+                log.debug("Failed parsing HR repair warnings JSON for {}: {}", e.getListingId(), ex.getMessage());
+            }
         }
         return new BuyerWorkflowState(
             e.isShortlisted(),

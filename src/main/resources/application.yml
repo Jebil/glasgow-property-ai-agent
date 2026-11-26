@@ -15,6 +15,13 @@ logging:
 spring:
   application:
     name: glasgow-property-ai-agent
+  jackson:
+    deserialization:
+      fail-on-null-for-primitives: false
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
   threads:
     virtual:
       enabled: true
@@ -41,14 +48,16 @@ spring:
 property-agent:
   ollama:
     base-url: http://127.0.0.1:11434
-    vision-model: gemma4:e4b
-    ranking-model: gemma4:e4b
+    vision-model: gemma4:e2b
+    ranking-model: gemma4:e2b
+    model-num-gpu: 99 # 99 = offload all layers of gemma4:e2b to GPU (36/36 layers = ~1.63 GiB); -1 = Ollama auto-fit
     embedding-model: nomic-embed-text
+    embedding-num-gpu: 0 # 0 = run embeddings on CPU to keep full GPU VRAM free for gemma4; -1 = auto
     chat-num-ctx: 8192
     timeout-seconds: 90
     floorplan-max-dimension: 1280
     photo-max-dimension: 768
-    photo-batch-size: 3
+    photo-batch-size: 4
   rightmove:
     # STATION^3809 = Glasgow Central Station, REGION^550 = Glasgow
     default-location-identifier: STATION^3809
@@ -69,3 +78,7 @@ property-agent:
       - "Detached"
       - "Semi-Detached"
       - "Bungalow"
+  geocoding:
+    postcodes-io:
+      enabled: true
+      base-url: https://api.postcodes.io

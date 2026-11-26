@@ -10,6 +10,7 @@ import com.glasgow.propertyagent.model.ExtractedPropertyMetadata;
 import com.glasgow.propertyagent.model.RankedPropertyResponse;
 import com.glasgow.propertyagent.model.SearchFilterRequest;
 import com.glasgow.propertyagent.model.StationProfile;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -22,6 +23,10 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,6 +55,20 @@ public class OllamaAgentService {
     private final int photoMaxDimension;
     private final int photoBatchSize;
     private final Set<String> singleImageOnlyModels = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Semaphore visionEncodeSemaphore = new Semaphore(Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
+    private final ExecutorService visionEncodeExecutor = Executors.newVirtualThreadPerTaskExecutor();
+
+    private record EncodedPhotoBatch(
+        List<Path> originalBatch,
+        List<String> b64Images,
+        List<Path> validPaths,
+        List<Integer> validOriginalIndices
+    ) {}
+
+    @PreDestroy
+    public void shutdown() {
+        visionEncodeExecutor.shutdownNow();
+    }
 
     public record LlmStatusReport(
         boolean ollamaOnline,
@@ -68,7 +87,7 @@ public class OllamaAgentService {
         String metadataModel
     ) {
         public LlmExtractionResult(ExtractedPropertyMetadata metadata, String fullLlmResponseLog) {
-            this(metadata, fullLlmResponseLog, "VISION_LLM", "gemma4:e4b");
+            this(metadata, fullLlmResponseLog, "VISION_LLM", "gemma4:e2b");
         }
     }
 
@@ -125,11 +144,11 @@ public class OllamaAgentService {
             OllamaApiClient ollamaClient,
             HeuristicMetadataExtractor heuristicExtractor,
             PropertyScoringEngine scoringEngine,
-            @Value("${property-agent.ollama.vision-model:gemma4:e4b}") String visionModel,
-            @Value("${property-agent.ollama.ranking-model:gemma4:e4b}") String rankingModel,
+            @Value("${property-agent.ollama.vision-model:gemma4:e2b}") String visionModel,
+            @Value("${property-agent.ollama.ranking-model:gemma4:e2b}") String rankingModel,
             @Value("${property-agent.ollama.floorplan-max-dimension:1280}") int floorplanMaxDimension,
             @Value("${property-agent.ollama.photo-max-dimension:768}") int photoMaxDimension,
-            @Value("${property-agent.ollama.photo-batch-size:3}") int photoBatchSize) {
+            @Value("${property-agent.ollama.photo-batch-size:4}") int photoBatchSize) {
         this.objectMapper = objectMapper;
         this.ollamaClient = ollamaClient;
         this.heuristicExtractor = heuristicExtractor;
@@ -147,24 +166,32 @@ public class OllamaAgentService {
             try {
                 LlmStatusReport status = getLlmStatus(false);
                 if (status.ollamaOnline() && !status.installedModels().isEmpty()) {
-                    String model = status.configuredVisionModel();
-                    for (String installed : status.installedModels()) {
-                        String lower = installed.toLowerCase(Locale.ROOT);
-                        if (!installed.equalsIgnoreCase(model) && !isEmbeddingModelName(lower)) {
-                            ollamaClient.unloadModel(installed);
+                    String model = status.visionModelAvailable()
+                        ? status.configuredVisionModel()
+                        : findBestTextModel(status.installedModels());
+                    if (model != null && !model.isBlank()) {
+                        boolean embedOnCpu = ollamaClient.getEmbeddingNumGpu() == 0;
+                        for (String running : ollamaClient.fetchRunningModels()) {
+                            String lower = running.toLowerCase(Locale.ROOT);
+                            if (!running.equalsIgnoreCase(model) && (embedOnCpu || !isEmbeddingModelName(lower))) {
+                                ollamaClient.unloadModel(running);
+                            }
                         }
+                        log.info("P7: Pre-pinning and warming up local model '{}' (visionProjector={}, num_ctx={}, num_gpu={}, keep_alive=30m)...",
+                            model, status.visionModelAvailable(), ollamaClient.getDefaultNumCtx(), ollamaClient.getModelNumGpu());
+                        ollamaClient.warmupModel(model, status.visionModelAvailable());
+                        log.info("P7: Local model '{}' successfully pre-pinned in memory.", model);
+                    } else {
+                        log.info("P7: No non-embedding chat/vision model installed yet; skipping chat warmup.");
                     }
-                    log.info("P7: Pre-pinning and warming up local model '{}' (visionProjector={}, num_ctx=4096, keep_alive=30m)...",
-                        model, status.visionModelAvailable());
-                    ollamaClient.warmupModel(model, status.visionModelAvailable());
-                    log.info("P7: Local model '{}' successfully pre-pinned in memory.", model);
 
                     status.installedModels().stream()
-                        .filter(m -> m.toLowerCase().contains("nomic-embed") || m.toLowerCase().contains("embed"))
+                        .filter(m -> isEmbeddingModelName(m.toLowerCase(Locale.ROOT)))
                         .findFirst()
                         .ifPresent(embedModel -> {
                             ollamaClient.embedBatch(embedModel, List.of("warmup"));
-                            log.info("P7: Embedding model '{}' pre-pinned with keep_alive=30m.", embedModel);
+                            log.info("P7: Embedding model '{}' pre-pinned with keep_alive=30m (num_gpu={}).",
+                                embedModel, ollamaClient.getEmbeddingNumGpu());
                         });
                 }
             } catch (Exception e) {
@@ -188,7 +215,7 @@ public class OllamaAgentService {
                 rankingModel,
                 List.of(),
                 "Heuristic Fallback Active (Ollama daemon offline at " + ollamaClient.getBaseUrl() + ")",
-                "Run 'ollama serve' and 'ollama pull gemma4:e4b' to enable multimodal floorplan & photo vision."
+                "Run 'ollama serve' and 'ollama pull gemma4:e2b' to enable multimodal floorplan & photo vision."
             );
         }
 
@@ -213,7 +240,7 @@ public class OllamaAgentService {
                 matchedText,
                 models,
                 "Ollama Text LLM Online (" + matchedText + ") — No Vision model pulled yet",
-                "Run 'ollama pull gemma4:e4b' in terminal to enable floorplan & photo image inspection."
+                "Run 'ollama pull gemma4:e2b' in terminal to enable floorplan & photo image inspection."
             );
         } else {
             return new LlmStatusReport(
@@ -223,14 +250,14 @@ public class OllamaAgentService {
                 rankingModel,
                 models,
                 "Ollama Online (0 models pulled) — Using Heuristic Parser until a model is pulled",
-                "Run 'ollama pull gemma4:e4b' in terminal to download the local vision model."
+                "Run 'ollama pull gemma4:e2b' in terminal to download the local vision model."
             );
         }
     }
 
     private String findBestVisionModel(List<String> installed) {
         if (installed == null || installed.isEmpty()) return null;
-        String configuredLower = visionModel != null ? visionModel.toLowerCase(Locale.ROOT) : "gemma4:e4b";
+        String configuredLower = visionModel != null ? visionModel.toLowerCase(Locale.ROOT) : "gemma4:e2b";
         String configuredFamily = configuredLower.split(":")[0];
 
         // Pass 1: Exact or tag-prefix match for configured visionModel (e.g. gemma4:e4b)
@@ -271,27 +298,43 @@ public class OllamaAgentService {
     }
 
     private static boolean isEmbeddingModelName(String lower) {
-        return lower.contains("embed") || lower.contains("nomic") || lower.contains("bge") || lower.contains("minilm");
+        return lower.contains("embed") || lower.contains("nomic") || lower.contains("bge")
+            || lower.contains("minilm") || lower.contains("snowflake-arctic") || lower.contains("mxbai");
     }
 
-    private String findBestTextModel(List<String> installed) {
+    public String findBestTextModel(List<String> installed) {
         if (installed == null || installed.isEmpty()) return null;
+        String configuredLower = rankingModel != null ? rankingModel.trim().toLowerCase(Locale.ROOT) : "";
+        String rankingPrefix = configuredLower.split(":")[0];
+
+        // Pass 1: Exact or tag-prefix match for configured rankingModel (e.g. gemma4:e2b)
         for (String m : installed) {
-            String lower = m.toLowerCase();
-            if (lower.contains("embed") || lower.contains("nomic") || lower.contains("bge") || lower.contains("minilm")) {
+            String lower = m.toLowerCase(Locale.ROOT);
+            if (isEmbeddingModelName(lower)) {
                 continue;
             }
-            if (lower.contains(rankingModel.toLowerCase().split(":")[0])) {
+            if (!configuredLower.isBlank() && (lower.equals(configuredLower) || lower.contains(configuredLower))) {
                 return m;
             }
         }
+        // Pass 2: Configured model family match (e.g. gemma4)
         for (String m : installed) {
-            String lower = m.toLowerCase();
-            if (!lower.contains("embed") && !lower.contains("nomic") && !lower.contains("bge")) {
+            String lower = m.toLowerCase(Locale.ROOT);
+            if (isEmbeddingModelName(lower)) {
+                continue;
+            }
+            if (!rankingPrefix.isBlank() && lower.contains(rankingPrefix)) {
                 return m;
             }
         }
-        return installed.get(0);
+        // Pass 3: Any non-embedding text model
+        for (String m : installed) {
+            String lower = m.toLowerCase(Locale.ROOT);
+            if (!isEmbeddingModelName(lower)) {
+                return m;
+            }
+        }
+        return null;
     }
 
     public CommuteResearchReport researchCommuteWithLlm(
@@ -317,40 +360,55 @@ public class OllamaAgentService {
         String modelToUse = status.visionModelAvailable()
             ? status.configuredVisionModel()
             : findBestTextModel(status.installedModels());
+        if (modelToUse == null || modelToUse.isBlank()) {
+            return new CommuteResearchReport(
+                listingId,
+                targetLabel,
+                "Grounded Transit Engine (No Chat Model)",
+                false,
+                "",
+                "No non-embedding Ollama chat model installed. Showing verified ScotRail, SPT Subway & OpenStreetMap/NaPTAN transit dossier below:\n\n" + groundedDossier,
+                groundedDossier
+            );
+        }
 
-        String prompt = """
-            You are a Greater Glasgow public transport & family commuter analyst.
-            Analyze the commute from this property to "%s" using ONLY the verified ScotRail, SPT Subway, OpenStreetMap/NaPTAN bus, and listing facts below.
-            STRICT RULE: Never invent train times, station distances, or bus route numbers — quote ONLY the exact numbers from the Verified Transit Dossier.
-            Keep your internal thinking concise and focused on comparing the trade-offs, then write a practical 4-bullet breakdown (plain text with bullet headings, max 180 words total):
-            • Primary Fastest Commute: Best option, exact station/stop distance (walk vs drive), in-vehicle mins, total door-to-target mins, and peak frequency.
-            • Alternative Station / Park & Ride Comparison: Compare the #1 closest station against #2/#3 nearby ScotRail or Subway Park & Ride hubs (especially if a slightly further station has faster door-to-target time, free parking spaces, or Category A lifts).
-            • Bus & Disruption Backup: Nearest NaPTAN/OSM bus stop, walk time, route numbers/operator, and Subway backup.
-            • Family, Pram & Estate-Agent Notes: Step-free ORR category (A vs B1/B2), parking practicality, and any local transport clues from the listing text.
-
-            VERIFIED TRANSIT DOSSIER:
-            %s
-            """.formatted(targetLabel, groundedDossier);
+        String prompt = OllamaPromptTemplates.commutePrompt(targetLabel, groundedDossier);
 
         try {
+            int numCtx = ollamaClient.getDefaultNumCtx();
             Map<String, Object> reqBody = new LinkedHashMap<>();
             reqBody.put("model", modelToUse);
             reqBody.put("stream", false);
             reqBody.put("think", true);
             reqBody.put("keep_alive", "30m");
-            reqBody.put("options", Map.of("temperature", 0.15, "num_predict", 1024, "num_ctx", 4096));
+            reqBody.put("options", ollamaClient.buildChatOptions(0.15, 1024, numCtx));
             reqBody.put("messages", List.of(Map.of("role", "user", "content", prompt)));
 
-            log.info("[{}] Running local LLM ('{}', think=true) grounded commute research -> target='{}'...", listingId, modelToUse, targetLabel);
+            log.info("[{}] Running local LLM ('{}', think=true, num_ctx={}) grounded commute research -> target='{}'...",
+                listingId, modelToUse, numCtx, targetLabel);
 
-            JsonNode root = ollamaClient.postChatJson(reqBody);
+            JsonNode root;
+            boolean usedThinking = true;
+            try {
+                root = ollamaClient.postChatJson(reqBody);
+            } catch (Exception thinkEx) {
+                if (looksLikeThinkingUnsupported(thinkEx)) {
+                    log.info("[{}] Model '{}' does not support 'think: true'; retrying commute research with 'think: false'.",
+                        listingId, modelToUse);
+                    reqBody.put("think", false);
+                    usedThinking = false;
+                    root = ollamaClient.postChatJson(reqBody);
+                } else {
+                    throw thinkEx;
+                }
+            }
             JsonNode msgNode = root.path("message");
             String thinking = msgNode.path("thinking").asString("").trim();
             String answer = msgNode.path("content").asString("").trim();
             if (answer.isBlank()) {
                 answer = thinking;
             }
-            answer = answer.replaceAll("(?s)<think>.*?</think>", "").trim();
+            answer = stripThinkTags(answer);
             if (answer.isBlank()) {
                 throw new IllegalStateException("Empty commute breakdown returned by Ollama");
             }
@@ -365,7 +423,7 @@ public class OllamaAgentService {
             return new CommuteResearchReport(
                 listingId,
                 targetLabel,
-                modelToUse + " (Thinking)",
+                usedThinking ? (modelToUse + " (Thinking)") : modelToUse,
                 true,
                 thinking,
                 answer,
@@ -383,6 +441,15 @@ public class OllamaAgentService {
                 groundedDossier
             );
         }
+    }
+
+    static boolean looksLikeThinkingUnsupported(Exception ex) {
+        String m = ex == null || ex.getMessage() == null ? "" : ex.getMessage().toLowerCase(Locale.ROOT);
+        return m.contains("think") || (m.contains("400") && (m.contains("bad request") || m.contains("invalid") || m.contains("does not support")));
+    }
+
+    public static String stripThinkTags(String text) {
+        return OllamaPromptTemplates.stripThinkTags(text);
     }
 
     public ExtractedPropertyMetadata extractMetadataFromDownloadedMedia(
@@ -404,6 +471,15 @@ public class OllamaAgentService {
             String description,
             PropertyMediaService.DownloadedMediaBundle media,
             ExtractionProgressListener progressListener) {
+        return extractMetadataWithTranscript(listingId, description, media, null, progressListener);
+    }
+
+    public LlmExtractionResult extractMetadataWithTranscript(
+            String listingId,
+            String description,
+            PropertyMediaService.DownloadedMediaBundle media,
+            List<Path> prefilteredPhotos,
+            ExtractionProgressListener progressListener) {
 
         ExtractionProgressListener listener = progressListener != null ? progressListener : (c, t, m) -> {};
         LlmStatusReport status = getLlmStatus(false);
@@ -419,7 +495,9 @@ public class OllamaAgentService {
             String activeVlm = status.configuredVisionModel();
             List<String> visualNotes = new ArrayList<>();
 
-            List<Path> informativePhotos = VisionImagePreprocessor.filterInformativePhotos(media.photoFiles(), 0);
+            List<Path> informativePhotos = prefilteredPhotos != null
+                ? prefilteredPhotos
+                : VisionImagePreprocessor.filterInformativePhotos(media.photoFiles(), 0);
             int totalFiles = media.floorplanFiles().size() + informativePhotos.size();
             int currentIdx = 0;
 
@@ -427,75 +505,97 @@ public class OllamaAgentService {
                 listingId, totalFiles, media.floorplanFiles().size(), informativePhotos.size(),
                 Math.max(0, media.photoFiles().size() - informativePhotos.size()), activeVlm);
 
-            for (Path fpFile : media.floorplanFiles()) {
-                currentIdx++;
-                listener.onProgress(currentIdx, totalFiles,
-                    "Analyzing floorplan " + currentIdx + "/" + totalFiles + " (" + fpFile.getFileName() + ") with " + activeVlm + "...");
-                String note = inspectSingleLocalImage(
-                    activeVlm,
-                    fpFile,
-                    true,
-                    "Inspect this UK residential floorplan and output ONLY 5 concise bullet points (max 220 words total). " +
-                    "STRICT RULE: Output NO report title, NO date/client header, NO executive summary, and NO step-by-step imperial-to-metric multiplication math — quote printed room dimensions directly.\n" +
-                    "- Rooms & Dimensions (All Floors): List each room per floor with its printed dimensions and total floor area if printed.\n" +
-                    "- Essential Furniture Capacity: Assess capacity for essential furniture per room (e.g. Master fits King bed + dual nightstands + wardrobe; Bedroom 2 fits Double bed + desk; Bedroom 3 fits Single/bunk only; Lounge fits 3-piece suite).\n" +
-                    "- Storage & Utility: Note fitted wardrobes ('W'), cupboards ('Cup'd'/'Store'), utility room, and garage (Integral/Attached/Detached).\n" +
-                    "- Family Layout & Garden Flow: Ground-floor WC, master en-suite, lounge location (Front/Rear/Through), direct rear garden doors, and kitchen/diner flow.\n" +
-                    "- Extension Verdict: One sentence on rear outward extension feasibility."
-                );
-                String singleLineNote = (note == null || note.isBlank()) ? "(empty response)" : note.replaceAll("\\s+", " ").trim();
-                if (note != null && !note.isBlank()) {
-                    visualNotes.add("Floorplan [" + currentIdx + "/" + totalFiles + "] (" + fpFile.getFileName() + "): " + singleLineNote);
-                }
-                log.info("[{}] Analyzed floorplan {}/{} ({}) -> LLM Response: {}",
-                    listingId, currentIdx, totalFiles, fpFile.getFileName(), singleLineNote);
-            }
-
             int batchSize = this.photoBatchSize;
-            for (int i = 0; i < informativePhotos.size(); i += batchSize) {
-                int end = Math.min(i + batchSize, informativePhotos.size());
-                List<Path> batch = informativePhotos.subList(i, end);
-                int batchStartIdx = currentIdx;
-                currentIdx += batch.size();
+            boolean canBatch = activeVlm != null
+                && !activeVlm.toLowerCase(Locale.ROOT).contains("moondream")
+                && !singleImageOnlyModels.contains(activeVlm);
+            CompletableFuture<EncodedPhotoBatch> nextBatchFuture = !informativePhotos.isEmpty()
+                ? startAsyncBatchEncode(informativePhotos.subList(0, Math.min(batchSize, informativePhotos.size())), canBatch)
+                : null;
 
-                listener.onProgress(currentIdx, totalFiles,
-                    "Batch analyzing photos " + (batchStartIdx + 1) + "-" + currentIdx + "/" + totalFiles + " with " + activeVlm + "...");
+            try {
+                for (Path fpFile : media.floorplanFiles()) {
+                    currentIdx++;
+                    listener.onProgress(currentIdx, totalFiles,
+                        "Analyzing floorplan " + currentIdx + "/" + totalFiles + " (" + fpFile.getFileName() + ") with " + activeVlm + "...");
+                    String note = inspectSingleLocalImage(
+                        activeVlm,
+                        fpFile,
+                        true,
+                        OllamaPromptTemplates.floorplanPrompt()
+                    );
+                    String singleLineNote = (note == null || note.isBlank()) ? "(empty response)" : note.replaceAll("\\s+", " ").trim();
+                    if (note != null && !note.isBlank()) {
+                        visualNotes.add("Floorplan [" + currentIdx + "/" + totalFiles + "] (" + fpFile.getFileName() + "): " + singleLineNote);
+                    }
+                    log.info("[{}] Analyzed floorplan {}/{} ({}) -> LLM Response: {}",
+                        listingId, currentIdx, totalFiles, fpFile.getFileName(), singleLineNote);
+                }
 
-                List<String> batchNotes = inspectBatchLocalImages(activeVlm, batch, batchStartIdx, totalFiles);
-                for (String bn : batchNotes) {
-                    visualNotes.add(bn);
-                    log.info("[{}] {}", listingId, bn);
+                for (int i = 0; i < informativePhotos.size(); i += batchSize) {
+                    int end = Math.min(i + batchSize, informativePhotos.size());
+                    List<Path> batch = informativePhotos.subList(i, end);
+                    int batchStartIdx = currentIdx;
+                    currentIdx += batch.size();
+
+                    CompletableFuture<EncodedPhotoBatch> currentBatchFuture = nextBatchFuture;
+                    nextBatchFuture = null;
+                    int nextStart = i + batchSize;
+                    if (nextStart < informativePhotos.size()) {
+                        int nextEnd = Math.min(nextStart + batchSize, informativePhotos.size());
+                        boolean batchSupported = canBatch && !singleImageOnlyModels.contains(activeVlm);
+                        nextBatchFuture = startAsyncBatchEncode(informativePhotos.subList(nextStart, nextEnd), batchSupported);
+                    }
+
+                    listener.onProgress(currentIdx, totalFiles,
+                        "Batch analyzing photos " + (batchStartIdx + 1) + "-" + currentIdx + "/" + totalFiles + " with " + activeVlm + "...");
+
+                    EncodedPhotoBatch preEncoded = currentBatchFuture != null ? currentBatchFuture.join() : null;
+                    List<String> batchNotes = inspectEncodedBatchLocalImages(activeVlm, batch, preEncoded, batchStartIdx, totalFiles);
+                    for (String bn : batchNotes) {
+                        visualNotes.add(bn);
+                        log.info("[{}] {}", listingId, bn);
+                    }
+                }
+            } finally {
+                if (nextBatchFuture != null) {
+                    nextBatchFuture.cancel(true);
                 }
             }
 
-            String combinedEvidence = description + "\n\n--- VISUAL INSPECTION NOTES FROM ALL " + visualNotes.size() + " DOWNLOADED IMAGES ---\n"
-                + String.join("\n", visualNotes);
+            String combinedEvidence = buildSynthesisEvidence(description, visualNotes);
 
             String synthesisModel = (status.configuredRankingModel() != null && !status.configuredRankingModel().isBlank())
                 ? status.configuredRankingModel()
                 : activeVlm;
 
             listener.onProgress(totalFiles, totalFiles,
-                "Synthesizing architectural JSON (" + synthesisModel + ", think=false) from all " + totalFiles + " images...");
+                "Synthesizing architectural JSON (" + synthesisModel + ", think=false) from " + visualNotes.size() + " inspected images...");
 
             return synthesizeStructuredMetadata(
                 listingId,
                 synthesisModel,
                 combinedEvidence,
                 visualNotes,
-                "Verified by Ollama Vision (" + visualNotes.size() + "/" + totalFiles + " downloaded images & floorplans analyzed)"
+                "Verified by Ollama Vision (" + visualNotes.size() + "/" + totalFiles + " images & floorplans analyzed)"
             );
         }
 
         String textModel = findBestTextModel(status.installedModels());
+        if (textModel == null || textModel.isBlank()) {
+            log.info("[{}] Only embedding models found; falling back to local heuristic metadata parser.", listingId);
+            ExtractedPropertyMetadata fallback = heuristicExtractor.extract(description);
+            return new LlmExtractionResult(fallback, "Only embedding models installed — used heuristic fallback parser.", "HEURISTIC", "heuristic-offline");
+        }
         listener.onProgress(media.totalDownloadedFiles(), media.totalDownloadedFiles(),
             "Synthesizing metadata JSON via text LLM (" + textModel + ")...");
-        log.info("[{}] Downloaded {} images locally; running text LLM '{}' (pull gemma4:e4b to inspect images)...",
+        log.info("[{}] Downloaded {} images locally; running text LLM '{}' (pull gemma4:e2b to inspect images)...",
             listingId, media.totalDownloadedFiles(), textModel);
+        String budgetedDescription = buildSynthesisEvidence(description, List.of());
         return synthesizeStructuredMetadata(
             listingId,
             textModel,
-            description,
+            budgetedDescription,
             List.of(),
             "Verified by Ollama Text LLM (" + textModel + "; " + media.totalDownloadedFiles() + " images downloaded)"
         );
@@ -519,7 +619,7 @@ public class OllamaAgentService {
             reqBody.put("stream", false);
             reqBody.put("think", false);
             reqBody.put("keep_alive", "30m");
-            reqBody.put("options", Map.of("temperature", 0.2, "num_predict", isFloorplan ? 450 : 200, "num_ctx", 4096));
+            reqBody.put("options", ollamaClient.buildChatOptions(0.2, isFloorplan ? 450 : 200, ollamaClient.getDefaultNumCtx()));
             reqBody.put("messages", List.of(userMsg));
 
             JsonNode root = ollamaClient.postChatJson(reqBody);
@@ -528,14 +628,55 @@ public class OllamaAgentService {
             if (text.isBlank()) {
                 text = msgNode.path("thinking").asString("").trim();
             }
-            return text.replaceAll("(?s)<think>.*?</think>", "").trim();
+            text = stripThinkTags(text);
+            return (isSkipNote(text) || isVisionRefusal(text)) ? null : text;
         } catch (Exception e) {
             log.warn("Vision pass failed on {}: {}", imageFile.getFileName(), e.getMessage());
             return null;
         }
     }
 
-    private List<String> inspectBatchLocalImages(String visionModelName, List<Path> batch, int startIndex, int totalFiles) {
+    private CompletableFuture<EncodedPhotoBatch> startAsyncBatchEncode(List<Path> batch, boolean batchSupported) {
+        if (!batchSupported || batch == null || batch.size() <= 1) {
+            return null;
+        }
+        return CompletableFuture.supplyAsync(() -> encodePhotoBatch(batch), visionEncodeExecutor);
+    }
+
+    private EncodedPhotoBatch encodePhotoBatch(List<Path> batch) {
+        int maxDim = this.photoMaxDimension;
+        List<CompletableFuture<byte[]>> encodeFutures = new ArrayList<>(batch.size());
+        for (Path img : batch) {
+            encodeFutures.add(CompletableFuture.supplyAsync(() -> {
+                visionEncodeSemaphore.acquireUninterruptibly();
+                try {
+                    return VisionImagePreprocessor.prepareImageBytesForVision(img, maxDim, 0.82f);
+                } finally {
+                    visionEncodeSemaphore.release();
+                }
+            }, visionEncodeExecutor));
+        }
+        List<String> b64List = new ArrayList<>();
+        List<Path> validPaths = new ArrayList<>();
+        List<Integer> validOriginalIndices = new ArrayList<>();
+        for (int idx = 0; idx < batch.size(); idx++) {
+            Path img = batch.get(idx);
+            byte[] bytes = encodeFutures.get(idx).join();
+            if (bytes != null && bytes.length >= 500) {
+                b64List.add(Base64.getEncoder().encodeToString(bytes));
+                validPaths.add(img);
+                validOriginalIndices.add(idx);
+            }
+        }
+        return new EncodedPhotoBatch(batch, b64List, validPaths, validOriginalIndices);
+    }
+
+    private List<String> inspectEncodedBatchLocalImages(
+            String visionModelName,
+            List<Path> batch,
+            EncodedPhotoBatch preEncoded,
+            int startIndex,
+            int totalFiles) {
         if (batch.isEmpty()) return List.of();
         boolean forceSingleImage = batch.size() == 1
             || (visionModelName != null && visionModelName.toLowerCase(Locale.ROOT).contains("moondream"))
@@ -545,50 +686,24 @@ public class OllamaAgentService {
         }
 
         try {
-            int maxDim = this.photoMaxDimension;
-            List<java.util.concurrent.CompletableFuture<byte[]>> encodeFutures = new ArrayList<>(batch.size());
-            for (Path img : batch) {
-                encodeFutures.add(java.util.concurrent.CompletableFuture.supplyAsync(
-                    () -> VisionImagePreprocessor.prepareImageBytesForVision(img, maxDim, 0.82f)
-                ));
-            }
-            List<String> b64List = new ArrayList<>();
-            List<Path> validPaths = new ArrayList<>();
-            List<Integer> validOriginalIndices = new ArrayList<>();
-            for (int idx = 0; idx < batch.size(); idx++) {
-                Path img = batch.get(idx);
-                byte[] bytes = encodeFutures.get(idx).join();
-                if (bytes != null && bytes.length >= 500) {
-                    b64List.add(Base64.getEncoder().encodeToString(bytes));
-                    validPaths.add(img);
-                    validOriginalIndices.add(idx);
-                }
-            }
+            EncodedPhotoBatch encoded = preEncoded != null ? preEncoded : encodePhotoBatch(batch);
+            List<String> b64List = encoded.b64Images();
+            List<Path> validPaths = encoded.validPaths();
+            List<Integer> validOriginalIndices = encoded.validOriginalIndices();
             if (b64List.isEmpty()) return List.of();
-
-            StringBuilder promptBuilder = new StringBuilder();
-            promptBuilder.append("You are an expert UK residential building surveyor inspecting ").append(b64List.size()).append(" sequential photos from a UK property listing.\n")
-                .append("CRITICAL RULE: Disregard all loose temporary seller decor (artwork, rugs, loose staging items). Assess the space for essential furniture fit, permanent fixtures, and structural condition.\n")
-                .append("For each numbered photo [1] to [").append(b64List.size()).append("], write a concise 1-2 sentence surveyor assessment:\n")
-                .append("- Space & Essential Furniture Fit: Identify the room. Gauge whether it comfortably fits essential furniture (e.g. King/Double bed with side clearance vs pushed against radiator/door; desk/wardrobe space; full dining/sofa setup) and detect any wide-angle lens distortion.\n")
-                .append("- Permanent Fixtures & Upgrades: Detail kitchen cabinetry/worktops (solid/quartz vs laminate), bathroom suite modernity (contemporary walk-in shower/tiling vs dated fittings), fitted wardrobes, or exterior driveway surface/boundary fence security.\n")
-                .append("If a photo is purely an EPC energy chart or agency logo, reply 'SKIP'.\n")
-                .append("Format strictly as:\n");
-            for (int i = 1; i <= b64List.size(); i++) {
-                promptBuilder.append("[").append(i).append("] <1-2 concise sentences on furniture fit, permanent fixtures & condition>\n");
-            }
 
             Map<String, Object> userMsg = Map.of(
                 "role", "user",
-                "content", promptBuilder.toString(),
+                "content", OllamaPromptTemplates.photoBatchPrompt(b64List.size()),
                 "images", b64List
             );
+            int scaledNumPredict = Math.min(900, Math.max(450, b64List.size() * 180));
             Map<String, Object> reqBody = new LinkedHashMap<>();
             reqBody.put("model", visionModelName);
             reqBody.put("stream", false);
             reqBody.put("think", false);
             reqBody.put("keep_alive", "30m");
-            reqBody.put("options", Map.of("temperature", 0.2, "num_predict", 450, "num_ctx", 4096));
+            reqBody.put("options", ollamaClient.buildChatOptions(0.2, scaledNumPredict, ollamaClient.getDefaultNumCtx()));
             reqBody.put("messages", List.of(userMsg));
 
             JsonNode root = ollamaClient.postChatJson(reqBody);
@@ -597,7 +712,11 @@ public class OllamaAgentService {
             if (text.isBlank()) {
                 text = msgNode.path("thinking").asString("").trim();
             }
-            text = text.replaceAll("(?s)<think>.*?</think>", "").trim();
+            text = stripThinkTags(text);
+            if (text.isBlank() || isVisionRefusal(text)) {
+                log.info("Batch vision pass returned refusal/empty response for {} photo(s); falling back to single inspection", batch.size());
+                return inspectBatchOneByOne(visionModelName, batch, startIndex, totalFiles);
+            }
 
             List<String> results = new ArrayList<>();
             Map<Integer, String> parsed = new LinkedHashMap<>();
@@ -617,7 +736,9 @@ public class OllamaAgentService {
                                 .append(m.group(4).trim());
                             continue;
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Exception e) {
+                        log.debug("Could not parse batch photo index '{}': {}", numStr, e.getMessage());
+                    }
                 }
                 if (currentTarget > 0) {
                     StringBuilder sb = accumulator.get(currentTarget);
@@ -635,14 +756,14 @@ public class OllamaAgentService {
                 Path p = validPaths.get(i);
                 int photoNum = startIndex + validOriginalIndices.get(i) + 1;
                 String note = parsed.get(i + 1);
-                if (note != null && (note.equalsIgnoreCase("SKIP") || note.toLowerCase().startsWith("skip"))) {
+                if (isSkipNote(note)) {
                     continue;
                 }
                 if (note == null || note.isBlank()) {
-                    if (i == 0 && !text.isBlank() && parsed.isEmpty()) {
+                    if (i == 0 && !text.isBlank() && parsed.isEmpty() && !isSkipNote(text)) {
                         note = text.replaceAll("\\s+", " ").trim();
                     } else {
-                        note = "Inspected property photo: " + p.getFileName();
+                        continue;
                     }
                 }
                 results.add("Photo [" + photoNum + "/" + totalFiles + "] (" + p.getFileName() + "): " + note.replaceAll("\\s+", " ").trim());
@@ -671,10 +792,7 @@ public class OllamaAgentService {
                 visionModelName,
                 p,
                 false,
-                "Act as an expert UK chartered property reviewer inspecting this photo. Provide a critical, expressive 2-3 sentence assessment:\n" +
-                "- Room Scale & Proportions: Identify the room/space and gauge realistic room dimensions using visual anchors (e.g. bed clearance on both sides, ceiling height vs sloped attic eaves, sofa scale; flag if wide-angle lens exaggerates room depth).\n" +
-                "- Storage & Built-in Features: Specifically note any fitted/built-in wardrobes (sliding/mirrored), under-stairs cupboards, pantry towers, or utility storage.\n" +
-                "- Materials, Condition & Outdoor: Detail cabinetry/worktops/flooring quality and walk-in decor condition. For exteriors, evaluate garden plot size, boundary fence security, and driveway parking capacity."
+                OllamaPromptTemplates.singlePhotoPrompt()
             );
             if (note != null && !note.isBlank()) {
                 fallbacks.add("Photo [" + photoNum + "/" + totalFiles + "] (" + p.getFileName() + "): " + note.replaceAll("\\s+", " ").trim());
@@ -730,41 +848,7 @@ public class OllamaAgentService {
             List<String> visualNotes,
             String verificationBadge) {
 
-        String prompt = """
-            You are a UK residential architect and chartered building surveyor.
-            Using BOTH the surveyor inspection notes from all downloaded floorplans/photos and the listing description below,
-            extract structured JSON metadata.
-            CRITICAL EVALUATION GUIDELINES:
-            - Focus on permanent fixtures, capital improvements, structural layouts, and raw usable floor space. Disregard loose seller staging decor (artwork, rugs, loose staging items).
-            - In 'extractedHighlights', prioritize:
-              • Room Sizing & Essential Furniture Capacity (e.g. 'Master bedroom fits King bed + bedside tables (14m²)', 'True double bedrooms with wardrobe clearance', 'Lounge comfortably fits 3-piece suite', 'Box room / nursery / home office', 'Total floor area approx 1,100 sq ft')
-              • Permanent Fixture Quality & Upgrades (e.g. 'Contemporary fitted kitchen with quartz worktops', 'Modern walk-in shower room', 'Fully tiled luxury bathroom suite', 'New gas central heating radiators')
-              • Built-in Storage (e.g. 'Integrated wardrobes in bedrooms', 'Under-stairs storage cupboard', 'Dedicated utility room', 'Walk-in pantry')
-              • Grounds & Exterior Layout (e.g. 'Enclosed child-safe garden', 'Monoblock driveway for 2+ cars', 'Direct French doors to rear patio')
-            Return ONLY valid JSON matching these fields:
-            {
-              "hasDownstairsWc": boolean,
-              "hasMasterEnsuite": boolean,
-              "totalBathrooms": integer,
-              "livingRoomLocation": "Rear" | "Front" | "Through-Lounge",
-              "directGardenAccessFromLiving": boolean,
-              "gardenSightlineFromSofa": "Direct (Watch kids from sofa)" | "Partial via Kitchen/Diner" | "None",
-              "kitchenLayout": string,
-              "kitchenExtensionPotentialToRear": boolean,
-              "hasUtilityRoom": boolean,
-              "hasDedicatedStudyOrOffice": boolean,
-              "garageType": "Integral" | "Detached" | "Attached" | "Converted" | "None",
-              "gardenEnclosedForKids": boolean,
-              "gardenOrientation": "South" | "South-West" | "West" | "East" | "North" | "Unknown",
-              "drivewayCarCapacity": integer,
-              "interiorCondition": "Walk-in / Modern" | "Good / Minor Cosmetic" | "Needs Renovation",
-              "epcRating": string,
-              "heatingType": string,
-              "extractedHighlights": [string]
-            }
-
-            Property Evidence:
-            """ + fullEvidenceText;
+        String prompt = OllamaPromptTemplates.synthesisPrompt(fullEvidenceText);
 
         String rawResponse = null;
         try {
@@ -772,9 +856,9 @@ public class OllamaAgentService {
             requestBody.put("model", modelToUse);
             requestBody.put("stream", false);
             requestBody.put("think", false);
-            requestBody.put("format", metadataJsonSchema());
+            requestBody.put("format", OllamaPromptTemplates.metadataJsonSchema());
             requestBody.put("keep_alive", "30m");
-            requestBody.put("options", Map.of("temperature", 0.1, "num_predict", 800, "num_ctx", 4096));
+            requestBody.put("options", ollamaClient.buildChatOptions(0.1, 800, ollamaClient.getDefaultNumCtx()));
             requestBody.put("messages", List.of(Map.of("role", "user", "content", prompt)));
 
             rawResponse = ollamaClient.postChatRaw(requestBody);
@@ -782,7 +866,7 @@ public class OllamaAgentService {
             JsonNode msgNode = root.path("message");
             String thinking = msgNode.path("thinking").asString("").trim();
             String content = msgNode.path("content").asString("").trim();
-            String cleanJson = extractCleanJsonObject(content);
+            String cleanJson = OllamaPromptTemplates.extractCleanJsonObject(content);
             if (cleanJson.isBlank()) {
                 throw new IllegalStateException("Ollama returned empty JSON content (done_reason=" + root.path("done_reason").asString("") + ")");
             }
@@ -886,116 +970,34 @@ public class OllamaAgentService {
         }
     }
 
-    private static Map<String, Object> metadataJsonSchema() {
-        Map<String, Object> bool = Map.of("type", "boolean");
-        Map<String, Object> integer = Map.of("type", "integer");
-        Map<String, Object> str = Map.of("type", "string");
-        Map<String, Object> props = new LinkedHashMap<>();
-        props.put("hasDownstairsWc", bool);
-        props.put("hasMasterEnsuite", bool);
-        props.put("totalBathrooms", integer);
-        props.put("livingRoomLocation", Map.of("type", "string", "enum", List.of("Rear", "Front", "Through-Lounge")));
-        props.put("directGardenAccessFromLiving", bool);
-        props.put("gardenSightlineFromSofa", Map.of("type", "string", "enum",
-            List.of("Direct (Watch kids from sofa)", "Partial via Kitchen/Diner", "None")));
-        props.put("kitchenLayout", str);
-        props.put("kitchenExtensionPotentialToRear", bool);
-        props.put("hasUtilityRoom", bool);
-        props.put("hasDedicatedStudyOrOffice", bool);
-        props.put("garageType", Map.of("type", "string", "enum", List.of("Integral", "Detached", "Attached", "Converted", "None")));
-        props.put("gardenEnclosedForKids", bool);
-        props.put("gardenOrientation", Map.of("type", "string", "enum",
-            List.of("South", "South-West", "West", "East", "North", "Unknown")));
-        props.put("drivewayCarCapacity", integer);
-        props.put("interiorCondition", Map.of("type", "string", "enum",
-            List.of("Walk-in / Modern", "Good / Minor Cosmetic", "Needs Renovation")));
-        props.put("epcRating", str);
-        props.put("heatingType", str);
-        props.put("extractedHighlights", Map.of("type", "array", "items", str));
-        return Map.of("type", "object", "properties", props, "required", new ArrayList<>(props.keySet()));
+    public static boolean isSkipNote(String note) {
+        return OllamaPromptTemplates.isSkipNote(note);
     }
 
-    private String extractCleanJsonObject(String raw) {
-        if (raw == null || raw.isBlank()) return "";
-        String cleaned = raw.replaceAll("(?s)<think>.*?</think>", "").trim();
-        int firstBrace = cleaned.indexOf('{');
-        if (firstBrace < 0) return cleaned;
-
-        int lastBrace = cleaned.lastIndexOf('}');
-        if (lastBrace > firstBrace) {
-            String candidate = cleaned.substring(firstBrace, lastBrace + 1);
-            if (!hasUnclosedQuotes(candidate)) {
-                return candidate;
-            }
+    public static boolean isVisionRefusal(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
         }
-        return repairTruncatedJson(cleaned.substring(firstBrace));
+        String lower = text.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        return lower.contains("do not have the capability to view")
+            || lower.contains("don't have the capability to view")
+            || lower.contains("cannot view or process images")
+            || lower.contains("cannot process images")
+            || lower.contains("cannot see or process images")
+            || lower.contains("unable to view images")
+            || lower.contains("unable to view the image")
+            || lower.contains("cannot view images")
+            || lower.contains("can't view images")
+            || lower.contains("images that are not directly provided")
+            || lower.contains("if you can provide the images")
+            || lower.contains("please provide the images");
     }
 
-    private boolean hasUnclosedQuotes(String s) {
-        boolean inString = false;
-        boolean escape = false;
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (escape) {
-                escape = false;
-                continue;
-            }
-            if (c == '\\') {
-                escape = true;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-            }
-        }
-        return inString;
+    public static String buildSynthesisEvidence(String description, List<String> visualNotes) {
+        return OllamaPromptTemplates.buildSynthesisEvidence(description, visualNotes);
     }
 
-    private String repairTruncatedJson(String json) {
-        if (json == null || json.isBlank()) return json;
-        StringBuilder sb = new StringBuilder(json.trim());
-        boolean inString = false;
-        boolean escape = false;
-        int openBraces = 0;
-        int openBrackets = 0;
-        for (int i = 0; i < sb.length(); i++) {
-            char c = sb.charAt(i);
-            if (escape) {
-                escape = false;
-                continue;
-            }
-            if (c == '\\') {
-                escape = true;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-            } else if (!inString) {
-                if (c == '{') openBraces++;
-                else if (c == '}') openBraces = Math.max(0, openBraces - 1);
-                else if (c == '[') openBrackets++;
-                else if (c == ']') openBrackets = Math.max(0, openBrackets - 1);
-            }
-        }
-        if (inString) {
-            sb.append('"');
-        } else {
-            int lastNonWs = sb.length() - 1;
-            while (lastNonWs >= 0 && Character.isWhitespace(sb.charAt(lastNonWs))) {
-                lastNonWs--;
-            }
-            if (lastNonWs >= 0 && sb.charAt(lastNonWs) == ',') {
-                sb.delete(lastNonWs, sb.length());
-            }
-        }
-        while (openBrackets > 0) {
-            sb.append(']');
-            openBrackets--;
-        }
-        while (openBraces > 0) {
-            sb.append('}');
-            openBraces--;
-        }
-        return sb.toString();
+    public static String repairTruncatedJson(String json) {
+        return OllamaPromptTemplates.repairTruncatedJson(json);
     }
 }

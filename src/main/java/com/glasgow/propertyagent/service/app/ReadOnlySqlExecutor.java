@@ -225,8 +225,8 @@ public class ReadOnlySqlExecutor {
                     }
                 }
             } finally {
-                try { c.rollback(); } catch (Exception ignored) { }
-                try { c.setAutoCommit(oldAutoCommit); c.setReadOnly(oldReadOnly); } catch (Exception ignored) { }
+                try { c.rollback(); } catch (Exception ex) { log.debug("Read-only rollback notice: {}", ex.getMessage()); }
+                try { c.setAutoCommit(oldAutoCommit); c.setReadOnly(oldReadOnly); } catch (Exception ex) { log.debug("Connection restore notice: {}", ex.getMessage()); }
             }
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - start;
@@ -289,7 +289,7 @@ public class ReadOnlySqlExecutor {
                 sb.append("- ").append(e.getKey()).append("(").append(String.join(", ", e.getValue())).append(")");
                 try (ResultSet rs = st.executeQuery("SELECT count(*) FROM \"" + e.getKey().replace("\"", "") + "\"")) {
                     if (rs.next()) sb.append("  -- ").append(rs.getLong(1)).append(" rows");
-                } catch (Exception ignored) { }
+                } catch (Exception ex) { log.debug("Schema row count skipped for {}: {}", e.getKey(), ex.getMessage()); }
                 sb.append('\n');
             }
             if (tables.containsKey("indexed_properties")) {
@@ -297,7 +297,7 @@ public class ReadOnlySqlExecutor {
                     List<String> vals = new ArrayList<>();
                     while (rs.next()) vals.add(rs.getString(1));
                     if (!vals.isEmpty()) sb.append("indexed_properties.property_type values: ").append(vals).append('\n');
-                } catch (Exception ignored) { }
+                } catch (Exception ex) { log.debug("Schema sample property_type values skipped: {}", ex.getMessage()); }
             }
             cachedSchema = sb.toString();
             cachedSchemaAt = now;

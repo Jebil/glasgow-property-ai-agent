@@ -9,10 +9,12 @@
     <script defer src="/js/state.js"></script>
     <script defer src="/js/api.js"></script>
     <script defer src="/js/map.js"></script>
+    <script defer src="/js/workflow.js"></script>
+    <script defer src="/js/chat.js"></script>
     <script defer src="/js/app.js"></script>
     <script defer src="/vendor/alpine.min.js"></script>
 </head>
-<body class="bg-slate-100 text-slate-800 min-h-screen" x-data="propertyAgentApp()" x-init="initApp()">
+<body class="bg-slate-100 text-slate-800 min-h-screen" x-data="propertyAgentApp()" x-init="initApp()" @keydown.escape.window="handleEscapeKey()">
 
     <!-- Header -->
     <header class="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30">
@@ -107,6 +109,7 @@
                             <span>Stop Job</span>
                         </button>
                         <button x-show="!scrapeJob.running"
+                                aria-label="Dismiss status banner"
                                 @click="scrapeBannerDismissed = true"
                                 class="text-slate-300 hover:text-white font-bold px-1.5">✕</button>
                     </div>
@@ -138,23 +141,24 @@
             </div>
         </div>
 
-        <!-- Collapsible Live Server Log Drawer -->
-        <div x-cloak x-show="showLogs" x-transition class="bg-slate-950 border-t border-slate-800 px-6 py-4">
-            <div class="max-w-7xl mx-auto space-y-2">
-                <div class="flex items-center justify-between text-xs text-slate-400">
-                    <div>
-                        <span class="font-bold text-slate-200">Live Server & Scraper Logs</span>
-                        <span class="ml-2 font-mono text-[11px] text-slate-400" x-text="logFilePath"></span>
-                    </div>
-                    <button @click="loadLogs()" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold">
-                        🔄 Refresh Logs
-                    </button>
-                </div>
-                <pre class="bg-black/80 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg border border-slate-800 max-h-60 overflow-y-auto leading-relaxed"
-                     x-text="logLines.join('\n')"></pre>
-            </div>
-        </div>
     </header>
+
+    <!-- Collapsible Live Server Log Drawer (outside sticky header so viewport remains scrollable) -->
+    <div x-cloak x-show="showLogs" x-transition class="bg-slate-950 border-b border-slate-800 px-6 py-4">
+        <div class="max-w-7xl mx-auto space-y-2">
+            <div class="flex items-center justify-between text-xs text-slate-400">
+                <div>
+                    <span class="font-bold text-slate-200">Live Server & Scraper Logs</span>
+                    <span class="ml-2 font-mono text-[11px] text-slate-400" x-text="logFilePath"></span>
+                </div>
+                <button @click="loadLogs()" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold">
+                    🔄 Refresh Logs
+                </button>
+            </div>
+            <pre class="bg-black/80 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg border border-slate-800 max-h-60 overflow-y-auto leading-relaxed"
+                 x-text="logLines.join('\n')"></pre>
+        </div>
+    </div>
 
     <main class="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
 
@@ -209,7 +213,7 @@
                                     :disabled="scrapeJob.running"
                                     @click="if (!scrapeJob.running) { filters.centerLocation = hub; filters.bypassHardFilters = false; runRanker(); }"
                                     class="px-2 py-0.5 rounded text-[10px] font-semibold border transition disabled:opacity-50 disabled:cursor-not-allowed"
-                                    :class="filters.centerLocation.toLowerCase() === hub.toLowerCase() ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200'"
+                                    :class="(filters.centerLocation || '').toLowerCase() === hub.toLowerCase() ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200'"
                                     x-text="hub"></button>
                         </template>
                     </div>
@@ -257,7 +261,7 @@
                 <div class="grid grid-cols-2 gap-3 pt-1">
                     <div>
                         <label class="block text-xs font-semibold uppercase text-slate-500">Max Asking (£)</label>
-                        <input type="number" step="5000" x-model.number="filters.maxPrice" @input="triggerRanker(300)" @change="triggerRanker(50)"
+                        <input type="number" min="0" max="10000000" step="5000" x-model.number="filters.maxPrice" @input="triggerRanker(300)" @change="triggerRanker(50)"
                                class="w-full mt-1 px-3 py-2 border border-slate-200 rounded-lg text-sm font-semibold">
                     </div>
                     <div>
@@ -549,7 +553,7 @@
                             <span>🧠 AI Semantic Vector Search</span>
                             <span class="px-2 py-0.5 rounded-full text-[10px] bg-indigo-100 text-indigo-800 font-mono border border-indigo-200"
                                   x-text="(embeddingStats.embeddedProperties || 0) + '/' + (embeddingStats.totalProperties || totalIndexedCount) + ' props embedded (' + (embeddingStats.totalChunks || 0) + ' chunks)'"></span>
-                            <span class="px-1.5 py-0.2 rounded text-[9px] bg-emerald-100 text-emerald-800 font-semibold"
+                            <span class="px-1.5 py-0.5 rounded text-[9px] bg-emerald-100 text-emerald-800 font-semibold"
                                   x-text="'pgvector • ' + (embeddingStats.embeddingModel || 'nomic-embed-text')"></span>
                         </span>
                         <button @click="triggerEmbedAll()" :disabled="embeddingInProgress"
@@ -562,7 +566,7 @@
                     </div>
 
                     <div class="flex gap-2">
-                        <input type="text" x-model="semanticQuery" @keydown.enter="runSemanticSearch()"
+                        <input type="text" x-model="semanticQuery" :disabled="searchingSemantic" @keydown.enter="runSemanticSearch()"
                                placeholder="Ask in natural language (e.g. 'fitted wardrobes in bedroom', 'room for kids trampoline', 'island breakfast bar')..."
                                class="flex-1 px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs focus:outline-none focus:border-indigo-500 shadow-inner">
                         <button @click="runSemanticSearch()" :disabled="searchingSemantic"
@@ -595,10 +599,10 @@
                         <div class="max-h-64 overflow-y-auto space-y-1.5 pr-1">
                             <template x-for="res in (semanticResults || [])" :key="res.listingId + '-' + (res.imageRef || res.chunkType)">
                                 <div class="bg-white p-2.5 rounded-lg border border-indigo-200 hover:border-indigo-400 transition text-xs flex gap-3 items-start shadow-sm">
-                                    <img :src="res.thumbnailUrl" class="w-16 h-14 object-cover rounded shrink-0 bg-slate-100 border border-slate-200" onerror="this.src='/placeholder.jpg'">
+                                    <img :src="res.thumbnailUrl || placeholderImageUrl" alt="Property thumbnail" class="w-16 h-14 object-cover rounded shrink-0 bg-slate-100 border border-slate-200" onerror="this.onerror=null;this.src='/img/placeholder.svg'">
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center justify-between gap-1">
-                                            <a :href="res.rightmoveUrl" target="_blank" class="font-bold text-indigo-700 hover:underline truncate" x-text="res.address"></a>
+                                            <a :href="safeExternalUrl(res.rightmoveUrl)" target="_blank" rel="noopener noreferrer" class="font-bold text-indigo-700 hover:underline truncate" x-text="res.address"></a>
                                             <span class="px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 font-mono"
                                                   :class="res.similarityScore >= 0.65 ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-indigo-100 text-indigo-800 border border-indigo-200'"
                                                   x-text="Math.round(res.similarityScore * 100) + '% match'"></span>
@@ -664,7 +668,7 @@
                                     <option value="MEDIUM">MEDIUM</option>
                                     <option value="NICE_TO_HAVE">NICE_TO_HAVE</option>
                                 </select>
-                                <button @click="removeCriterion(idx)" title="Remove criterion"
+                                <button @click="removeCriterion(idx)" title="Remove criterion" aria-label="Remove criterion"
                                         class="text-slate-400 hover:text-rose-600 font-bold text-base px-1.5 leading-none">×</button>
                             </div>
                         </div>
@@ -687,14 +691,14 @@
                             class="px-3 py-1.5 rounded-lg font-semibold border transition flex items-center gap-1"
                             :class="filters.workflowFilter === 'SHORTLISTED' ? 'bg-amber-500 text-white border-amber-500' : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'">
                         <span>⭐ Shortlist</span>
-                        <span class="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-black/10"
+                        <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-black/10"
                               x-text="workflowSummary.shortlistedCount || 0"></span>
                     </button>
                     <button @click="setWorkflowTab('HIDDEN')"
                             class="px-3 py-1.5 rounded-lg font-semibold border transition flex items-center gap-1"
                             :class="filters.workflowFilter === 'HIDDEN' ? 'bg-slate-700 text-white border-slate-700' : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'">
                         <span>👁️ Dismissed</span>
-                        <span class="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-black/10"
+                        <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-black/10"
                               x-text="workflowSummary.hiddenCount || 0"></span>
                     </button>
 
@@ -702,7 +706,7 @@
                             @click="showCompareModal = true"
                             class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold transition shadow-sm flex items-center gap-1.5">
                         <span>⚖️ Compare Side-by-Side</span>
-                        <span class="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px]" x-text="compareIds.length + '/4'"></span>
+                        <span class="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px]" x-text="compareIds.length + '/4'"></span>
                     </button>
                 </div>
 
@@ -757,8 +761,8 @@
                                 :class="mapLayers.radius ? 'bg-indigo-900/80 border-indigo-500 text-indigo-200' : 'bg-slate-800 border-slate-700 text-slate-400'">
                             ⭕ Radius
                         </button>
-                        <button @click="mapZoom(1.3)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold">+</button>
-                        <button @click="mapZoom(0.77)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold">−</button>
+                        <button @click="mapZoom(1.3)" aria-label="Zoom in" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold">+</button>
+                        <button @click="mapZoom(0.77)" aria-label="Zoom out" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold">−</button>
                         <button @click="mapResetFit()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 font-semibold">Fit</button>
                     </div>
                 </div>
@@ -771,7 +775,7 @@
                 <template x-if="mapPreviewProperty">
                     <div class="p-3.5 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
                         <div class="flex items-center gap-3 min-w-0">
-                            <img :src="mapPreviewProperty.thumbnailUrl" class="w-16 h-12 object-cover rounded-lg border border-slate-700 shrink-0">
+                            <img :src="mapPreviewProperty.thumbnailUrl || placeholderImageUrl" alt="Selected property preview" onerror="this.onerror=null;this.src='/img/placeholder.svg'" class="w-16 h-12 object-cover rounded-lg border border-slate-700 shrink-0">
                             <div class="min-w-0">
                                 <div class="flex items-center gap-2">
                                     <span class="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[11px]"
@@ -792,7 +796,7 @@
                                     class="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">
                                 📐 Inspect Details &amp; Home Report
                             </button>
-                            <button @click="mapPreviewProperty = null" class="text-slate-400 hover:text-white px-1.5 font-bold">✕</button>
+                            <button @click="mapPreviewProperty = null" aria-label="Close map preview" class="text-slate-400 hover:text-white px-1.5 font-bold">✕</button>
                         </div>
                     </div>
                 </template>
@@ -842,13 +846,14 @@
                         <div class="p-5 space-y-4">
                             <div class="flex flex-wrap items-start justify-between gap-4">
                                 <div class="flex items-start gap-3.5">
-                                    <img :src="prop.thumbnailUrl" alt="Property"
+                                    <img :src="prop.thumbnailUrl || placeholderImageUrl" alt="Property thumbnail"
+                                         onerror="this.onerror=null;this.src='/img/placeholder.svg'"
                                          @click="openPropertyModal(prop)"
                                          class="w-28 h-24 object-cover rounded-lg border border-slate-200 hidden sm:block shrink-0 cursor-pointer hover:opacity-90">
                                     <div>
                                         <div class="flex flex-wrap items-center gap-2">
                                             <span class="px-2.5 py-0.5 rounded-md bg-slate-900 text-white text-xs font-bold" x-text="'#' + (index + 1)"></span>
-                                            <a :href="prop.rightmoveUrl" target="_blank" rel="noopener"
+                                            <a :href="safeExternalUrl(prop.rightmoveUrl)" target="_blank" rel="noopener noreferrer"
                                                class="text-base font-bold text-slate-900 hover:text-indigo-600 underline-offset-2 hover:underline"
                                                x-text="prop.title"></a>
                                             <span x-show="prop.workflow?.viewingStatus && prop.workflow.viewingStatus !== 'NONE'"
@@ -890,7 +895,7 @@
                                                     class="px-2 py-1 rounded-md bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-300 text-[11px] font-medium transition"
                                                     x-text="prop.workflow?.hidden ? '↩️ Restore' : '👁️ Hide'">
                                             </button>
-                                            <a :href="prop.rightmoveUrl" target="_blank" rel="noopener"
+                                            <a :href="safeExternalUrl(prop.rightmoveUrl)" target="_blank" rel="noopener noreferrer"
                                                class="px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-semibold transition">
                                                 🔗 Portal ↗
                                             </a>
@@ -965,8 +970,8 @@
                                       x-text="(prop.stationProfile?.freeParkAndRide ? ('🅿️ Free P&R (' + prop.nearestStationName + ')') : ((prop.stationProfile?.parkAndRideSpaces || 0) > 0 ? ('🅿️ Paid P&R (' + prop.nearestStationName + ': ' + (prop.stationProfile?.parkingFeeSummary || 'Paid').split('(')[0].trim() + ')') : ('🚆 No Station Car Park (' + prop.nearestStationName + ')'))) + ' • Cat ' + (prop.stationProfile?.accessibilityCategory || 'B')"></span>
 
                                 <span class="px-2.5 py-1 rounded-md font-semibold border"
-                                      :class="prop.metadata.directGardenAccessFromLiving ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'"
-                                      x-text="'👀 Sightline: ' + prop.metadata.gardenSightlineFromSofa"></span>
+                                      :class="prop.metadata?.directGardenAccessFromLiving ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'"
+                                      x-text="'👀 Sightline: ' + (prop.metadata?.gardenSightlineFromSofa || 'Unknown')"></span>
                             </div>
 
                             <!-- Personal Viewing Notes Banner if present -->
@@ -983,7 +988,7 @@
                                 <div>
                                     <div class="font-bold text-emerald-300 flex items-center gap-2">
                                         <span>Gemma AI Commute Synthesis in Progress</span>
-                                        <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-900 border border-emerald-600 font-mono" x-text="llmStatus.configuredRankingModel || 'gemma4:e4b'">gemma4:e4b</span>
+                                        <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-900 border border-emerald-600 font-mono" x-text="llmStatus.configuredRankingModel || 'gemma4:e2b'">gemma4:e2b</span>
                                     </div>
                                     <p class="text-[11px] text-emerald-300/80 mt-0.5">
                                         Querying ScotRail station schedules, SPT Subway loops, and NaPTAN bus data (~10–15s).
@@ -1012,6 +1017,7 @@
                                             <span x-text="commuteReports[prop.listingId]?.showDossier ? 'Hide Grounded Evidence' : '📋 View ScotRail / Subway / NaPTAN Evidence'"></span>
                                         </button>
                                         <button @click="closeCommuteReport(prop.listingId)"
+                                                aria-label="Close commute breakdown"
                                                 class="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
                                     </div>
                                 </div>
@@ -1061,10 +1067,10 @@
 
     <!-- In-App Floorplan, Scottish Home Report Inspector & Viewing Notes Modal -->
     <div x-cloak x-show="selectedProperty !== null" x-transition
-         class="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-4"
-         @keydown.escape.window="selectedProperty = null">
-        <div class="bg-white rounded-2xl max-w-5xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-5"
-             @click.outside="selectedProperty = null">
+         role="dialog" aria-modal="true" aria-label="Property details and Home Report inspector"
+         class="fixed inset-0 z-[70] bg-slate-900/75 flex items-center justify-center p-4"
+         @click.self="selectedProperty = null">
+        <div class="bg-white rounded-2xl max-w-5xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-5">
             <template x-if="selectedProperty">
                 <div class="space-y-5">
                     <div class="flex items-start justify-between gap-4 border-b pb-3">
@@ -1083,7 +1089,7 @@
                                       x-text="'📉 Reduced by £' + (selectedProperty.priceDropGbp || 0).toLocaleString()"></span>
                             </div>
                         </div>
-                        <button @click="selectedProperty = null" class="text-slate-400 hover:text-slate-700 text-xl font-bold px-2">✕</button>
+                        <button @click="selectedProperty = null" aria-label="Close property details" class="text-slate-400 hover:text-slate-700 text-xl font-bold px-2">✕</button>
                     </div>
 
                     <!-- FEAT-01 & FEAT-03: Scottish Purchase Cash Summary & School Catchment Strip -->
@@ -1128,16 +1134,40 @@
                         </div>
                     </template>
 
+                    <template x-if="selectedProperty.priceHistory && selectedProperty.priceHistory.length > 0">
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1">
+                            <p class="text-xs font-bold uppercase text-slate-500">Asking Price &amp; Qualifier Ledger</p>
+                            <template x-for="(ev, idx) in selectedProperty.priceHistory" :key="(ev.recordedAt || idx) + '-' + idx">
+                                <div class="flex items-center justify-between gap-2 text-xs py-1 border-b border-slate-200">
+                                    <div class="flex items-center gap-2">
+                                        <span class="font-semibold text-slate-700" x-text="ev.recordedAt ? String(ev.recordedAt).slice(0, 10) : ''"></span>
+                                        <span class="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold text-[10px]" x-text="ev.eventType"></span>
+                                        <span class="text-slate-500" x-show="ev.priceQualifier" x-text="ev.priceQualifier"></span>
+                                    </div>
+                                    <div class="flex items-center gap-2 font-bold">
+                                        <span class="text-slate-900" x-text="'£' + Number(ev.priceGbp || 0).toLocaleString()"></span>
+                                        <span x-show="ev.deltaGbp < 0" class="text-emerald-700"
+                                              x-text="'(-£' + Math.abs(ev.deltaGbp).toLocaleString() + ')'"></span>
+                                        <span x-show="ev.deltaGbp > 0" class="text-amber-700"
+                                              x-text="'(+£' + ev.deltaGbp.toLocaleString() + ')'"></span>
+                                    </div>
+                                </div>
+                            </template>
+                        </div>
+                    </template>
+
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                         <div class="space-y-2">
                             <p class="text-xs font-bold uppercase text-slate-500"
                                x-text="'Downloaded Property Photos (' + realPhotoCount(selectedProperty) + ')'"></p>
-                            <img :src="activeModalPhoto || selectedProperty.thumbnailUrl" alt="Active Photo"
+                            <img :src="activeModalPhoto || selectedProperty.thumbnailUrl || placeholderImageUrl" alt="Active Photo"
+                                 onerror="this.onerror=null;this.src='/img/placeholder.svg'"
                                  class="w-full h-72 object-cover rounded-xl border border-slate-200 bg-slate-100">
                             <div class="grid grid-cols-6 gap-1.5 max-h-36 overflow-y-auto pt-1"
-                                 x-show="selectedProperty.allImageUrls && selectedProperty.allImageUrls.length > 1">
-                                <template x-for="(imgUrl, i) in selectedProperty.allImageUrls" :key="imgUrl + '-' + i">
+                                 x-show="(selectedProperty.allImageUrls || []).filter(u => isRealMediaUrl(u)).length > 1">
+                                <template x-for="(imgUrl, i) in (selectedProperty.allImageUrls || []).filter(u => isRealMediaUrl(u))" :key="imgUrl + '-' + i">
                                     <img :src="imgUrl" :alt="'Photo ' + (i + 1)"
+                                         onerror="this.onerror=null;this.src='/img/placeholder.svg'"
                                          @click="activeModalPhoto = imgUrl"
                                          class="w-full h-14 object-cover rounded-lg cursor-pointer border-2 transition"
                                          :class="activeModalPhoto === imgUrl ? 'border-indigo-600 ring-1 ring-indigo-400' : 'border-transparent opacity-80 hover:opacity-100'">
@@ -1154,7 +1184,7 @@
                                     </div>
                                 </template>
                                 <template x-for="(fpUrl, fIdx) in realFloorplanUrls(selectedProperty)" :key="fpUrl + '-' + fIdx">
-                                    <a :href="fpUrl" target="_blank" rel="noopener" title="Click to open full-resolution floorplan in new tab">
+                                    <a :href="safeExternalUrl(fpUrl)" target="_blank" rel="noopener noreferrer" title="Click to open full-resolution floorplan in new tab">
                                         <img :src="fpUrl" alt="Floorplan"
                                              class="w-full h-72 object-contain bg-slate-50 rounded-xl border border-slate-200 p-2 hover:border-indigo-400 transition">
                                     </a>
@@ -1194,12 +1224,13 @@
                                 <h3 class="text-xs font-bold uppercase text-emerald-900">📑 Scottish Home Report Inspector</h3>
                                 <label class="cursor-pointer px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
                                     <span x-text="hrAnalyzing ? '⏳ Parsing...' : '📄 Upload Home Report PDF'"></span>
-                                    <input type="file" accept=".pdf,.txt" class="hidden" @change="onHomeReportFileSelected($event)" :disabled="hrAnalyzing">
+                                    <input type="file" accept=".pdf,.txt" class="sr-only" @change="onHomeReportFileSelected($event)" :disabled="hrAnalyzing">
                                 </label>
                             </div>
 
                             <div class="flex gap-2">
                                 <input type="text" x-model="hrRawText"
+                                       :disabled="hrAnalyzing"
                                        @keydown.enter="analyzePastedHomeReport()"
                                        placeholder="Or paste Single Survey text (Valuation £..., m², Repair Category 2/3)..."
                                        class="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs">
@@ -1235,7 +1266,7 @@
                             <div>
                                 <h3 class="text-sm font-bold text-emerald-400 flex items-center gap-2">
                                     <span>🤖 Grounded Commute AI Breakdown</span>
-                                    <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/60 font-mono" x-text="llmStatus.configuredRankingModel || 'gemma4:e4b'">gemma4:e4b</span>
+                                    <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/60 font-mono" x-text="llmStatus.configuredRankingModel || 'gemma4:e2b'">gemma4:e2b</span>
                                 </h3>
                                 <p class="text-[11px] text-slate-400 mt-0.5"
                                    x-text="'ScotRail, Subway & NaPTAN bus transit advisory to ' + (filters.centerLocation || 'Glasgow Central')"></p>
@@ -1334,17 +1365,17 @@
 
                     <div class="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2">
                         <p class="text-xs font-bold uppercase text-slate-500">Scraped Room-by-Room Description &amp; Dimensions</p>
-                        <p class="text-xs text-slate-700 leading-relaxed whitespace-pre-line" x-text="selectedProperty.rawDescription || 'Loading detailed description from local database...'"></p>
+                        <p class="text-xs text-slate-700 leading-relaxed whitespace-pre-line" x-text="selectedProperty.rawDescription || (modalDetailLoading ? 'Loading detailed description from local database...' : (modalDetailError || 'No detailed description available for this listing.'))"></p>
                     </div>
 
                     <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t">
                         <div class="flex gap-2">
-                            <a :href="selectedProperty.rightmoveUrl" target="_blank" rel="noopener"
+                            <a :href="safeExternalUrl(selectedProperty.rightmoveUrl)" target="_blank" rel="noopener noreferrer"
                                class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">
                                 🔗 Open Live Portal Listing ↗
                             </a>
-                            <a :href="'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(selectedProperty.address)"
-                               target="_blank" rel="noopener"
+                            <a :href="'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(selectedProperty.address || '')"
+                               target="_blank" rel="noopener noreferrer"
                                class="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-semibold">
                                 📍 Open in Google Maps ↗
                             </a>
@@ -1360,10 +1391,10 @@
 
     <!-- FEAT-05: Side-by-Side Property Comparison Modal (Up to 4 Homes) -->
     <div x-cloak x-show="showCompareModal" x-transition
-         class="fixed inset-0 z-50 bg-slate-900/80 flex items-center justify-center p-4"
-         @keydown.escape.window="showCompareModal = false">
-        <div class="bg-white rounded-2xl max-w-6xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-4"
-             @click.outside="showCompareModal = false">
+         role="dialog" aria-modal="true" aria-label="Side-by-side property comparison"
+         class="fixed inset-0 z-[70] bg-slate-900/80 flex items-center justify-center p-4"
+         @click.self="showCompareModal = false">
+        <div class="bg-white rounded-2xl max-w-6xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-4">
             <div class="flex items-center justify-between border-b pb-3">
                 <div>
                     <h2 class="text-lg font-bold text-slate-900">⚖️ Side-by-Side Glasgow Family Home Comparison</h2>
@@ -1374,7 +1405,7 @@
                             class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold">
                         Clear Selection
                     </button>
-                    <button @click="showCompareModal = false" class="text-slate-400 hover:text-slate-700 text-xl font-bold px-2">✕</button>
+                    <button @click="showCompareModal = false" aria-label="Close comparison modal" class="text-slate-400 hover:text-slate-700 text-xl font-bold px-2">✕</button>
                 </div>
             </div>
 
@@ -1383,7 +1414,7 @@
                     <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3 flex flex-col justify-between">
                         <div class="space-y-2.5">
                             <div class="relative">
-                                <img :src="cp.thumbnailUrl" class="w-full h-32 object-cover rounded-lg border border-slate-200 bg-white">
+                                <img :src="cp.thumbnailUrl || placeholderImageUrl" alt="Compared property thumbnail" onerror="this.onerror=null;this.src='/img/placeholder.svg'" class="w-full h-32 object-cover rounded-lg border border-slate-200 bg-white">
                                 <span class="absolute top-2 right-2 px-2 py-0.5 rounded-md text-white font-extrabold text-xs shadow"
                                       :class="cp.overallScore >= 85 ? 'bg-emerald-600' : (cp.overallScore >= 70 ? 'bg-indigo-600' : 'bg-amber-500')"
                                       x-text="cp.overallScore + '/100'"></span>
@@ -1494,7 +1525,7 @@
                     <span x-text="chatShowDetails ? '👁️ Hide Actions' : '⚡ Show Actions'"></span>
                 </button>
                 <button @click="clearChat()" title="Clear conversation session" style="background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.3); border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: 500;">🗑️ Clear</button>
-                <button @click="toggleChat()" title="Close" style="font-size: 14px; margin-left: 2px;">✕</button>
+                <button @click="toggleChat()" title="Close" aria-label="Close chat assistant" style="font-size: 14px; margin-left: 2px;">✕</button>
             </div>
         </div>
         <div class="ai-chat-body" x-ref="chatBody">
@@ -1558,6 +1589,9 @@
                     <span>🧠</span>
                     <span style="font-weight: 600;" x-text="chatLiveStatus || 'AI is thinking & executing tools…'"></span>
                 </div>
+                <template x-if="chatLiveReply">
+                    <div style="white-space: pre-wrap; color: #0f172a; font-size: 13px; line-height: 1.45;" x-text="chatLiveReply"></div>
+                </template>
                 <template x-if="chatLiveTools && chatLiveTools.length > 0">
                     <div style="padding: 6px 8px; background: #0f172a; color: #7dd3fc; border-radius: 6px; font-size: 10px; font-family: monospace;">
                         <template x-for="(lt, lti) in chatLiveTools" :key="lti">
@@ -1572,7 +1606,7 @@
         </div>
         <div class="ai-chat-foot">
             <textarea rows="2" x-model="chatInput" placeholder="e.g. 3-bed detached under £350k with a driveway"
-                      @keydown.enter.prevent="if (!$event.shiftKey) sendChat()"></textarea>
+                      @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); sendChat(); }"></textarea>
             <button @click="sendChat()" :disabled="chatBusy || !chatInput.trim()">Send</button>
         </div>
     </div>

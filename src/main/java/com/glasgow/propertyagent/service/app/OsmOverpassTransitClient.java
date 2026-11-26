@@ -1,5 +1,8 @@
 package com.glasgow.propertyagent.service.app;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -13,22 +16,29 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Zero-key OpenStreetMap Overpass & UK NaPTAN transit stop lookup with persistent local JSON cache.
- * Finds actual nearby bus stops, walking distance, operators (First Glasgow, McGill's, Stagecoach),
- * and active bus route numbers (e.g. 2, 3, 18, 38, 60, 240, 267, X11) around each property.
+ * Zero-key OpenStreetMap Overpass & UK NaPTAN transit stop lookup with bounded Caffeine cache,
+ * remark timeout detection, rate limiting, 429/504 backoff, and debounced atomic disk persistence (B4-02).
  */
 @Component
 public class OsmOverpassTransitClient {
 
     private static final Logger log = LoggerFactory.getLogger(OsmOverpassTransitClient.class);
     private static final Path CACHE_FILE = Path.of("data", "transit-cache", "osm-bus-stops.json");
+    private static final long MIN_REQUEST_INTERVAL_MS = 1_100L;
     private static final List<String> OVERPASS_ENDPOINTS = List.of(
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter"
@@ -47,12 +57,35 @@ public class OsmOverpassTransitClient {
 
     private final ObjectMapper objectMapper;
     private volatile HttpClient httpClient;
-    private final Map<String, NearbyBusTransitInfo> cache = new ConcurrentHashMap<>();
+    private final Cache<String, NearbyBusTransitInfo> cache = Caffeine.newBuilder()
+        .maximumSize(5_000)
+        .build();
     private final Map<String, Long> fallbackRetryAfterMs = new ConcurrentHashMap<>();
+    private final Map<String, Long> endpointCooldownUntilMs = new ConcurrentHashMap<>();
+    private final AtomicLong nextAllowedRequestMs = new AtomicLong(0L);
+    private final AtomicBoolean cacheDirty = new AtomicBoolean(false);
+    private final ScheduledExecutorService diskFlushScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "osm-cache-flusher");
+        t.setDaemon(true);
+        return t;
+    });
 
     public OsmOverpassTransitClient(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         loadCacheFromDisk();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        flushCacheIfDirty();
+        diskFlushScheduler.shutdownNow();
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing OSM HttpClient: {}", e.getMessage());
+            }
+        }
     }
 
     private HttpClient getHttpClient() {
@@ -62,7 +95,7 @@ public class OsmOverpassTransitClient {
                 client = this.httpClient;
                 if (client == null) {
                     client = HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofSeconds(3))
+                        .connectTimeout(Duration.ofSeconds(5))
                         .build();
                     this.httpClient = client;
                 }
@@ -78,7 +111,7 @@ public class OsmOverpassTransitClient {
     public NearbyBusTransitInfo lookupCachedOrFallback(double lat, double lon, double distToTargetMiles, String fallbackCorridorName) {
         if (lat != 0.0 && lon != 0.0) {
             String gridKey = String.format(Locale.ROOT, "%.3f,%.3f", lat, lon);
-            NearbyBusTransitInfo cached = cache.get(gridKey);
+            NearbyBusTransitInfo cached = cache.getIfPresent(gridKey);
             if (cached != null) {
                 return cached;
             }
@@ -89,7 +122,7 @@ public class OsmOverpassTransitClient {
     public NearbyBusTransitInfo getCached(double lat, double lon) {
         if (lat == 0.0 || lon == 0.0) return null;
         String gridKey = String.format(Locale.ROOT, "%.3f,%.3f", lat, lon);
-        return cache.get(gridKey);
+        return cache.getIfPresent(gridKey);
     }
 
     public NearbyBusTransitInfo lookupNearbyBusStops(double lat, double lon, double distToTargetMiles, String fallbackCorridorName) {
@@ -98,7 +131,7 @@ public class OsmOverpassTransitClient {
         }
 
         String gridKey = String.format(Locale.ROOT, "%.3f,%.3f", lat, lon);
-        NearbyBusTransitInfo cached = cache.get(gridKey);
+        NearbyBusTransitInfo cached = cache.getIfPresent(gridKey);
         if (cached != null) {
             return cached;
         }
@@ -111,7 +144,7 @@ public class OsmOverpassTransitClient {
         if (fetched != null && fetched.osmVerified()) {
             fallbackRetryAfterMs.remove(gridKey);
             cache.put(gridKey, fetched);
-            saveCacheToDisk();
+            scheduleDebouncedCacheFlush();
             return fetched;
         }
 
@@ -121,7 +154,7 @@ public class OsmOverpassTransitClient {
 
     private NearbyBusTransitInfo queryOverpass(double lat, double lon, double distToTargetMiles, String fallbackCorridorName) {
         String ql = String.format(Locale.ROOT,
-            "[out:json][timeout:3];" +
+            "[out:json][timeout:10];" +
             "(" +
             "node(around:650,%.5f,%.5f)[\"highway\"=\"bus_stop\"];" +
             "node(around:650,%.5f,%.5f)[\"public_transport\"=\"platform\"][\"bus\"=\"yes\"];" +
@@ -134,132 +167,200 @@ public class OsmOverpassTransitClient {
         String formBody = "data=" + URLEncoder.encode(ql, StandardCharsets.UTF_8);
 
         for (String endpoint : OVERPASS_ENDPOINTS) {
+            long now = System.currentTimeMillis();
+            long cooldownUntil = endpointCooldownUntilMs.getOrDefault(endpoint, 0L);
+            if (now < cooldownUntil) {
+                continue;
+            }
             try {
+                awaitRateLimitSlot();
                 HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint))
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .header("User-Agent", "GlasgowPropertyAiAgent/2.0 (Local Commuter Transit Lookup)")
-                    .timeout(Duration.ofSeconds(3))
+                    .timeout(Duration.ofSeconds(12))
                     .POST(HttpRequest.BodyPublishers.ofString(formBody))
                     .build();
 
                 HttpResponse<String> res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+                if (res.statusCode() == 429) {
+                    endpointCooldownUntilMs.put(endpoint, System.currentTimeMillis() + 60_000L);
+                    log.debug("Overpass endpoint {} rate-limited (429); backing off 60s", endpoint);
+                    continue;
+                }
+                if (res.statusCode() == 504 || res.statusCode() == 502 || res.statusCode() == 503) {
+                    endpointCooldownUntilMs.put(endpoint, System.currentTimeMillis() + 30_000L);
+                    log.debug("Overpass endpoint {} returned HTTP {}; backing off 30s", endpoint, res.statusCode());
+                    continue;
+                }
                 if (res.statusCode() != 200 || res.body() == null || res.body().isBlank()) {
                     continue;
                 }
 
-                JsonNode root = objectMapper.readTree(res.body());
-                JsonNode elements = root.path("elements");
-                if (!elements.isArray()) {
-                    continue;
+                NearbyBusTransitInfo parsed = parseOverpassResponse(res.body(), lat, lon, distToTargetMiles, fallbackCorridorName);
+                if (parsed != null) {
+                    return parsed;
                 }
-
-                String bestStopName = null;
-                double bestDistMiles = Double.MAX_VALUE;
-                int stopCount = 0;
-                Set<String> routes = new LinkedHashSet<>();
-                Set<String> operators = new LinkedHashSet<>();
-
-                for (JsonNode el : elements) {
-                    String type = el.path("type").asString("");
-                    JsonNode tags = el.path("tags");
-
-                    if ("node".equals(type)) {
-                        stopCount++;
-                        double sLat = el.path("lat").asDouble(0.0);
-                        double sLon = el.path("lon").asDouble(0.0);
-                        double d = StationCommuteService.haversineMiles(lat, lon, sLat, sLon);
-
-                        String name = firstNonBlank(
-                            tags.path("name").asString(""),
-                            tags.path("naptan:CommonName").asString(""),
-                            tags.path("naptan:Street").asString("")
-                        );
-                        String indicator = tags.path("naptan:Indicator").asString("");
-                        if (!name.isBlank() && !indicator.isBlank() && !name.toLowerCase().contains(indicator.toLowerCase())) {
-                            name = name + " (" + indicator + ")";
-                        }
-
-                        String routeRef = tags.path("route_ref").asString("");
-                        if (!routeRef.isBlank()) {
-                            for (String r : routeRef.split("[;,\\s]+")) {
-                                if (!r.isBlank() && routes.size() < 8) routes.add(r.trim());
-                            }
-                        }
-                        String op = firstNonBlank(tags.path("operator").asString(""), tags.path("network").asString(""));
-                        if (!op.isBlank()) operators.add(op);
-
-                        if (d < bestDistMiles) {
-                            bestDistMiles = d;
-                            if (!name.isBlank()) {
-                                bestStopName = name;
-                            }
-                        }
-                    } else if ("relation".equals(type)) {
-                        String ref = tags.path("ref").asString("").trim();
-                        if (!ref.isBlank() && routes.size() < 8) {
-                            routes.add(ref);
-                        }
-                        String op = firstNonBlank(tags.path("operator").asString(""), tags.path("network").asString(""));
-                        if (!op.isBlank()) {
-                            operators.add(op);
-                        }
-                    }
-                }
-
-                if (stopCount == 0 && routes.isEmpty()) {
-                    // Valid OSM response, just rural / >650m from any mapped NaPTAN bus stop
-                    return new NearbyBusTransitInfo(
-                        true,
-                        fallbackCorridorName + " Stop (>0.4 mi)",
-                        0.45,
-                        9,
-                        0,
-                        List.of(),
-                        fallbackCorridorName,
-                        2
-                    );
-                }
-
-                double streetWalkMiles = Math.round(Math.min(0.6, bestDistMiles * 1.22) * 100.0) / 100.0;
-                int walkMins = Math.max(1, (int) Math.round(streetWalkMiles * 19.0)); // ~3.1 mph walking speed
-                String resolvedStop = (bestStopName != null && !bestStopName.isBlank())
-                    ? bestStopName
-                    : fallbackCorridorName + " NaPTAN Stop";
-                String primaryOp = operators.isEmpty() ? fallbackCorridorName : operators.iterator().next();
-
-                int routeCount = routes.size();
-                int estFreq;
-                if (routeCount >= 4) {
-                    estFreq = distToTargetMiles <= 6.0 ? 12 : 8;
-                } else if (routeCount >= 2) {
-                    estFreq = distToTargetMiles <= 8.0 ? 8 : 6;
-                } else if (routeCount == 1) {
-                    estFreq = distToTargetMiles <= 8.0 ? 5 : 4;
-                } else {
-                    estFreq = stopCount >= 4 ? 6 : (distToTargetMiles <= 8.0 ? 4 : 3);
-                }
-
-                NearbyBusTransitInfo result = new NearbyBusTransitInfo(
-                    true,
-                    resolvedStop,
-                    streetWalkMiles,
-                    walkMins,
-                    stopCount,
-                    new ArrayList<>(routes),
-                    primaryOp,
-                    estFreq
-                );
-
-                log.info("[OSM-Transit] Verified NaPTAN/OSM stops near ({}, {}): stop='{}' ({} mi, {}m walk), {} stops in 650m, routes={}, op='{}'",
-                    String.format(Locale.ROOT, "%.4f", lat), String.format(Locale.ROOT, "%.4f", lon),
-                    resolvedStop, streetWalkMiles, walkMins, stopCount, routes, primaryOp);
-
-                return result;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
             } catch (Exception e) {
                 log.debug("Overpass endpoint {} timed out or failed: {}", endpoint, e.getMessage());
             }
         }
         return null;
+    }
+
+    private void awaitRateLimitSlot() throws InterruptedException {
+        long sleepMs = 0L;
+        synchronized (nextAllowedRequestMs) {
+            long now = System.currentTimeMillis();
+            long allowed = Math.max(now, nextAllowedRequestMs.get());
+            sleepMs = allowed - now;
+            nextAllowedRequestMs.set(allowed + MIN_REQUEST_INTERVAL_MS);
+        }
+        if (sleepMs > 0L) {
+            Thread.sleep(Math.min(sleepMs, 5_000L));
+        }
+    }
+
+    public NearbyBusTransitInfo parseOverpassResponse(
+            String jsonBody,
+            double lat,
+            double lon,
+            double distToTargetMiles,
+            String fallbackCorridorName) {
+        try {
+            JsonNode root = objectMapper.readTree(jsonBody);
+            // B4-02: Overpass returns HTTP 200 with a JSON "remark" on server-side timeout/OOM
+            String remark = root.path("remark").asString("");
+            if (!remark.isBlank()) {
+                String remarkLower = remark.toLowerCase(Locale.ROOT);
+                if (remarkLower.contains("timeout") || remarkLower.contains("timed out")
+                        || remarkLower.contains("runtime error") || remarkLower.contains("memory")
+                        || remarkLower.contains("rate")) {
+                    log.warn("Ignoring Overpass response containing server remark '{}'", remark);
+                    return null;
+                }
+            }
+
+            JsonNode elements = root.path("elements");
+            if (!elements.isArray()) {
+                return null;
+            }
+
+            String bestNamedStop = null;
+            double bestNamedDistMiles = Double.MAX_VALUE;
+            double bestAnyDistMiles = Double.MAX_VALUE;
+            int stopCount = 0;
+            Set<String> routes = new LinkedHashSet<>();
+            Set<String> operators = new LinkedHashSet<>();
+
+            for (JsonNode el : elements) {
+                String type = el.path("type").asString("");
+                JsonNode tags = el.path("tags");
+
+                if ("node".equals(type)) {
+                    stopCount++;
+                    double sLat = el.path("lat").asDouble(0.0);
+                    double sLon = el.path("lon").asDouble(0.0);
+                    double d = StationCommuteService.haversineMiles(lat, lon, sLat, sLon);
+
+                    String name = firstNonBlank(
+                        tags.path("name").asString(""),
+                        tags.path("naptan:CommonName").asString(""),
+                        tags.path("naptan:Street").asString("")
+                    );
+                    String indicator = tags.path("naptan:Indicator").asString("");
+                    if (!name.isBlank() && !indicator.isBlank() && !name.toLowerCase(Locale.ROOT).contains(indicator.toLowerCase(Locale.ROOT))) {
+                        name = name + " (" + indicator + ")";
+                    }
+
+                    String routeRef = tags.path("route_ref").asString("");
+                    if (!routeRef.isBlank()) {
+                        for (String r : routeRef.split("[;,\\s]+")) {
+                            if (!r.isBlank() && routes.size() < 8) routes.add(r.trim());
+                        }
+                    }
+                    String op = firstNonBlank(tags.path("operator").asString(""), tags.path("network").asString(""));
+                    if (!op.isBlank()) operators.add(op);
+
+                    if (d < bestAnyDistMiles) {
+                        bestAnyDistMiles = d;
+                    }
+                    if (!name.isBlank() && d < bestNamedDistMiles) {
+                        bestNamedDistMiles = d;
+                        bestNamedStop = name;
+                    }
+                } else if ("relation".equals(type)) {
+                    String ref = tags.path("ref").asString("").trim();
+                    if (!ref.isBlank() && routes.size() < 8) {
+                        routes.add(ref);
+                    }
+                    String op = firstNonBlank(tags.path("operator").asString(""), tags.path("network").asString(""));
+                    if (!op.isBlank()) {
+                        operators.add(op);
+                    }
+                }
+            }
+
+            if (stopCount == 0 && routes.isEmpty()) {
+                // Valid OSM response with no remark error: rural / >650m from mapped NaPTAN bus stop
+                return new NearbyBusTransitInfo(
+                    true,
+                    fallbackCorridorName + " Stop (>0.4 mi)",
+                    0.45,
+                    9,
+                    0,
+                    List.of(),
+                    fallbackCorridorName,
+                    2
+                );
+            }
+
+            // Pair exact distance with the chosen stop name (never mix unnamed closer dist with farther named stop!)
+            String resolvedStop = (bestNamedStop != null && !bestNamedStop.isBlank())
+                ? bestNamedStop
+                : fallbackCorridorName + " NaPTAN Stop";
+            double pairedDistMiles = (bestNamedStop != null)
+                ? bestNamedDistMiles
+                : (bestAnyDistMiles < Double.MAX_VALUE ? bestAnyDistMiles : 0.25);
+
+            double streetWalkMiles = Math.round(Math.min(0.6, pairedDistMiles * 1.22) * 100.0) / 100.0;
+            int walkMins = Math.max(1, (int) Math.round(streetWalkMiles * 19.0));
+            String primaryOp = operators.isEmpty() ? fallbackCorridorName : operators.iterator().next();
+
+            int routeCount = routes.size();
+            int estFreq;
+            if (routeCount >= 4) {
+                estFreq = distToTargetMiles <= 6.0 ? 12 : 8;
+            } else if (routeCount >= 2) {
+                estFreq = distToTargetMiles <= 8.0 ? 8 : 6;
+            } else if (routeCount == 1) {
+                estFreq = distToTargetMiles <= 8.0 ? 5 : 4;
+            } else {
+                estFreq = stopCount >= 4 ? 6 : (distToTargetMiles <= 8.0 ? 4 : 3);
+            }
+
+            NearbyBusTransitInfo result = new NearbyBusTransitInfo(
+                true,
+                resolvedStop,
+                streetWalkMiles,
+                walkMins,
+                stopCount,
+                new ArrayList<>(routes),
+                primaryOp,
+                estFreq
+            );
+
+            log.info("[OSM-Transit] Verified NaPTAN/OSM stops near ({}, {}): stop='{}' ({} mi, {}m walk), {} stops in 650m, routes={}, op='{}'",
+                String.format(Locale.ROOT, "%.4f", lat), String.format(Locale.ROOT, "%.4f", lon),
+                resolvedStop, streetWalkMiles, walkMins, stopCount, routes, primaryOp);
+
+            return result;
+        } catch (Exception e) {
+            log.debug("Failed parsing Overpass JSON payload: {}", e.getMessage());
+            return null;
+        }
     }
 
     private NearbyBusTransitInfo fallbackInfo(double distToTargetMiles, String fallbackCorridorName) {
@@ -300,12 +401,31 @@ public class OsmOverpassTransitClient {
         }
     }
 
-    private synchronized void saveCacheToDisk() {
+    private void scheduleDebouncedCacheFlush() {
+        if (cacheDirty.compareAndSet(false, true)) {
+            try {
+                diskFlushScheduler.schedule(this::flushCacheIfDirty, 5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                log.debug("Deferred OSM cache flush scheduling skipped: {}", e.getMessage());
+            }
+        }
+    }
+
+    private synchronized void flushCacheIfDirty() {
+        if (!cacheDirty.compareAndSet(true, false)) {
+            return;
+        }
         try {
             Files.createDirectories(CACHE_FILE.getParent());
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(CACHE_FILE.toFile(), cache);
+            Path tmp = CACHE_FILE.resolveSibling(CACHE_FILE.getFileName() + ".tmp");
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), new TreeMap<>(cache.asMap()));
+            try {
+                Files.move(tmp, CACHE_FILE, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, CACHE_FILE, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (Exception e) {
-            log.debug("Could not persist OSM transit cache: {}", e.getMessage());
+            log.debug("Could not persist OSM transit cache atomically: {}", e.getMessage());
         }
     }
 }

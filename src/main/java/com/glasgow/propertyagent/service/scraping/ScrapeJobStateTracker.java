@@ -1,24 +1,27 @@
 package com.glasgow.propertyagent.service.scraping;
 
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
- * Thread-safe single-flight job state tracker with event-driven status push listeners (REF-01, REF-05).
- * Replaces fixed-rate @Scheduled SSE polling with zero-idle-overhead push notifications on state transitions.
+ * Thread-safe atomic single-flight job state tracker with event-driven status push listeners (REF-01, REF-05, B4-09).
+ * Uses an immutable JobState inside an AtomicReference so status snapshots are tear-free across all fields.
  */
 @Component
 public class ScrapeJobStateTracker {
@@ -26,53 +29,121 @@ public class ScrapeJobStateTracker {
     private static final Logger log = LoggerFactory.getLogger(ScrapeJobStateTracker.class);
     private static final long PROGRESS_THROTTLE_MS = 250L;
 
-    private final AtomicBoolean jobRunning = new AtomicBoolean(false);
-    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
-    private volatile String jobType = "IDLE";
-    private volatile String jobState = "IDLE";
-    private volatile String targetCenter = "Glasgow Central";
-    private volatile double targetRadiusMiles = 15.0;
-    private volatile String currentCorridor = "";
-    private volatile int corridorsCompleted = 0;
-    private volatile int corridorsTotal = 0;
-    private volatile int currentPage = 0;
-    private volatile int currentCorridorMaxPages = 0;
-    private final AtomicInteger totalPagesFetched = new AtomicInteger(0);
-    private volatile String currentListingId = "";
-    private volatile String currentListingAddress = "";
-    private volatile String currentStep = "Idle — ready to fetch";
-    private volatile int currentImageIndex = 0;
-    private volatile int currentImageTotal = 0;
-    private final AtomicInteger newlyIndexedLive = new AtomicInteger(0);
-    private final AtomicInteger skippedExistingLive = new AtomicInteger(0);
-    private final AtomicInteger priceChangesDetectedLive = new AtomicInteger(0);
-    private final AtomicInteger failedItemsLive = new AtomicInteger(0);
-    private final AtomicLong cachedTotalCount = new AtomicLong(0);
-    private volatile String startedAtStr = "";
-    private volatile String finishedAtStr = "";
-    private volatile long jobStartEpochMs = 0L;
-    private volatile long jobFinishEpochMs = 0L;
-    private volatile String statusMessage = "Idle — no background fetch running.";
+    public record JobState(
+        boolean jobRunning,
+        boolean cancelRequested,
+        String jobType,
+        String jobState,
+        String targetCenter,
+        double targetRadiusMiles,
+        String currentCorridor,
+        int corridorsCompleted,
+        int corridorsTotal,
+        int currentPage,
+        int currentCorridorMaxPages,
+        int totalPagesFetched,
+        String currentListingId,
+        String currentListingAddress,
+        String currentStep,
+        int currentImageIndex,
+        int currentImageTotal,
+        int newlyIndexedLive,
+        int skippedExistingLive,
+        int priceChangesDetectedLive,
+        int failedItemsLive,
+        long cachedTotalCount,
+        String startedAtStr,
+        String finishedAtStr,
+        long jobStartEpochMs,
+        long jobFinishEpochMs,
+        String statusMessage,
+        String lastScrapedCenter,
+        double lastScrapedRadiusMiles,
+        int lastScrapedMaxPrice,
+        int lastScrapedMinBedrooms,
+        List<String> lastScrapedPropertyTypes
+    ) {
+        static JobState initial(long totalCount) {
+            return new JobState(
+                false, false, "IDLE", "IDLE", "Glasgow Central", 15.0,
+                "", 0, 0, 0, 0, 0, "", "",
+                "Idle — ready to fetch", 0, 0, 0, 0, 0, 0, totalCount,
+                "", "", 0L, 0L, "Idle — no background fetch running.",
+                "", 0.0, 0, 0, List.of()
+            );
+        }
 
-    // IMP-04: Last completed/started scrape envelope so UI can warn when live sliders exceed indexed scope
-    private volatile String lastScrapedCenter = "";
-    private volatile double lastScrapedRadiusMiles = 0.0;
-    private volatile int lastScrapedMaxPrice = 0;
-    private volatile int lastScrapedMinBedrooms = 0;
-    private volatile List<String> lastScrapedPropertyTypes = List.of();
+        RightmoveScraperService.ScrapeJobStatus toStatus(boolean accepted, String customMessage) {
+            long endMs = jobRunning
+                ? System.currentTimeMillis()
+                : (jobFinishEpochMs > 0 ? jobFinishEpochMs : System.currentTimeMillis());
+            long elapsedSec = jobStartEpochMs > 0 ? Math.max(0L, (endMs - jobStartEpochMs) / 1000L) : 0L;
+            return new RightmoveScraperService.ScrapeJobStatus(
+                jobRunning,
+                accepted,
+                jobType,
+                jobState,
+                targetCenter,
+                targetRadiusMiles,
+                currentCorridor,
+                corridorsCompleted,
+                corridorsTotal,
+                currentPage,
+                currentCorridorMaxPages,
+                totalPagesFetched,
+                currentListingId,
+                currentListingAddress,
+                currentStep,
+                currentImageIndex,
+                currentImageTotal,
+                newlyIndexedLive,
+                skippedExistingLive,
+                priceChangesDetectedLive,
+                failedItemsLive,
+                cachedTotalCount,
+                startedAtStr,
+                finishedAtStr,
+                elapsedSec,
+                customMessage,
+                lastScrapedCenter,
+                lastScrapedRadiusMiles,
+                lastScrapedMaxPrice,
+                lastScrapedMinBedrooms,
+                lastScrapedPropertyTypes
+            );
+        }
+    }
 
+    private final AtomicReference<JobState> stateRef;
     private final CopyOnWriteArrayList<Consumer<RightmoveScraperService.ScrapeJobStatus>> listeners = new CopyOnWriteArrayList<>();
     private final AtomicLong lastBroadcastEpochMs = new AtomicLong(0L);
+    private final AtomicBoolean pendingTrailingBroadcast = new AtomicBoolean(false);
+    private final ScheduledExecutorService coalesceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "sse-progress-coalescer");
+        t.setDaemon(true);
+        return t;
+    });
 
-    public ScrapeJobStateTracker() {}
+    public ScrapeJobStateTracker() {
+        this.stateRef = new AtomicReference<>(JobState.initial(0L));
+    }
 
     @Autowired
     public ScrapeJobStateTracker(IndexedPropertyRepository repository) {
+        long initialCount = 0L;
         if (repository != null) {
             try {
-                this.cachedTotalCount.set(repository.count());
-            } catch (Exception ignored) {}
+                initialCount = repository.count();
+            } catch (Exception e) {
+                log.debug("Could not count initial properties for state tracker: {}", e.getMessage());
+            }
         }
+        this.stateRef = new AtomicReference<>(JobState.initial(initialCount));
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        coalesceScheduler.shutdownNow();
     }
 
     public Runnable subscribe(Consumer<RightmoveScraperService.ScrapeJobStatus> listener) {
@@ -83,20 +154,36 @@ public class ScrapeJobStateTracker {
 
     private void notifyListeners(boolean forceImmediate) {
         if (listeners.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        if (!forceImmediate) {
-            long prev = lastBroadcastEpochMs.get();
-            if (now - prev < PROGRESS_THROTTLE_MS) {
-                return;
-            }
-            if (!lastBroadcastEpochMs.compareAndSet(prev, now)) {
-                return;
-            }
-        } else {
-            lastBroadcastEpochMs.set(now);
+        if (forceImmediate) {
+            pendingTrailingBroadcast.set(false);
+            lastBroadcastEpochMs.set(System.currentTimeMillis());
+            dispatchSnapshotToListeners(getSnapshot());
+            return;
         }
+        long now = System.currentTimeMillis();
+        long prev = lastBroadcastEpochMs.get();
+        long elapsed = now - prev;
+        if (elapsed >= PROGRESS_THROTTLE_MS && lastBroadcastEpochMs.compareAndSet(prev, now)) {
+            pendingTrailingBroadcast.set(false);
+            RightmoveScraperService.ScrapeJobStatus snapshot = getSnapshot();
+            Thread.ofVirtual().name("sse-progress-push").start(() -> dispatchSnapshotToListeners(snapshot));
+        } else if (pendingTrailingBroadcast.compareAndSet(false, true)) {
+            long delay = Math.max(25L, PROGRESS_THROTTLE_MS - Math.max(0L, elapsed));
+            try {
+                coalesceScheduler.schedule(() -> {
+                    if (pendingTrailingBroadcast.compareAndSet(true, false)) {
+                        lastBroadcastEpochMs.set(System.currentTimeMillis());
+                        dispatchSnapshotToListeners(getSnapshot());
+                    }
+                }, delay, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                pendingTrailingBroadcast.set(false);
+                log.debug("Coalesced SSE notification scheduling skipped: {}", e.getMessage());
+            }
+        }
+    }
 
-        RightmoveScraperService.ScrapeJobStatus snapshot = getSnapshot();
+    private void dispatchSnapshotToListeners(RightmoveScraperService.ScrapeJobStatus snapshot) {
         for (Consumer<RightmoveScraperService.ScrapeJobStatus> listener : listeners) {
             try {
                 listener.accept(snapshot);
@@ -111,358 +198,523 @@ public class ScrapeJobStateTracker {
     }
 
     public boolean isJobRunning() {
-        return jobRunning.get();
+        return stateRef.get().jobRunning();
     }
 
     public boolean isCancelRequested() {
-        return cancelRequested.get();
+        return stateRef.get().cancelRequested();
     }
 
     public boolean tryAcquireJobLock() {
-        return jobRunning.compareAndSet(false, true);
+        while (true) {
+            JobState cur = stateRef.get();
+            if (cur.jobRunning()) {
+                return false;
+            }
+            JobState next = new JobState(
+                true, false, cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+                cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+            if (stateRef.compareAndSet(cur, next)) {
+                return true;
+            }
+        }
     }
 
     public void releaseJobLock() {
-        jobRunning.set(false);
+        stateRef.updateAndGet(cur -> new JobState(
+            false, false, cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
     }
 
     public void cancelJob() {
-        if (jobRunning.get()) {
-            cancelRequested.set(true);
-            this.statusMessage = "Cancellation requested by user... terminating background worker.";
-            log.info("Cancellation requested for background job '{}'", jobType);
+        JobState updated = stateRef.updateAndGet(cur -> {
+            if (!cur.jobRunning()) {
+                return cur;
+            }
+            return new JobState(
+                cur.jobRunning(), true, cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+                cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(),
+                "Cancellation requested by user... terminating background worker.",
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
+        if (updated.cancelRequested()) {
+            log.info("Cancellation requested for background job '{}'", updated.jobType());
             notifyListeners(true);
         }
     }
 
     public RightmoveScraperService.ScrapeJobStatus buildRejectedSnapshot(String rejectMsg) {
-        return buildSnapshot(false, rejectMsg);
+        return stateRef.get().toStatus(false, rejectMsg);
     }
 
     public RightmoveScraperService.ScrapeJobStatus getSnapshot() {
-        return buildSnapshot(true, statusMessage);
+        JobState s = stateRef.get();
+        return s.toStatus(true, s.statusMessage());
     }
 
     public RightmoveScraperService.ScrapeJobStatus buildSnapshot(boolean accepted, String customMessage) {
-        boolean runningNow = jobRunning.get();
-        long endMs = runningNow ? System.currentTimeMillis() : (jobFinishEpochMs > 0 ? jobFinishEpochMs : System.currentTimeMillis());
-        long elapsedSec = jobStartEpochMs > 0 ? Math.max(0L, (endMs - jobStartEpochMs) / 1000L) : 0L;
-        return new RightmoveScraperService.ScrapeJobStatus(
-            runningNow,
-            accepted,
-            jobType,
-            jobState,
-            targetCenter,
-            targetRadiusMiles,
-            currentCorridor,
-            corridorsCompleted,
-            corridorsTotal,
-            currentPage,
-            currentCorridorMaxPages,
-            totalPagesFetched.get(),
-            currentListingId,
-            currentListingAddress,
-            currentStep,
-            currentImageIndex,
-            currentImageTotal,
-            newlyIndexedLive.get(),
-            skippedExistingLive.get(),
-            priceChangesDetectedLive.get(),
-            failedItemsLive.get(),
-            cachedTotalCount.get(),
-            startedAtStr,
-            finishedAtStr,
-            elapsedSec,
-            customMessage,
-            lastScrapedCenter,
-            lastScrapedRadiusMiles,
-            lastScrapedMaxPrice,
-            lastScrapedMinBedrooms,
-            lastScrapedPropertyTypes
-        );
+        return stateRef.get().toStatus(accepted, customMessage);
     }
 
-    public String getJobType() {
-        return jobType;
-    }
-
-    public String getTargetCenter() {
-        return targetCenter;
-    }
-
-    public double getTargetRadiusMiles() {
-        return targetRadiusMiles;
-    }
-
-    public int getCurrentPage() {
-        return currentPage;
-    }
-
-    public int getCurrentCorridorMaxPages() {
-        return currentCorridorMaxPages;
-    }
-
-    public int getTotalPagesFetched() {
-        return totalPagesFetched.get();
-    }
-
-    public int getNewlyIndexedCount() {
-        return newlyIndexedLive.get();
-    }
-
-    public int getSkippedExistingCount() {
-        return skippedExistingLive.get();
-    }
-
-    public int getPriceChangesDetectedCount() {
-        return priceChangesDetectedLive.get();
-    }
+    public String getJobType() { return stateRef.get().jobType(); }
+    public String getTargetCenter() { return stateRef.get().targetCenter(); }
+    public double getTargetRadiusMiles() { return stateRef.get().targetRadiusMiles(); }
+    public int getCurrentPage() { return stateRef.get().currentPage(); }
+    public int getCurrentCorridorMaxPages() { return stateRef.get().currentCorridorMaxPages(); }
+    public int getTotalPagesFetched() { return stateRef.get().totalPagesFetched(); }
+    public int getNewlyIndexedCount() { return stateRef.get().newlyIndexedLive(); }
+    public int getSkippedExistingCount() { return stateRef.get().skippedExistingLive(); }
+    public int getPriceChangesDetectedCount() { return stateRef.get().priceChangesDetectedLive(); }
 
     public RightmoveScraperService.ScrapeJobStatus beginScrapeJob(
             String resolvedCenter,
             double resolvedRadius,
             String resolvedProvider,
             String filterDesc) {
-        this.cancelRequested.set(false);
-        this.jobType = "SCRAPE_AND_INDEX";
-        this.jobState = "RUNNING";
-        this.targetCenter = resolvedCenter;
-        this.targetRadiusMiles = resolvedRadius;
-        this.currentCorridor = "Initializing...";
-        this.corridorsCompleted = 0;
-        this.corridorsTotal = 1;
-        this.currentPage = 1;
-        this.currentCorridorMaxPages = 1;
-        this.totalPagesFetched.set(0);
-        this.currentListingId = "";
-        this.currentListingAddress = "";
-        this.currentStep = "Starting multi-page portal fetch around " + resolvedCenter + " (" + resolvedRadius + " mi via " + resolvedProvider + filterDesc + ")...";
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.newlyIndexedLive.set(0);
-        this.skippedExistingLive.set(0);
-        this.priceChangesDetectedLive.set(0);
-        this.failedItemsLive.set(0);
-        this.jobStartEpochMs = System.currentTimeMillis();
-        this.jobFinishEpochMs = 0L;
-        this.startedAtStr = Instant.now().toString();
-        this.finishedAtStr = "";
-        this.statusMessage = String.format(Locale.ROOT,
+        String step = "Starting multi-page portal fetch around " + resolvedCenter + " (" + resolvedRadius + " mi via " + resolvedProvider + filterDesc + ")...";
+        String msg = String.format(Locale.ROOT,
             "Background multi-page fetch & local indexing started for '%s' (%.1f mi radius via %s%s)...",
             resolvedCenter, resolvedRadius, resolvedProvider, filterDesc);
+        long nowMs = System.currentTimeMillis();
+        String nowStr = Instant.now().toString();
+
+        stateRef.updateAndGet(cur -> new JobState(
+            true, false, "SCRAPE_AND_INDEX", "RUNNING", resolvedCenter, resolvedRadius,
+            "Initializing...", 0, 1, 1, 1, 0, "", "",
+            step, 0, 0, 0, 0, 0, 0, cur.cachedTotalCount(),
+            nowStr, "", nowMs, 0L, msg,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
         return getSnapshot();
     }
 
     public RightmoveScraperService.ScrapeJobStatus beginReanalyzeJob(int planned, boolean onlyFailed) {
-        this.cancelRequested.set(false);
-        this.jobType = "REANALYZE_LLM";
-        this.jobState = "RUNNING";
-        this.currentCorridor = onlyFailed ? "Local DB Re-Scan (Failed/Heuristic Only)" : "Local PostgreSQL Re-Scan";
-        this.corridorsCompleted = 0;
-        this.corridorsTotal = Math.max(1, planned);
-        this.currentListingId = "";
-        this.currentListingAddress = "";
-        this.currentStep = "Starting local image download & Ollama Vision re-scan across " + planned + " DB properties" + (onlyFailed ? " (failed/heuristic only)" : "") + "...";
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.newlyIndexedLive.set(0);
-        this.skippedExistingLive.set(0);
-        this.priceChangesDetectedLive.set(0);
-        this.failedItemsLive.set(0);
-        this.jobStartEpochMs = System.currentTimeMillis();
-        this.jobFinishEpochMs = 0L;
-        this.startedAtStr = Instant.now().toString();
-        this.finishedAtStr = "";
-        this.statusMessage = "Background LLM Vision re-scan started across " + planned + " local DB properties...";
+        String corridor = onlyFailed ? "Local DB Re-Scan (Failed/Heuristic Only)" : "Local PostgreSQL Re-Scan";
+        String step = "Starting local image download & Ollama Vision re-scan across " + planned + " DB properties"
+            + (onlyFailed ? " (failed/heuristic only)" : "") + "...";
+        String msg = "Background LLM Vision re-scan started across " + planned + " local DB properties...";
+        long nowMs = System.currentTimeMillis();
+        String nowStr = Instant.now().toString();
+
+        stateRef.updateAndGet(cur -> new JobState(
+            true, false, "REANALYZE_LLM", "RUNNING", cur.targetCenter(), cur.targetRadiusMiles(),
+            corridor, 0, Math.max(1, planned), cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            "", "", step, 0, 0, 0, 0, 0, 0, cur.cachedTotalCount(),
+            nowStr, "", nowMs, 0L, msg,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
+        notifyListeners(true);
+        return getSnapshot();
+    }
+
+    public RightmoveScraperService.ScrapeJobStatus beginMaintenanceClearJob() {
+        long nowMs = System.currentTimeMillis();
+        String nowStr = Instant.now().toString();
+        stateRef.updateAndGet(cur -> new JobState(
+            true, false, "MAINTENANCE_CLEAR", "RUNNING", cur.targetCenter(), cur.targetRadiusMiles(),
+            "", 0, 0, 0, 0, 0, "", "",
+            "Clearing indexed database & local downloaded media...", 0, 0, 0, 0, 0, 0, cur.cachedTotalCount(),
+            nowStr, "", nowMs, 0L, "Clearing property database & downloaded media...",
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
         return getSnapshot();
     }
 
     public void recordScrapeEnvelope(String centerLocation, double radiusMiles, List<String> propertyTypes, int maxPrice, int minBedrooms) {
-        this.lastScrapedCenter = (centerLocation == null || centerLocation.isBlank()) ? "Glasgow Central" : centerLocation.trim();
-        this.lastScrapedRadiusMiles = radiusMiles > 0 ? radiusMiles : 15.0;
-        this.lastScrapedMaxPrice = maxPrice > 0 ? maxPrice : 5_000_000;
-        this.lastScrapedMinBedrooms = minBedrooms > 0 ? minBedrooms : 1;
-        this.lastScrapedPropertyTypes = (propertyTypes == null || propertyTypes.isEmpty())
+        String resolvedCenter = (centerLocation == null || centerLocation.isBlank()) ? "Glasgow Central" : centerLocation.trim();
+        double resolvedRadius = radiusMiles > 0 ? radiusMiles : 15.0;
+        int resolvedMax = maxPrice > 0 ? maxPrice : 5_000_000;
+        int resolvedBeds = minBedrooms > 0 ? minBedrooms : 1;
+        List<String> resolvedTypes = (propertyTypes == null || propertyTypes.isEmpty())
             ? List.of("Detached", "Semi-Detached", "Terraced", "Bungalow", "Flat")
-            : new ArrayList<>(PortalListingCandidate.buildAllowedTypeSet(propertyTypes));
+            : List.copyOf(PortalListingCandidate.buildAllowedTypeSet(propertyTypes));
+
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            resolvedCenter, resolvedRadius, resolvedMax, resolvedBeds, resolvedTypes
+        ));
         notifyListeners(false);
     }
 
     public void initCorridors(int total) {
-        this.corridorsTotal = Math.max(1, total);
-        this.corridorsCompleted = 0;
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), 0, Math.max(1, total),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void resetCorridorPagination() {
-        this.currentPage = 1;
-        this.currentCorridorMaxPages = 0;
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            1, 0, cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
     }
 
     public void updateCorridorPageStart(String portalLabel, String corridorName, int corridorOneBased, int totalCorridors, int humanPage) {
-        this.currentPage = humanPage;
-        String pageBadge = this.currentCorridorMaxPages > 0
-            ? humanPage + "/" + this.currentCorridorMaxPages
-            : String.valueOf(humanPage);
-        this.currentCorridor = corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + pageBadge + ")";
-        this.currentListingId = "";
-        this.currentListingAddress = "";
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.currentStep = "Fetching " + portalLabel + " search results for '" + corridorName + "' — page " + pageBadge + "...";
-        this.statusMessage = String.format(Locale.ROOT,
-            "Scanning %s %s • +%d newly indexed%s • %d pages read",
-            portalLabel, this.currentCorridor, newlyIndexedLive.get(),
-            skippedExistingLive.get() > 0 ? " (" + skippedExistingLive.get() + " existing skipped)" : "",
-            totalPagesFetched.get());
+        stateRef.updateAndGet(cur -> {
+            String pageBadge = cur.currentCorridorMaxPages() > 0
+                ? humanPage + "/" + cur.currentCorridorMaxPages()
+                : String.valueOf(humanPage);
+            String corr = corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + pageBadge + ")";
+            String step = "Fetching " + portalLabel + " search results for '" + corridorName + "' — page " + pageBadge + "...";
+            String msg = String.format(Locale.ROOT,
+                "Scanning %s %s • +%d newly indexed%s • %d pages read",
+                portalLabel, corr, cur.newlyIndexedLive(),
+                cur.skippedExistingLive() > 0 ? " (" + cur.skippedExistingLive() + " existing skipped)" : "",
+                cur.totalPagesFetched());
+            return new JobState(
+                cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                corr, cur.corridorsCompleted(), totalCorridors,
+                humanPage, cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                "", "", step, 0, 0, cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(), msg,
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
         notifyListeners(false);
     }
 
     public void incrementPagesFetched() {
-        this.totalPagesFetched.incrementAndGet();
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched() + 1,
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void updateEstimatedMaxPages(String corridorName, int corridorOneBased, int totalCorridors, int humanPage, int estPages) {
-        this.currentCorridorMaxPages = estPages;
-        this.currentCorridor = corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + humanPage + "/" + estPages + ")";
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + humanPage + "/" + estPages + ")",
+            cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), estPages, cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void markCorridorCompleted(int completedCount) {
-        this.corridorsCompleted = completedCount;
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), completedCount, cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void updateListingStart(String listingId, String address, int humanPage, String stepMsg) {
-        this.currentListingId = listingId;
-        this.currentListingAddress = address;
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.currentStep = stepMsg;
-        this.statusMessage = String.format(Locale.ROOT,
-            "Indexing %s (%s) • page %d%s • +%d saved so far",
-            listingId, address, humanPage,
-            (this.currentCorridorMaxPages > 0 ? "/" + this.currentCorridorMaxPages : ""),
-            newlyIndexedLive.get());
+        stateRef.updateAndGet(cur -> {
+            String msg = String.format(Locale.ROOT,
+                "Indexing %s (%s) • page %d%s • +%d saved so far",
+                listingId, address, humanPage,
+                (cur.currentCorridorMaxPages() > 0 ? "/" + cur.currentCorridorMaxPages() : ""),
+                cur.newlyIndexedLive());
+            return new JobState(
+                cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                listingId, address, stepMsg, 0, 0, cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(), msg,
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
         notifyListeners(false);
     }
 
     public void updateMediaProgress(int currentImg, int totalImgs, String stepMsg) {
-        this.currentImageIndex = currentImg;
-        this.currentImageTotal = totalImgs;
-        this.currentStep = stepMsg;
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), stepMsg,
+            currentImg, totalImgs, cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void onListingSaved(String listingId, String address) {
-        this.cachedTotalCount.incrementAndGet();
-        int liveAdded = this.newlyIndexedLive.incrementAndGet();
-        this.currentStep = "Saved " + listingId + " (" + address + ") to local PostgreSQL";
-        this.statusMessage = String.format(Locale.ROOT,
-            "Indexed +%d new properties into local DB (latest: %s — %s)", liveAdded, listingId, address);
+        stateRef.updateAndGet(cur -> {
+            int liveAdded = cur.newlyIndexedLive() + 1;
+            return new JobState(
+                cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                cur.currentListingId(), cur.currentListingAddress(),
+                "Saved " + listingId + " (" + address + ") to local PostgreSQL",
+                cur.currentImageIndex(), cur.currentImageTotal(), liveAdded,
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount() + 1, cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(),
+                String.format(Locale.ROOT, "Indexed +%d new properties into local DB (latest: %s — %s)", liveAdded, listingId, address),
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
         notifyListeners(true);
     }
 
     public void updateReanalysisItemStart(int zeroBasedIdx, int limit, String listingId, String address) {
-        this.currentCorridor = "DB Property " + (zeroBasedIdx + 1) + "/" + limit;
-        this.currentListingId = listingId;
-        this.currentListingAddress = address;
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.currentStep = "Downloading/verifying media for " + listingId + " (" + (zeroBasedIdx + 1) + "/" + limit + ")...";
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            "DB Property " + (zeroBasedIdx + 1) + "/" + limit,
+            cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            listingId, address,
+            "Downloading/verifying media for " + listingId + " (" + (zeroBasedIdx + 1) + "/" + limit + ")...",
+            0, 0, cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void onReanalysisItemSaved(int updatedCount, int completedCount, int limit, int totalImagesDownloaded) {
-        this.newlyIndexedLive.set(updatedCount);
-        this.corridorsCompleted = completedCount;
-        this.statusMessage = String.format(Locale.ROOT,
-            "Re-scanned %d/%d local DB properties (%d images verified)", updatedCount, limit, totalImagesDownloaded);
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), completedCount, cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), updatedCount,
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(),
+            String.format(Locale.ROOT, "Re-scanned %d/%d local DB properties (%d images verified)", updatedCount, limit, totalImagesDownloaded),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
     }
 
     public void incrementSkippedExisting() {
-        this.skippedExistingLive.incrementAndGet();
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive() + 1, cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void incrementPriceChangesDetected() {
-        this.priceChangesDetectedLive.incrementAndGet();
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive() + 1, cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void incrementFailedItems() {
-        this.failedItemsLive.incrementAndGet();
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive() + 1,
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void setStatusMessage(String message) {
-        this.statusMessage = message;
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), message,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
     }
 
     public void completeJob(String stepSummary, String finalStatusMessage) {
-        this.jobState = "COMPLETED";
-        this.currentListingId = "";
-        this.currentListingAddress = "";
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.currentStep = stepSummary;
-        this.statusMessage = finalStatusMessage;
-        this.jobFinishEpochMs = System.currentTimeMillis();
-        this.finishedAtStr = Instant.now().toString();
-        this.jobRunning.set(false);
+        long finishMs = System.currentTimeMillis();
+        String finishStr = Instant.now().toString();
+        stateRef.updateAndGet(cur -> new JobState(
+            false, false, cur.jobType(), "COMPLETED", cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            "", "", stepSummary, 0, 0, cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), finishStr,
+            cur.jobStartEpochMs(), finishMs, finalStatusMessage,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
+        notifyListeners(true);
+    }
+
+    public void cancelCompleteJob(String stepSummary, String finalStatusMessage) {
+        long finishMs = System.currentTimeMillis();
+        String finishStr = Instant.now().toString();
+        stateRef.updateAndGet(cur -> new JobState(
+            false, false, cur.jobType(), "CANCELLED", cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            "", "", stepSummary, 0, 0, cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), finishStr,
+            cur.jobStartEpochMs(), finishMs, finalStatusMessage,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
     }
 
     public void failJob(String errorPrefix, String errorMsg) {
-        this.jobState = "FAILED";
-        this.currentStep = "Failed: " + errorMsg;
-        this.statusMessage = errorPrefix + errorMsg;
-        this.jobFinishEpochMs = System.currentTimeMillis();
-        this.finishedAtStr = Instant.now().toString();
-        this.jobRunning.set(false);
+        long finishMs = System.currentTimeMillis();
+        String finishStr = Instant.now().toString();
+        stateRef.updateAndGet(cur -> new JobState(
+            false, false, cur.jobType(), "FAILED", cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), "Failed: " + errorMsg,
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), finishStr,
+            cur.jobStartEpochMs(), finishMs, errorPrefix + errorMsg,
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(true);
     }
 
     public void resetCachedCount(long count) {
-        this.cachedTotalCount.set(count);
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            count, cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
         notifyListeners(false);
     }
 
     public void resetStateOnDatabaseClear() {
-        this.jobType = "IDLE";
-        this.jobState = "IDLE";
-        this.targetCenter = "Glasgow Central";
-        this.currentCorridor = "";
-        this.corridorsCompleted = 0;
-        this.corridorsTotal = 0;
-        this.currentPage = 0;
-        this.currentCorridorMaxPages = 0;
-        this.totalPagesFetched.set(0);
-        this.currentListingId = "";
-        this.currentListingAddress = "";
-        this.currentStep = "Idle — database cleared";
-        this.currentImageIndex = 0;
-        this.currentImageTotal = 0;
-        this.newlyIndexedLive.set(0);
-        this.skippedExistingLive.set(0);
-        this.priceChangesDetectedLive.set(0);
-        this.failedItemsLive.set(0);
-        this.startedAtStr = "";
-        this.finishedAtStr = "";
-        this.jobStartEpochMs = 0L;
-        this.jobFinishEpochMs = 0L;
-        this.statusMessage = "Database cleared — 0 properties indexed.";
-        this.cachedTotalCount.set(0);
-        this.lastScrapedCenter = "";
-        this.lastScrapedRadiusMiles = 0.0;
-        this.lastScrapedMaxPrice = 0;
-        this.lastScrapedMinBedrooms = 0;
-        this.lastScrapedPropertyTypes = List.of();
+        stateRef.updateAndGet(cur -> new JobState(
+            false, false, "IDLE", "IDLE", "Glasgow Central", 15.0,
+            "", 0, 0, 0, 0, 0, "", "",
+            "Idle — database cleared", 0, 0, 0, 0, 0, 0, 0L,
+            "", "", 0L, 0L, "Database cleared — 0 properties indexed.",
+            "", 0.0, 0, 0, List.of()
+        ));
         notifyListeners(true);
     }
 }

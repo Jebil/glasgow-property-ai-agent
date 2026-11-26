@@ -25,11 +25,13 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BooleanSupplier;
 
 /**
  * AI chat assistant for custom property search, dynamic database querying,
@@ -78,6 +80,7 @@ public class ChatAssistantService {
     private final StationCommuteService stationCommuteService;
     private final String chatModel;
     private final int chatNumCtx;
+    private volatile Path logFilePath = Path.of("logs", "property-agent.log");
 
     public ChatAssistantService(
             OllamaApiClient ollama,
@@ -115,7 +118,7 @@ public class ChatAssistantService {
             @Autowired(required = false) RightmoveScraperService scraperService,
             @Autowired(required = false) BuyerWorkflowService buyerWorkflowService,
             @Autowired(required = false) StationCommuteService stationCommuteService,
-            @Value("${property-agent.ollama.chat-model:${property-agent.ollama.ranking-model:gemma4:e4b}}") String chatModel,
+            @Value("${property-agent.ollama.chat-model:${property-agent.ollama.ranking-model:gemma4:e2b}}") String chatModel,
             @Value("${property-agent.ollama.chat-num-ctx:8192}") int chatNumCtx) {
         this.ollama = ollama;
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
@@ -138,23 +141,45 @@ public class ChatAssistantService {
     // ------------------------------------------------------------------ chat loop
 
     public ChatResponse chat(ChatRequest request) {
-        return chat(request, (eventType, payload) -> {});
+        return chatInternal(request, (eventType, payload) -> {}, () -> false, false);
     }
 
     public ChatResponse chat(ChatRequest request, ChatStreamListener streamListener) {
+        return chatInternal(request, streamListener, () -> false, streamListener != null);
+    }
+
+    public ChatResponse chat(ChatRequest request, ChatStreamListener streamListener, BooleanSupplier isCancelled) {
+        return chatInternal(request, streamListener, isCancelled, streamListener != null);
+    }
+
+    private ChatResponse chatInternal(
+            ChatRequest request,
+            ChatStreamListener streamListener,
+            BooleanSupplier isCancelled,
+            boolean allowStreaming) {
         ChatStreamListener listener = streamListener != null ? streamListener : (t, p) -> {};
+        BooleanSupplier cancelledCheck = isCancelled != null ? isCancelled : () -> false;
+        boolean streamTokens = allowStreaming && ollama != null && ollama.isStreamingSupported();
         List<Map<String, Object>> actions = new ArrayList<>();
         List<String> trace = new ArrayList<>();
 
-        List<Map<String, Object>> convo = new ArrayList<>();
-        convo.add(Map.of("role", "system", "content", buildSystemPrompt(request)));
-        List<ChatMessage> history = request.messages() == null ? List.of() : request.messages();
+        List<Map<String, Object>> historyMsgs = new ArrayList<>();
+        List<ChatMessage> history = request == null || request.messages() == null ? List.of() : request.messages();
         int from = Math.max(0, history.size() - MAX_HISTORY_MESSAGES);
         for (ChatMessage m : history.subList(from, history.size())) {
             if (m == null || m.content() == null || m.content().isBlank()) continue;
             String role = "assistant".equalsIgnoreCase(m.role()) ? "assistant" : "user";
-            convo.add(Map.of("role", role, "content", m.content()));
+            historyMsgs.add(Map.of("role", role, "content", truncate(m.content(), 4000)));
         }
+        // Drop orphaned leading assistant messages after slicing history so conversation opens cleanly on "user"
+        while (!historyMsgs.isEmpty() && "assistant".equals(historyMsgs.get(0).get("role"))) {
+            historyMsgs.remove(0);
+        }
+
+        List<Map<String, Object>> convo = new ArrayList<>(historyMsgs.size() + 1);
+        convo.add(Map.of("role", "system", "content", buildSystemPrompt(request)));
+        convo.addAll(historyMsgs);
+
         if (convo.size() == 1) {
             ChatResponse emptyResp = new ChatResponse(
                 "Ask me anything about the properties, your current filters, buying in Scotland, or managing scrapes & logs.",
@@ -182,20 +207,34 @@ public class ChatAssistantService {
         StringBuilder accumulatedThinking = new StringBuilder();
         try {
             for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
+                if (cancelledCheck.getAsBoolean()) {
+                    log.info("Chat stream cancelled by client before round {}", round + 1);
+                    return new ChatResponse("Request cancelled.", actions, trace, accumulatedThinking.toString(), chatModel);
+                }
+                boolean allowToolsThisRound = useTools && round < MAX_TOOL_ROUNDS - 1;
                 listener.onEvent("status", Map.of(
                     "round", round + 1,
                     "message", round == 0 ? "AI is analyzing your request..." : "AI is synthesizing tool results (step " + (round + 1) + ")..."
                 ));
                 long roundStartMs = System.currentTimeMillis();
+                final boolean[] thinkingStreamedThisRound = new boolean[]{false};
                 JsonNode resp;
                 try {
-                    resp = ollama.postChatJson(buildOllamaBody(convo, useTools));
+                    resp = invokeChatRound(
+                        convo, allowToolsThisRound, streamTokens, cancelledCheck,
+                        listener, accumulatedThinking, thinkingStreamedThisRound
+                    );
                 } catch (Exception e) {
-                    if (useTools && looksLikeToolsUnsupported(e)) {
+                    if (allowToolsThisRound && looksLikeToolsUnsupported(e)) {
                         log.warn("Model '{}' rejected tools; continuing as plain chat: {}", chatModel, e.getMessage());
                         useTools = false;
+                        allowToolsThisRound = false;
                         notice = "(This model build does not support tool calling, so I can't run app tools right now.)\n\n";
-                        resp = ollama.postChatJson(buildOllamaBody(convo, false));
+                        thinkingStreamedThisRound[0] = false;
+                        resp = invokeChatRound(
+                            convo, false, streamTokens, cancelledCheck,
+                            listener, accumulatedThinking, thinkingStreamedThisRound
+                        );
                     } else {
                         throw e;
                     }
@@ -206,9 +245,9 @@ public class ChatAssistantService {
                 String doneReason = resp.path("done_reason").asString("");
 
                 JsonNode msg = resp.path("message");
-                String rawThinking = msg.path("thinking").isTextual() ? msg.path("thinking").asString("")
-                    : msg.path("reasoning_content").isTextual() ? msg.path("reasoning_content").asString("") : "";
-                if (!rawThinking.isBlank()) {
+                String rawThinking = msg.path("thinking").isString() ? msg.path("thinking").asString("")
+                    : msg.path("reasoning_content").isString() ? msg.path("reasoning_content").asString("") : "";
+                if (!thinkingStreamedThisRound[0] && !rawThinking.isBlank()) {
                     if (accumulatedThinking.length() > 0) accumulatedThinking.append("\n");
                     accumulatedThinking.append(rawThinking.trim());
                     listener.onEvent("thinking", Map.of("thinking", accumulatedThinking.toString()));
@@ -222,7 +261,7 @@ public class ChatAssistantService {
                         promptTokens, chatNumCtx, doneReason);
                 }
 
-                if (!useTools || !toolCalls.isArray() || toolCalls.size() == 0) {
+                if (!allowToolsThisRound || !toolCalls.isArray() || toolCalls.size() == 0) {
                     String reply = msg.path("content").asString("").trim();
                     String thinking = accumulatedThinking.toString();
                     if (reply.contains("<think>") && reply.contains("</think>")) {
@@ -233,6 +272,8 @@ public class ChatAssistantService {
                             if (thinking.isBlank()) thinking = extracted;
                             reply = (reply.substring(0, start) + reply.substring(end + 8)).trim();
                         }
+                    } else if (reply.contains("<think>")) {
+                        reply = reply.replaceAll("(?s)<think>.*$", "").trim();
                     }
                     if (reply.isEmpty()) {
                         log.warn("Chat produced empty content after {} round(s) (tools={})", round + 1, trace);
@@ -250,11 +291,13 @@ public class ChatAssistantService {
                 convo.add(assistantMsg);
 
                 for (JsonNode call : toolCalls) {
+                    if (cancelledCheck.getAsBoolean()) {
+                        log.info("Chat stream cancelled by client during tool execution loop");
+                        return new ChatResponse("Request cancelled.", actions, trace, accumulatedThinking.toString(), chatModel);
+                    }
                     String name = call.path("function").path("name").asString("");
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> args = call.path("function").path("arguments").isObject()
-                        ? objectMapper.convertValue(call.path("function").path("arguments"), Map.class)
-                        : new LinkedHashMap<>();
+                    Map<String, Object> args = parseToolArguments(call.path("function").path("arguments"));
+                    String callId = call.path("id").asString("").trim();
                     String traceEntry = name + " " + safeJson(args);
                     trace.add(traceEntry);
                     listener.onEvent("tool", Map.of("name", name, "trace", traceEntry, "tool", traceEntry));
@@ -270,6 +313,9 @@ public class ChatAssistantService {
                     Map<String, Object> toolMsg = new LinkedHashMap<>();
                     toolMsg.put("role", "tool");
                     toolMsg.put("tool_name", name);
+                    if (!callId.isBlank()) {
+                        toolMsg.put("tool_call_id", callId);
+                    }
                     toolMsg.put("content", result);
                     convo.add(toolMsg);
                 }
@@ -291,14 +337,143 @@ public class ChatAssistantService {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseToolArguments(JsonNode argsNode) {
+        return ChatToolSchemaRegistry.parseToolArguments(objectMapper, argsNode);
+    }
+
+    private JsonNode invokeChatRound(
+            List<Map<String, Object>> convo,
+            boolean withTools,
+            boolean streamTokens,
+            BooleanSupplier cancelledCheck,
+            ChatStreamListener listener,
+            StringBuilder accumulatedThinking,
+            boolean[] thinkingStreamedOut) {
+        if (!streamTokens) {
+            return ollama.postChatJson(buildOllamaBody(convo, withTools, false));
+        }
+        StringBuilder visibleReply = new StringBuilder();
+        StringBuilder tagBuf = new StringBuilder();
+        boolean[] inThink = new boolean[]{false};
+
+        OllamaApiClient.StreamTokenConsumer consumer = (contentDelta, thinkingDelta) -> {
+            if (thinkingDelta != null && !thinkingDelta.isEmpty()) {
+                if (!thinkingStreamedOut[0] && accumulatedThinking.length() > 0) {
+                    accumulatedThinking.append("\n");
+                }
+                thinkingStreamedOut[0] = true;
+                accumulatedThinking.append(thinkingDelta);
+                listener.onEvent("thinking", Map.of("thinking", accumulatedThinking.toString()));
+            }
+            if (contentDelta != null && !contentDelta.isEmpty()) {
+                tagBuf.append(contentDelta);
+                flushStreamTagBuffer(tagBuf, inThink, visibleReply, accumulatedThinking, thinkingStreamedOut, listener, false);
+            }
+        };
+
+        JsonNode resp = ollama.postChatStream(buildOllamaBody(convo, withTools, true), consumer, cancelledCheck);
+        if (tagBuf.length() > 0) {
+            flushStreamTagBuffer(tagBuf, inThink, visibleReply, accumulatedThinking, thinkingStreamedOut, listener, true);
+        }
+        return resp;
+    }
+
+    private static void flushStreamTagBuffer(
+            StringBuilder buf,
+            boolean[] inThink,
+            StringBuilder visibleReply,
+            StringBuilder accumulatedThinking,
+            boolean[] thinkingStreamedOut,
+            ChatStreamListener listener,
+            boolean endOfRound) {
+        while (buf.length() > 0) {
+            if (!inThink[0]) {
+                int openIdx = buf.indexOf("<think>");
+                if (openIdx >= 0) {
+                    if (openIdx > 0) {
+                        String delta = buf.substring(0, openIdx);
+                        visibleReply.append(delta);
+                        listener.onEvent("token", Map.of("delta", delta, "text", visibleReply.toString()));
+                    }
+                    buf.delete(0, openIdx + 7);
+                    inThink[0] = true;
+                    continue;
+                }
+                int holdIdx = endOfRound ? -1 : partialTagSuffixIndex(buf, "<think>");
+                int flushLen = holdIdx >= 0 ? holdIdx : buf.length();
+                if (flushLen > 0) {
+                    String delta = buf.substring(0, flushLen);
+                    buf.delete(0, flushLen);
+                    visibleReply.append(delta);
+                    listener.onEvent("token", Map.of("delta", delta, "text", visibleReply.toString()));
+                }
+                break;
+            } else {
+                int closeIdx = buf.indexOf("</think>");
+                if (closeIdx >= 0) {
+                    if (closeIdx > 0) {
+                        appendThinkingStreamDelta(accumulatedThinking, buf.substring(0, closeIdx), thinkingStreamedOut, listener);
+                    }
+                    buf.delete(0, closeIdx + 8);
+                    inThink[0] = false;
+                    continue;
+                }
+                int holdIdx = endOfRound ? -1 : partialTagSuffixIndex(buf, "</think>");
+                int flushLen = holdIdx >= 0 ? holdIdx : buf.length();
+                if (flushLen > 0) {
+                    appendThinkingStreamDelta(accumulatedThinking, buf.substring(0, flushLen), thinkingStreamedOut, listener);
+                    buf.delete(0, flushLen);
+                }
+                break;
+            }
+        }
+    }
+
+    private static void appendThinkingStreamDelta(
+            StringBuilder accumulatedThinking,
+            String delta,
+            boolean[] thinkingStreamedOut,
+            ChatStreamListener listener) {
+        if (delta.isEmpty()) return;
+        if (!thinkingStreamedOut[0] && accumulatedThinking.length() > 0) {
+            accumulatedThinking.append("\n");
+        }
+        thinkingStreamedOut[0] = true;
+        accumulatedThinking.append(delta);
+        listener.onEvent("thinking", Map.of("thinking", accumulatedThinking.toString()));
+    }
+
+    private static int partialTagSuffixIndex(StringBuilder buf, String tag) {
+        int maxCheck = Math.min(buf.length(), tag.length() - 1);
+        for (int len = maxCheck; len >= 1; len--) {
+            int start = buf.length() - len;
+            boolean match = true;
+            for (int i = 0; i < len; i++) {
+                if (buf.charAt(start + i) != tag.charAt(i)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return start;
+        }
+        return -1;
+    }
+
     private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools) {
+        return buildOllamaBody(convo, withTools, false);
+    }
+
+    private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools, boolean stream) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", chatModel);
         body.put("messages", convo);
-        body.put("stream", false);
+        body.put("stream", stream);
         body.put("think", false);
         body.put("keep_alive", "30m");
-        body.put("options", Map.of("num_ctx", chatNumCtx, "temperature", 0.3));
+        body.put("options", ollama != null
+            ? ollama.buildChatOptions(0.3, 1200, chatNumCtx)
+            : Map.of("num_ctx", chatNumCtx, "num_predict", 1200, "temperature", 0.3));
         if (withTools) body.put("tools", toolDefinitions());
         return body;
     }
@@ -395,139 +570,18 @@ public class ChatAssistantService {
 
     // ------------------------------------------------------------------ tools
 
+    public void setLogFilePath(Path logFilePath) {
+        this.logFilePath = logFilePath != null ? logFilePath : Path.of("logs", "property-agent.log");
+    }
+
     public List<Map<String, Object>> toolDefinitions() {
-        List<Map<String, Object>> tools = new ArrayList<>();
-
-        tools.add(tool("search_properties",
-            "Search the LOCAL database of indexed properties for sale. Combine free-text (semantic) with numeric filters.",
-            Map.of(
-                "query", prop("string", "Free-text, e.g. 'south facing garden near a good primary school'"),
-                "max_price", prop("integer", "Maximum price in GBP"),
-                "min_price", prop("integer", "Minimum price in GBP"),
-                "min_bedrooms", prop("integer", "Minimum bedrooms"),
-                "property_types", Map.of("type", "array", "items", Map.of("type", "string"),
-                    "description", "Any of Detached, Semi-Detached, Terraced, Bungalow, Flat"),
-                "area", prop("string", "Text that must appear in the address, e.g. 'Bearsden'"),
-                "limit", prop("integer", "Max results (default 8, max 15)")
-            ), List.of()));
-
-        tools.add(tool("get_property",
-            "Get full details (description, station, commute, metadata) for one listing by listing_id (or index like '#1', '1', 'first').",
-            Map.of("listing_id", prop("string", "Listing id (e.g. 'RM-148821473') or property index ('#1', '1') from top results")),
-            List.of("listing_id")));
-
-        tools.add(tool("get_property_evidence",
-            "Retrieve the full AI vision transcript, visual notes on each photo and floorplan, heuristic reasoning, station Park & Ride details, and verification badge for a property. "
-                + "Use this when the user asks WHY or HOW a feature was marked (e.g. 'why is property #1 marked with offstreet parking', 'how did you mark it as offstreet parking when property description doesn't say that', 'where is the downstairs WC'). "
-                + "Pass the listing_id (e.g. 'RM-148821473') or property index (e.g. '#1', '1', 'first') from the top ranked results. NEVER ask the user for the listing_id!",
-            Map.of(
-                "listing_id", prop("string", "Listing ID from search_properties or index like '#1', '1' from top results"),
-                "focus", prop("string", "Optional keyword or topic to prioritize in the vision transcript (e.g. 'parking', 'driveway', 'wc', 'garden', 'kitchen')")
-            ),
-            List.of("listing_id")));
-
-        if (stationCommuteService != null) {
-            tools.add(tool("get_station_info",
-                "Look up a Greater Glasgow ScotRail train station or SPT Subway hub: exact location/coordinates, Park & Ride status (free vs paid vs no car park), parking spaces, parking fees/operator, ORR step-free accessibility category (Cat A/B1/B2), and nearby free Park & Ride alternatives.",
-                Map.of("station_name", prop("string", "Station name, e.g. 'Bridgeton', 'Paisley Gilmour Street', 'Hamilton Central', 'Shields Road'")),
-                List.of("station_name")));
-        }
-
-        tools.add(tool("get_logs",
-            "Read recent application log lines (from ./logs/property-agent.log). Useful to check errors, scrape events, transit lookups, or background worker activity.",
-            Map.of(
-                "lines", prop("integer", "Number of lines to return (default 80, max 250)"),
-                "filter", prop("string", "Case-insensitive substring filter, e.g. 'error', 'scrape', 'ollama', 'vision', 'parking'")
-            ), List.of()));
-
-        Map<String, Object> filterProps = new LinkedHashMap<>();
-        filterProps.put("maxPrice", prop("integer", "Max price GBP"));
-        filterProps.put("minBedrooms", prop("integer", "Minimum bedrooms"));
-        filterProps.put("radiusMiles", prop("number", "Search radius in miles from centerLocation"));
-        filterProps.put("centerLocation", prop("string", "Commute target, e.g. 'Glasgow Central'"));
-        filterProps.put("maxDoorToCentralCommuteMins", prop("integer", "Max door-to-target commute minutes"));
-        filterProps.put("minServicesPerHour", prop("integer", "Minimum peak services per hour"));
-        filterProps.put("requireFreeStationParking", prop("boolean", "Require free station Park & Ride"));
-        filterProps.put("requireStepFreeCategoryA", prop("boolean", "Require step-free Category A station"));
-        filterProps.put("propertyTypes", Map.of("type", "array", "items", Map.of("type", "string"),
-            "description", "Replace selected types (Detached, Semi-Detached, Terraced, Bungalow, Flat)"));
-        filterProps.put("transportModes", Map.of("type", "array", "items", Map.of("type", "string"),
-            "description", "Any of Train, Subway, Bus"));
-        filterProps.put("addCriteria", Map.of("type", "array", "items", Map.of(
-                "type", "object",
-                "properties", Map.of(
-                    "rule", prop("string", "Ranking rule text, e.g. 'South facing garden'"),
-                    "priority", prop("string", "MUST_HAVE, HIGH, MEDIUM or NICE_TO_HAVE")),
-                "required", List.of("rule")),
-            "description", "Ranking criteria to add"));
-        filterProps.put("clearCriteria", prop("boolean", "Remove all existing ranking criteria first"));
-        tools.add(tool("apply_filters",
-            "Change the filters/criteria shown in the app UI and re-run the ranking. Include only the fields to change.",
-            filterProps, List.of()));
-
-        if (sqlExecutor != null && sqlExecutor.isAvailable()) {
-            tools.add(tool("run_sql",
-                "Run ONE read-only PostgreSQL SELECT (or WITH ... SELECT) against the full app database using the schema "
-                    + "given in the system prompt. Use for aggregates, comparisons, price drops, custom filters and analytics. "
-                    + "Always add LIMIT. Returns columns and rows (max 100). If it errors, fix the SQL and retry.",
-                Map.of("sql", prop("string", "A single SELECT statement, no trailing semicolon")),
-                List.of("sql")));
-        }
-
-        if (scraperService != null) {
-            tools.add(tool("trigger_fetch",
-                "Trigger a background scrape/fetch for new property listings from Rightmove, OnTheMarket, or both portals. Results are saved into PostgreSQL.",
-                Map.of(
-                    "center_location", prop("string", "Target center, e.g. 'Glasgow Central' (default: 'Glasgow Central')"),
-                    "radius_miles", prop("number", "Search radius in miles (default: 15.0)"),
-                    "portal_provider", prop("string", "'all', 'rightmove', or 'onthemarket' (default: 'all')"),
-                    "property_types", Map.of("type", "array", "items", Map.of("type", "string"), "description", "List of types (Detached, Semi-Detached, Bungalow)"),
-                    "max_price", prop("integer", "Max price in GBP (0 = no cap)"),
-                    "min_bedrooms", prop("integer", "Minimum bedrooms (0 = any)")
-                ), List.of()));
-
-            tools.add(tool("get_job_status",
-                "Check the status of the currently running or last completed background scrape/indexing job.",
-                Map.of(), List.of()));
-
-            tools.add(tool("cancel_job",
-                "Cancel the currently running background scrape job.",
-                Map.of(), List.of()));
-        }
-
-        if (buyerWorkflowService != null) {
-            tools.add(tool("update_buyer_workflow",
-                "Update buyer state for a property: shortlist, hide, set viewing status ('NONE', 'BOOKED', 'VISITED', 'OFFER_PLACED'), save private notes, or update home report valuation / floor area / council tax band.",
-                Map.of(
-                    "listing_id", prop("string", "Target property listing_id (required)"),
-                    "shortlisted", prop("boolean", "True to shortlist, false to remove from shortlist"),
-                    "hidden", prop("boolean", "True to hide listing from search results"),
-                    "viewing_status", prop("string", "Viewing status: 'NONE', 'BOOKED', 'VISITED', or 'OFFER_PLACED'"),
-                    "notes", prop("string", "Private buyer notes on this listing"),
-                    "home_report_valuation_gbp", prop("integer", "Home Report valuation in GBP"),
-                    "floor_area_sqm", prop("number", "Floor area in square meters"),
-                    "council_tax_band", prop("string", "Council tax band (A-H)")
-                ), List.of("listing_id")));
-        }
-
-        tools.add(tool("open_property_in_ui",
-            "Instruct the user's web browser to immediately open the property detail & floorplan modal for a specific listing.",
-            Map.of("listing_id", prop("string", "Listing ID")),
-            List.of("listing_id")));
-
-        tools.add(tool("clear_session",
-            "Clear or reset the current AI chat session and conversation history in the user interface. Use when the user asks to clear session, reset chat, start over, or forget previous conversation.",
-            Map.of(), List.of()));
-
-        if (webClient != null && webClient.isEnabled()) {
-            tools.add(tool("web_search",
-                "Search the internet (UK results) for current facts such as interest rates, LBTT/ADS rules, schools, area info.",
-                Map.of("query", prop("string", "Search query")), List.of("query")));
-            tools.add(tool("fetch_webpage",
-                "Fetch and read the text of a public web page (use a URL returned by web_search).",
-                Map.of("url", prop("string", "http(s) URL")), List.of("url")));
-        }
-        return tools;
+        return ChatToolSchemaRegistry.buildToolDefinitions(
+            stationCommuteService != null,
+            sqlExecutor != null && sqlExecutor.isAvailable(),
+            scraperService != null,
+            buyerWorkflowService != null,
+            webClient != null && webClient.isEnabled()
+        );
     }
 
     public String executeTool(String name, Map<String, Object> args, List<Map<String, Object>> actions) {
@@ -596,8 +650,8 @@ public class ChatAssistantService {
             int kw = 0;
             for (String w : query.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
                 if (w.length() < 3 || kw >= 4) continue;
-                sql.append(" AND (LOWER(title) LIKE ? OR LOWER(address) LIKE ? OR LOWER(raw_description) LIKE ?)");
-                String like = "%" + w + "%";
+                sql.append(" AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(address) LIKE ? ESCAPE '\\' OR LOWER(raw_description) LIKE ? ESCAPE '\\')");
+                String like = "%" + escapeSqlLike(w) + "%";
                 params.add(like); params.add(like); params.add(like);
                 kw++;
             }
@@ -615,7 +669,10 @@ public class ChatAssistantService {
             params.addAll(types);
         }
         String area = str(args.get("area"));
-        if (!area.isBlank()) { sql.append(" AND LOWER(address) LIKE ?"); params.add("%" + area.toLowerCase(Locale.ROOT) + "%"); }
+        if (!area.isBlank()) {
+            sql.append(" AND LOWER(address) LIKE ? ESCAPE '\\'");
+            params.add("%" + escapeSqlLike(area.toLowerCase(Locale.ROOT)) + "%");
+        }
         if (semanticIds.isEmpty()) sql.append(" ORDER BY price_gbp ASC");
 
         List<Map<String, Object>> rows = jdbcClient.sql(sql.toString()).params(params).query((rs, i) -> {
@@ -886,9 +943,9 @@ public class ChatAssistantService {
     private String toolGetLogs(Map<String, Object> args) {
         int lines = Math.min(250, Math.max(10, intOr(args.get("lines"), 80)));
         String filter = str(args.get("filter"));
-        Path path = Path.of("logs", "property-agent.log");
+        Path path = this.logFilePath;
         if (!Files.exists(path)) {
-            return "{\"status\":\"No log file found at ./logs/property-agent.log yet.\"}";
+            return "{\"status\":\"No log file found yet.\"}";
         }
         try {
             File file = path.toFile();
@@ -902,6 +959,13 @@ public class ChatAssistantService {
                 raf.readFully(buffer);
             }
             String content = new String(buffer, StandardCharsets.UTF_8);
+            if (seekStart > 0) {
+                // Drop leading partial line cleanly so logs don't start mid-character/mid-timestamp
+                int firstNl = content.indexOf('\n');
+                if (firstNl >= 0 && firstNl + 1 < content.length()) {
+                    content = content.substring(firstNl + 1);
+                }
+            }
             String[] rawLines = content.split("\r?\n");
             List<String> matched = new ArrayList<>();
             String fLower = filter.toLowerCase(Locale.ROOT);
@@ -911,12 +975,27 @@ public class ChatAssistantService {
                 }
             }
             int start = Math.max(0, matched.size() - lines);
-            List<String> tail = matched.subList(start, matched.size());
+            List<String> candidateTail = matched.subList(start, matched.size());
+            // Budget lines BEFORE JSON serialization so output is always valid JSON
+            LinkedList<String> tail = new LinkedList<>();
+            int charBudget = 6800;
+            boolean truncated = false;
+            for (int idx = candidateTail.size() - 1; idx >= 0; idx--) {
+                String cleanLine = truncate(candidateTail.get(idx), 400);
+                int cost = cleanLine.length() + 4;
+                if (!tail.isEmpty() && charBudget - cost < 0) {
+                    truncated = true;
+                    break;
+                }
+                charBudget -= cost;
+                tail.addFirst(cleanLine);
+            }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("lineCount", tail.size());
             out.put("lines", tail);
+            if (truncated) out.put("truncated", true);
             if (!filter.isBlank()) out.put("filter", filter);
-            return truncate(safeJson(out), 8000);
+            return safeJson(out);
         } catch (Exception e) {
             return "{\"error\":" + safeJson("Error reading log tail: " + e.getMessage()) + "}";
         }
@@ -926,22 +1005,31 @@ public class ChatAssistantService {
         if (scraperService == null) return "{\"error\":\"Scraper service unavailable in this environment\"}";
         String center = str(args.get("center_location"));
         if (center.isBlank()) center = "Glasgow Central";
-        double radius = doubleOr(args.get("radius_miles"), 15.0);
+        double radius = Math.min(50.0, Math.max(0.5, doubleOr(args.get("radius_miles"), 15.0)));
         String provider = str(args.get("portal_provider"));
         if (provider.isBlank()) provider = str(args.get("provider"));
-        if (provider.isBlank()) provider = "all";
+        if (provider.isBlank()) {
+            provider = "all";
+        } else {
+            provider = provider.toLowerCase(Locale.ROOT);
+            if (!Set.of("all", "rightmove", "onthemarket").contains(provider)) {
+                return "{\"error\":" + safeJson("Invalid portal_provider '" + provider + "' (must be 'all', 'rightmove', or 'onthemarket')") + "}";
+            }
+        }
         List<String> types = stringList(args.get("property_types"));
-        int maxPrice = intOr(args.get("max_price"), 0);
-        int minBeds = intOr(args.get("min_bedrooms"), 0);
+        int maxPrice = Math.max(0, intOr(args.get("max_price"), 0));
+        int minBeds = Math.max(0, intOr(args.get("min_bedrooms"), 0));
 
         RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundScrape(
             center, radius, provider, types.isEmpty() ? null : types, maxPrice, minBeds
         );
-        Map<String, Object> action = new LinkedHashMap<>();
-        action.put("type", "fetch_started");
-        action.put("centerLocation", center);
-        action.put("radiusMiles", radius);
-        actions.add(action);
+        if (status.accepted()) {
+            Map<String, Object> action = new LinkedHashMap<>();
+            action.put("type", "fetch_started");
+            action.put("centerLocation", center);
+            action.put("radiusMiles", radius);
+            actions.add(action);
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("accepted", status.accepted());
@@ -970,7 +1058,27 @@ public class ChatAssistantService {
         if (rawId.isBlank()) rawId = str(args.get("index"));
         if (rawId.isBlank()) rawId = str(args.get("address"));
         String listingId = resolveListingId(rawId, topResults, jdbcClient);
-        if (listingId.isBlank()) return "{\"error\":\"listing_id is required\"}";
+        if (listingId.isBlank() || listingId.length() > 128) {
+            return "{\"error\":\"listing_id is required (max 128 characters)\"}";
+        }
+        String councilTax = str(args.get("council_tax_band")).toUpperCase(Locale.ROOT);
+        if (!councilTax.isBlank() && !councilTax.matches("^[A-H]$")) {
+            return "{\"error\":\"Invalid council_tax_band (must be A-H)\"}";
+        }
+        if (jdbcClient != null) {
+            try {
+                Long exists = jdbcClient.sql("SELECT COUNT(*) FROM indexed_properties WHERE listing_id = ?")
+                    .param(listingId)
+                    .query((rs, rowNum) -> rs.getLong(1))
+                    .optional()
+                    .orElse(0L);
+                if (exists == null || exists == 0L) {
+                    return "{\"error\":" + safeJson("Listing ID not found in database: " + listingId) + "}";
+                }
+            } catch (Exception dbEx) {
+                log.debug("Workflow listing existence check fallback ({}): {}", listingId, dbEx.getMessage());
+            }
+        }
         Boolean shortlisted = args.get("shortlisted") instanceof Boolean b ? b : null;
         Boolean hidden = args.get("hidden") instanceof Boolean b ? b : null;
         String rawVs = str(args.get("viewing_status")).toUpperCase(Locale.ROOT);
@@ -979,7 +1087,6 @@ public class ChatAssistantService {
         if (notes.isBlank()) notes = str(args.get("buyer_notes"));
         Integer hrValuation = args.get("home_report_valuation_gbp") instanceof Number n ? n.intValue() : null;
         Double floorArea = args.get("floor_area_sqm") instanceof Number n ? n.doubleValue() : null;
-        String councilTax = str(args.get("council_tax_band"));
 
         BuyerWorkflowService.WorkflowUpdateRequest req = new BuyerWorkflowService.WorkflowUpdateRequest(
             shortlisted,
@@ -1040,17 +1147,21 @@ public class ChatAssistantService {
                     if (!ids.isEmpty() && !ids.get(0).isBlank()) {
                         return ids.get(0);
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    log.debug("Failed resolving listing index {} from database: {}", index, e.getMessage());
+                }
             }
         }
 
-        // Check if rawId matches an address substring in topResults
+        // Check if rawId matches an address substring in topResults (require >= 3 chars to avoid false single-letter matches)
         if (topResults != null) {
             String sLower = s.toLowerCase(Locale.ROOT);
-            for (Map<String, Object> r : topResults) {
-                String addr = str(r.get("address")).toLowerCase(Locale.ROOT);
-                if (!addr.isBlank() && (addr.contains(sLower) || sLower.contains(addr))) {
-                    return str(r.get("listingId"));
+            if (sLower.length() >= 3) {
+                for (Map<String, Object> r : topResults) {
+                    String addr = str(r.get("address")).toLowerCase(Locale.ROOT);
+                    if (!addr.isBlank() && (addr.contains(sLower) || sLower.contains(addr))) {
+                        return str(r.get("listingId"));
+                    }
                 }
             }
         }
@@ -1126,12 +1237,35 @@ public class ChatAssistantService {
         String sql = str(args.get("sql"));
         try {
             ReadOnlySqlExecutor.QueryResult r = sqlExecutor.execute(sql);
+            List<List<Object>> boundedRows = new ArrayList<>();
+            int charBudget = 7000;
+            boolean payloadTruncated = r.truncated();
+            for (List<Object> row : r.rows()) {
+                List<Object> sanitizedRow = new ArrayList<>(row.size());
+                for (Object val : row) {
+                    if (val instanceof String sv && sv.length() > 500) {
+                        val = truncate(sv, 500);
+                    }
+                    sanitizedRow.add(val);
+                }
+                int rowCost = safeJson(sanitizedRow).length() + 2;
+                if (!boundedRows.isEmpty() && charBudget - rowCost < 0) {
+                    payloadTruncated = true;
+                    break;
+                }
+                charBudget -= rowCost;
+                boundedRows.add(sanitizedRow);
+            }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("columns", r.columns());
-            out.put("rows", r.rows());
+            out.put("rows", boundedRows);
             out.put("rowCount", r.rows().size());
-            if (r.truncated()) out.put("note", "Result truncated at the row cap; add filters/LIMIT or aggregate.");
-            return truncate(safeJson(out), 8000);
+            out.put("returnedRows", boundedRows.size());
+            if (payloadTruncated) {
+                out.put("truncated", true);
+                out.put("note", "Result truncated at payload budget; add filters/LIMIT or aggregate.");
+            }
+            return safeJson(out);
         } catch (IllegalArgumentException rejected) {
             log.warn("Chat run_sql rejected ({}): {}", rejected.getMessage(), truncate(sql.replaceAll("\\s+", " "), 200));
             return "{\"error\":" + safeJson("Query rejected: " + rejected.getMessage()) + "}";
@@ -1158,18 +1292,6 @@ public class ChatAssistantService {
     }
 
     // ------------------------------------------------------------------ helpers
-
-    private static Map<String, Object> tool(String name, String description, Map<String, Object> props, List<String> required) {
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("type", "object");
-        params.put("properties", props);
-        params.put("required", required);
-        return Map.of("type", "function", "function", Map.of("name", name, "description", description, "parameters", params));
-    }
-
-    private static Map<String, Object> prop(String type, String description) {
-        return Map.of("type", type, "description", description);
-    }
 
     private static void putInt(Map<String, Object> out, Map<String, Object> args, String key, int min, int max) {
         Object v = args.get(key);
@@ -1214,6 +1336,11 @@ public class ChatAssistantService {
             }
         }
         return out;
+    }
+
+    private static String escapeSqlLike(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
     static String truncate(String s, int max) {

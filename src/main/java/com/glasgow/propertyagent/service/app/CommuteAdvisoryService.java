@@ -8,6 +8,8 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Coordinates grounded public transport dossier assembly and local LLM commute synthesis
@@ -40,11 +42,27 @@ public class CommuteAdvisoryService {
             ? transportModes
             : List.of("Train", "Subway", "Bus");
 
-        String cacheKey = entity.getListingId() + ":" + target + ":" + String.join(",", modes);
-        return commuteReportCache.get(cacheKey, k -> {
-            String dossier = stationService.buildGroundedCommuteDossier(entity, target, modes);
-            return ollamaAgent.researchCommuteWithLlm(entity.getListingId(), target, dossier);
-        });
+        List<String> normalizedModes = modes.stream()
+            .filter(Objects::nonNull)
+            .map(m -> m.trim().toLowerCase(Locale.ROOT))
+            .filter(m -> !m.isBlank())
+            .distinct()
+            .sorted()
+            .toList();
+
+        String cacheKey = entity.getListingId() + ":" + target.toLowerCase(Locale.ROOT) + ":" + String.join(",", normalizedModes);
+        OllamaAgentService.CommuteResearchReport cached = commuteReportCache.getIfPresent(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        String dossier = stationService.buildGroundedCommuteDossier(entity, target, modes);
+        OllamaAgentService.CommuteResearchReport report =
+            ollamaAgent.researchCommuteWithLlm(entity.getListingId(), target, dossier);
+        if (report != null && report.ollamaGenerated()) {
+            commuteReportCache.put(cacheKey, report);
+        }
+        return report;
     }
 
     public void invalidateAll() {

@@ -445,10 +445,10 @@ class ChatAssistantServiceTest {
     @Test
     void getLogsReadsFileWithOptionalFilter() throws Exception {
         ChatAssistantService svc = service(new FakeOllama(om), false);
-        Path logPath = Path.of("logs", "property-agent.log");
-        Files.createDirectories(logPath.getParent());
+        Path tempDir = Files.createTempDirectory("chat-logs-test-");
+        Path logPath = tempDir.resolve("property-agent.log");
+        svc.setLogFilePath(logPath);
 
-        String originalContent = Files.exists(logPath) ? Files.readString(logPath, StandardCharsets.UTF_8) : null;
         try {
             String testLogs = """
                 2026-11-09 10:00:00 INFO Initializing service
@@ -468,11 +468,8 @@ class ChatAssistantServiceTest {
             assertTrue(errorsOnly.contains("Database timeout on write"));
             assertFalse(errorsOnly.contains("Scraping completed"));
         } finally {
-            if (originalContent != null) {
-                Files.writeString(logPath, originalContent, StandardCharsets.UTF_8);
-            } else {
-                Files.deleteIfExists(logPath);
-            }
+            Files.deleteIfExists(logPath);
+            Files.deleteIfExists(tempDir);
         }
     }
 

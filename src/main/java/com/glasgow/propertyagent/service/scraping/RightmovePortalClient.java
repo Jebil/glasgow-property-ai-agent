@@ -1,10 +1,11 @@
 package com.glasgow.propertyagent.service.scraping;
 
-import com.glasgow.propertyagent.service.app.StationCommuteService;
-
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.glasgow.propertyagent.service.app.StationCommuteService;
+import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,13 +31,14 @@ import java.util.regex.Pattern;
 
 /**
  * Portal client for Rightmove search corridors, typeahead location resolution,
- * Next.js card normalization, and Headless Chrome detail/floorplan enrichment (REF-01, SIMP-04).
+ * Next.js card normalization, and Headless Chrome detail/floorplan enrichment (REF-01, SIMP-04, B4-08).
  */
 @Service
 public class RightmovePortalClient {
 
     private static final Logger log = LoggerFactory.getLogger(RightmovePortalClient.class);
     private static final Pattern NEXT_DATA_PATTERN = Pattern.compile("<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>", Pattern.DOTALL);
+    private static final Pattern TITLE_PATTERN = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern RM_FLOORPLAN_PATTERN = Pattern.compile(
         "https?://media\\.rightmove\\.co\\.uk/(?:property-floorplan/|dir/property-floorplan/)([^\"'\\s\\\\]+)",
         Pattern.CASE_INSENSITIVE
@@ -75,11 +77,22 @@ public class RightmovePortalClient {
             HeadlessChromeService headlessChromeService,
             StationCommuteService stationService,
             ObjectMapper objectMapper,
-            @Value("${property-agent.rightmove.user-agent}") String userAgent) {
+            @Value("${property-agent.rightmove.user-agent:Mozilla/5.0}") String userAgent) {
         this.headlessChromeService = headlessChromeService;
         this.stationService = stationService;
         this.objectMapper = objectMapper;
-        this.userAgent = userAgent;
+        this.userAgent = (userAgent == null || userAgent.isBlank()) ? "Mozilla/5.0" : userAgent;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing Rightmove HttpClient: {}", e.getMessage());
+            }
+        }
     }
 
     private HttpClient getHttpClient() {
@@ -231,7 +244,7 @@ public class RightmovePortalClient {
             return new RightmoveCorridor(cached.code(), cached.displayName(), cached.approxLat(), cached.approxLon(), cached.spanMiles(), queryRadiusMiles);
         }
 
-        boolean looksLikePostcode = clean.matches("(?i)^(G|PA|ML|KA|FK|G\\d|EH)\\d.*");
+        boolean looksLikePostcode = clean.matches("(?i)^(G|PA|ML|KA|FK|EH)\\d.*");
         List<String> queries = looksLikePostcode ? List.of(clean) : List.of(clean + " Scotland", clean);
         Set<String> scottishHints = Set.of(
             "scotland", "glasgow", "lanarkshire", "renfrewshire", "dunbartonshire",
@@ -259,8 +272,8 @@ public class RightmovePortalClient {
                             String displayName = m.path("displayName").asString(clean);
                             if (id.isBlank() || type.isBlank()) continue;
                             String dispLower = displayName.toLowerCase(Locale.ROOT);
+                            // Always verify displayName contains a Scottish region hint (even when query used "Scotland")
                             boolean scottishMatch = looksLikePostcode
-                                || q.endsWith("Scotland")
                                 || scottishHints.stream().anyMatch(dispLower::contains);
                             if (scottishMatch) {
                                 RightmoveCorridor resolved = new RightmoveCorridor(
@@ -273,6 +286,9 @@ public class RightmovePortalClient {
                         }
                     }
                 }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
             } catch (Exception e) {
                 log.debug("Rightmove typeahead lookup skipped for '{}': {}", q, e.getMessage());
             }
@@ -295,12 +311,39 @@ public class RightmovePortalClient {
             log.warn("Empty DOM from Rightmove {} — stopping corridor '{}'", url, corridorName);
             return null;
         }
-        Matcher m = NEXT_DATA_PATTERN.matcher(html);
-        if (!m.find()) {
-            log.info("No __NEXT_DATA__ payload on Rightmove {} — stopping corridor '{}'", url, corridorName);
+        String nextData = extractNextDataJson(html);
+        if (nextData == null || nextData.isBlank()) {
+            log.warn("No __NEXT_DATA__ payload on Rightmove {} (domChars={}, title='{}') — stopping corridor '{}'",
+                url, html.length(), extractPageTitle(html), corridorName);
             return null;
         }
-        return m.group(1);
+        return nextData;
+    }
+
+    public static String extractPageTitle(String html) {
+        if (html == null || html.isBlank()) {
+            return "";
+        }
+        Matcher m = TITLE_PATTERN.matcher(html);
+        if (!m.find()) {
+            return "";
+        }
+        String collapsed = m.group(1).replaceAll("\\s+", " ").trim();
+        return collapsed.length() > 160 ? collapsed.substring(0, 160) : collapsed;
+    }
+
+    public static String extractNextDataJson(String html) {
+        if (html == null || html.isBlank()) return null;
+        try {
+            Element script = Jsoup.parse(html).selectFirst("script#__NEXT_DATA__");
+            if (script != null && !script.html().isBlank()) {
+                return script.html();
+            }
+        } catch (Exception e) {
+            log.debug("Jsoup __NEXT_DATA__ extraction fallback to regex: {}", e.getMessage());
+        }
+        Matcher m = NEXT_DATA_PATTERN.matcher(html);
+        return m.find() ? m.group(1) : null;
     }
 
     /**
@@ -314,9 +357,12 @@ public class RightmovePortalClient {
             return new PortalListingCandidate.PageCards(0, 24, List.of());
         }
 
-        String resultCountStr = searchResults.path("resultCount").asString("0").replace(",", "").trim();
+        // B4-08: Strip non-digits so "1,000+" parses cleanly as 1000 instead of falling back to 0
+        String resultCountDigits = searchResults.path("resultCount").asString("0").replaceAll("[^0-9]", "");
         int totalResults = 0;
-        try { totalResults = Integer.parseInt(resultCountStr); } catch (Exception ignored) {}
+        if (!resultCountDigits.isEmpty()) {
+            try { totalResults = Integer.parseInt(resultCountDigits); } catch (NumberFormatException ignored) {}
+        }
 
         List<PortalListingCandidate> candidates = new ArrayList<>();
         for (JsonNode item : propList) {
@@ -342,7 +388,7 @@ public class RightmovePortalClient {
             if (bedrooms <= 0 && !fullTypeDesc.isBlank()) {
                 Matcher mb = BEDROOM_PATTERN.matcher(fullTypeDesc);
                 if (mb.find()) {
-                    try { bedrooms = Integer.parseInt(mb.group(1)); } catch (Exception ignored) {}
+                    try { bedrooms = Integer.parseInt(mb.group(1)); } catch (NumberFormatException ignored) {}
                 }
             }
 
@@ -359,7 +405,7 @@ public class RightmovePortalClient {
                 for (String f : featuresList) {
                     Matcher mbath = BATHROOM_PATTERN.matcher(f);
                     if (mbath.find()) {
-                        try { bathrooms = Integer.parseInt(mbath.group(1)); break; } catch (Exception ignored) {}
+                        try { bathrooms = Integer.parseInt(mbath.group(1)); break; } catch (NumberFormatException ignored) {}
                     }
                 }
             }
@@ -444,14 +490,25 @@ public class RightmovePortalClient {
             List<String> searchGalleryUrls,
             List<String> keyFeatures,
             String summary) {
-        List<String> floorplanUrls = new ArrayList<>();
-        List<String> galleryImages = searchGalleryUrls != null ? new ArrayList<>(searchGalleryUrls) : new ArrayList<>();
+        Set<String> floorplanUrls = new LinkedHashSet<>();
+        Set<String> galleryImages = new LinkedHashSet<>();
+        if (searchGalleryUrls != null) {
+            galleryImages.addAll(searchGalleryUrls);
+        }
         List<String> extraFeatures = keyFeatures != null ? new ArrayList<>(keyFeatures) : new ArrayList<>();
         String fullDescription = "";
 
         try {
             String html = headlessChromeService != null ? headlessChromeService.fetchRenderedDom(listingUrl, 25) : null;
             if (html != null && !html.isBlank()) {
+                if (html.length() < 2048) {
+                    String pageTitle = extractPageTitle(html);
+                    String titleLower = pageTitle.toLowerCase(Locale.ROOT);
+                    if (titleLower.contains("403") || titleLower.contains("forbidden")) {
+                        log.warn("Rightmove detail page {} returned block page (domChars={}, title='{}')",
+                            listingUrl, html.length(), pageTitle);
+                    }
+                }
                 Matcher fpMatcher = RM_FLOORPLAN_PATTERN.matcher(html);
                 Set<String> fullResFp = new LinkedHashSet<>();
                 Set<String> thumbFp = new LinkedHashSet<>();
@@ -497,27 +554,31 @@ public class RightmovePortalClient {
                 }
 
                 if (fullDescription.isBlank()) {
-                    Matcher mDesc = Pattern.compile("<div[^>]*itemprop=\"description\"[^>]*>(.*?)</div>", Pattern.DOTALL).matcher(html);
-                    if (mDesc.find()) {
-                        fullDescription = Jsoup.parse(mDesc.group(1)).text();
+                    try {
+                        Element descEl = Jsoup.parse(html).selectFirst("div[itemprop=description]");
+                        if (descEl != null) {
+                            fullDescription = descEl.text();
+                        }
+                    } catch (Exception e) {
+                        log.debug("Jsoup description fallback skipped for {}: {}", listingUrl, e.getMessage());
                     }
                 }
 
-                if (galleryImages.isEmpty()) {
-                    Matcher imgMatcher = Pattern.compile(
-                        "https?://media\\.rightmove\\.co\\.uk/(?!property-floorplan/|dir/property-floorplan/)(?:dir/)?[^\"'\\s\\\\]+\\.(?:jpe?g|png|webp)",
-                        Pattern.CASE_INSENSITIVE
-                    ).matcher(html);
-                    Set<String> foundImgs = new LinkedHashSet<>();
-                    while (imgMatcher.find()) {
-                        String imgUrl = imgMatcher.group(0);
-                        if (!imgUrl.contains("_max_135x") && !imgUrl.contains("company-logo") && !imgUrl.contains("branch-logo")) {
-                            foundImgs.add(imgUrl);
-                        }
+                // Always merge full detail gallery photos even when search card had thumbnail previews
+                Matcher imgMatcher = Pattern.compile(
+                    "https?://media\\.rightmove\\.co\\.uk/(?!property-floorplan/|dir/property-floorplan/)(?:dir/)?[^\"'\\s\\\\]+\\.(?:jpe?g|png|webp)",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(html);
+                while (imgMatcher.find()) {
+                    String imgUrl = imgMatcher.group(0);
+                    if (!imgUrl.contains("_max_135x") && !imgUrl.contains("company-logo") && !imgUrl.contains("branch-logo")) {
+                        galleryImages.add(imgUrl);
                     }
-                    galleryImages.addAll(foundImgs);
                 }
             }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            log.debug("Interrupted while fetching Rightmove detail {}", listingUrl);
         } catch (Exception e) {
             log.warn("Error fetching Rightmove detail page {} via headless Chrome: {}", listingUrl, e.getMessage());
         }
@@ -533,11 +594,12 @@ public class RightmovePortalClient {
             }
         }
 
-        String floorplanUrl = !floorplanUrls.isEmpty() ? floorplanUrls.get(0) : fallbackImg;
+        List<String> fpList = new ArrayList<>(floorplanUrls);
+        String floorplanUrl = !fpList.isEmpty() ? fpList.get(0) : fallbackImg;
         if (galleryImages.isEmpty() && fallbackImg != null && fallbackImg.startsWith("http")) {
             galleryImages.add(fallbackImg);
         }
 
-        return new PortalListingCandidate.DetailEnrichment(fullDescription, floorplanUrl, floorplanUrls, extraFeatures, galleryImages);
+        return new PortalListingCandidate.DetailEnrichment(fullDescription, floorplanUrl, fpList, extraFeatures, new ArrayList<>(galleryImages));
     }
 }

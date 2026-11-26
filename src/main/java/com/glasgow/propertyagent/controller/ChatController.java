@@ -14,6 +14,8 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * REST entry point for the AI chat assistant. The browser posts the conversation plus the currently applied
@@ -25,18 +27,42 @@ import java.util.Map;
 public class ChatController {
 
     private static final Logger log = LoggerFactory.getLogger(ChatController.class);
+    private static final int MAX_CONCURRENT_STREAMS = 4;
+    private static final int MAX_CHAT_MESSAGES = 50;
+    private static final int MAX_CHAT_MESSAGE_CHARS = 100_000;
 
     private final ChatAssistantService chatService;
+    private final Semaphore streamPermits = new Semaphore(MAX_CONCURRENT_STREAMS);
 
     public ChatController(ChatAssistantService chatService) {
         this.chatService = chatService;
     }
 
+    private static String validateChatRequest(ChatAssistantService.ChatRequest request) {
+        if (request == null || request.messages() == null || request.messages().isEmpty()) {
+            return "messages are required";
+        }
+        if (request.messages().size() > MAX_CHAT_MESSAGES) {
+            return "Too many messages (max " + MAX_CHAT_MESSAGES + ")";
+        }
+        long totalChars = 0L;
+        for (ChatAssistantService.ChatMessage msg : request.messages()) {
+            if (msg != null && msg.content() != null) {
+                totalChars += msg.content().length();
+                if (totalChars > MAX_CHAT_MESSAGE_CHARS) {
+                    return "Total chat message length exceeds " + MAX_CHAT_MESSAGE_CHARS + " characters";
+                }
+            }
+        }
+        return null;
+    }
+
     @PostMapping
     public ResponseEntity<?> chat(@RequestBody ChatAssistantService.ChatRequest request) {
-        if (request == null || request.messages() == null || request.messages().isEmpty()) {
-            log.warn("POST /api/chat rejected: messages are required");
-            return ResponseEntity.badRequest().body(Map.of("error", "messages are required"));
+        String validationError = validateChatRequest(request);
+        if (validationError != null) {
+            log.warn("POST /api/chat rejected: {}", validationError);
+            return ResponseEntity.badRequest().body(Map.of("error", validationError));
         }
         int msgCount = request.messages().size();
         int topCount = request.topResults() == null ? 0 : request.topResults().size();
@@ -56,18 +82,59 @@ public class ChatController {
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter chatStream(@RequestBody ChatAssistantService.ChatRequest request) {
         SseEmitter emitter = new SseEmitter(180_000L);
-        if (request == null || request.messages() == null || request.messages().isEmpty()) {
-            log.warn("POST /api/chat/stream rejected: messages are required");
+        String validationError = validateChatRequest(request);
+        if (validationError != null) {
+            log.warn("POST /api/chat/stream rejected: {}", validationError);
             try {
                 emitter.send(SseEmitter.event()
                     .name("error")
-                    .data(Map.of("error", "messages are required", "message", "messages are required"), MediaType.APPLICATION_JSON));
+                    .data(Map.of("error", validationError, "message", validationError), MediaType.APPLICATION_JSON));
             } catch (Exception ex) {
                 log.warn("SSE validation error send failed: {}", ex.getMessage());
             }
             emitter.complete();
             return emitter;
         }
+
+        if (!streamPermits.tryAcquire()) {
+            log.warn("POST /api/chat/stream rejected: too many concurrent streams (max {})", MAX_CONCURRENT_STREAMS);
+            try {
+                String msg = "Too many concurrent AI chat streams — please wait a moment and retry.";
+                emitter.send(SseEmitter.event()
+                    .name("error")
+                    .data(Map.of("error", msg, "message", msg), MediaType.APPLICATION_JSON));
+            } catch (Exception ex) {
+                log.debug("SSE concurrency error send failed: {}", ex.getMessage());
+            }
+            emitter.complete();
+            return emitter;
+        }
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean permitReleased = new AtomicBoolean(false);
+        Runnable releaseOnce = () -> {
+            if (permitReleased.compareAndSet(false, true)) {
+                streamPermits.release();
+            }
+        };
+
+        emitter.onCompletion(() -> {
+            cancelled.set(true);
+            releaseOnce.run();
+        });
+        emitter.onTimeout(() -> {
+            cancelled.set(true);
+            releaseOnce.run();
+            try {
+                emitter.complete();
+            } catch (Exception ex) {
+                log.debug("SSE complete failed on chat stream timeout: {}", ex.getMessage());
+            }
+        });
+        emitter.onError(ex -> {
+            cancelled.set(true);
+            releaseOnce.run();
+        });
 
         int msgCount = request.messages().size();
         int topCount = request.topResults() == null ? 0 : request.topResults().size();
@@ -78,28 +145,41 @@ public class ChatController {
             long startMs = System.currentTimeMillis();
             try {
                 chatService.chat(request, (eventType, payload) -> {
+                    if (cancelled.get()) return;
                     try {
                         emitter.send(SseEmitter.event()
                             .name(eventType)
                             .data(payload, MediaType.APPLICATION_JSON));
                     } catch (Exception ex) {
-                        log.warn("SSE event '{}' send failed: {}", eventType, ex.getMessage());
+                        cancelled.set(true);
+                        log.debug("SSE event '{}' send closed stream: {}", eventType, ex.getMessage());
                     }
-                });
-                emitter.complete();
-                log.info("POST /api/chat/stream completed in {}ms", System.currentTimeMillis() - startMs);
+                }, cancelled::get);
+                if (!cancelled.get()) {
+                    emitter.complete();
+                }
+                log.info("POST /api/chat/stream completed in {}ms (cancelled={})",
+                    System.currentTimeMillis() - startMs, cancelled.get());
             } catch (Exception e) {
                 long elapsed = System.currentTimeMillis() - startMs;
                 log.warn("POST /api/chat/stream failed after {}ms: {}", elapsed, e.getMessage(), e);
-                String errMsg = e.getMessage() != null ? e.getMessage() : "Chat stream failed";
-                try {
-                    emitter.send(SseEmitter.event()
-                        .name("error")
-                        .data(Map.of("error", errMsg, "message", errMsg), MediaType.APPLICATION_JSON));
-                } catch (Exception ex) {
-                    log.warn("SSE error event send failed: {}", ex.getMessage());
+                if (!cancelled.get()) {
+                    String errMsg = e.getMessage() != null ? e.getMessage() : "Chat stream failed";
+                    try {
+                        emitter.send(SseEmitter.event()
+                            .name("error")
+                            .data(Map.of("error", errMsg, "message", errMsg), MediaType.APPLICATION_JSON));
+                    } catch (Exception ex) {
+                        log.debug("SSE error event send failed: {}", ex.getMessage());
+                    }
+                    try {
+                        emitter.completeWithError(e);
+                    } catch (Exception completeEx) {
+                        log.debug("SSE completeWithError failed: {}", completeEx.getMessage());
+                    }
                 }
-                emitter.completeWithError(e);
+            } finally {
+                releaseOnce.run();
             }
         });
         return emitter;

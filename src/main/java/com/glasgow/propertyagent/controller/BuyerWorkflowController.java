@@ -1,10 +1,10 @@
 package com.glasgow.propertyagent.controller;
 
-import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 import com.glasgow.propertyagent.service.app.HomeReportAnalyzerService;
+import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -61,7 +61,7 @@ public class BuyerWorkflowController {
     @PutMapping("/{listingId}/workflow")
     public BuyerWorkflowState updatePropertyWorkflow(
             @PathVariable String listingId,
-            @RequestBody BuyerWorkflowService.WorkflowUpdateRequest req) {
+            @Valid @RequestBody BuyerWorkflowService.WorkflowUpdateRequest req) {
         return buyerWorkflowService.updateWorkflow(listingId, req);
     }
 
@@ -80,7 +80,7 @@ public class BuyerWorkflowController {
                 return ResponseEntity.badRequest().body(Map.of("error", "Please select a Home Report PDF or text file."));
             }
             Integer askingHint = repository != null
-                ? repository.findById(listingId).map(IndexedPropertyEntity::getPriceGbp).orElse(null)
+                ? repository.findPriceGbpByListingId(listingId).orElse(null)
                 : null;
             HomeReportAnalyzerService.HomeReportAnalysis analysis =
                 homeReportAnalyzerService.analyzePdfBytes(file.getBytes(), askingHint);
@@ -112,7 +112,7 @@ public class BuyerWorkflowController {
                 return ResponseEntity.badRequest().body(Map.of("error", "Paste Single Survey / Home Report text to analyze."));
             }
             Integer askingHint = repository != null
-                ? repository.findById(listingId).map(IndexedPropertyEntity::getPriceGbp).orElse(null)
+                ? repository.findPriceGbpByListingId(listingId).orElse(null)
                 : null;
             HomeReportAnalyzerService.HomeReportAnalysis analysis =
                 homeReportAnalyzerService.analyzeHomeReportText(req.rawText(), askingHint);

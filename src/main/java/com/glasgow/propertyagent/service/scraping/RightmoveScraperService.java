@@ -1,17 +1,17 @@
 package com.glasgow.propertyagent.service.scraping;
 
-import com.glasgow.propertyagent.service.app.StationCommuteService;
+import com.glasgow.propertyagent.model.ExtractedPropertyMetadata;
+import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
+import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
 import com.glasgow.propertyagent.service.app.PropertyIngestionPipeline;
 import com.glasgow.propertyagent.service.app.PropertyMetadataCache;
-import com.glasgow.propertyagent.service.ai.OllamaAgentService;
-
-import com.glasgow.propertyagent.model.ExtractedPropertyMetadata;
-import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
+import com.glasgow.propertyagent.service.app.StationCommuteService;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -21,17 +21,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
  * Orchestrates multi-portal radius scraping and local LLM/Vision re-analysis across Greater Glasgow
- * & South Lanarkshire (REF-01, REF-05, SIMP-03).
- *
- * Decomposed into focused collaborators:
- * - {@link ScrapeJobStateTracker}: thread-safe single-flight job state + event-driven SSE notifications
- * - {@link RightmovePortalClient}: Rightmove typeahead, corridor query builder, Next.js card & detail parser
- * - {@link OnTheMarketPortalClient}: OnTheMarket corridor URL builder, Next.js card & detail parser
- * - {@link PropertyIngestionPipeline}: unified portal-agnostic ingestion, lookahead prefetching & persistence
+ * & South Lanarkshire (REF-01, REF-05, SIMP-03, B4-04).
  */
 @Service
 public class RightmoveScraperService {
@@ -110,7 +106,7 @@ public class RightmoveScraperService {
             HeadlessChromeService headlessChromeService,
             PropertyMetadataCache metadataCache,
             ObjectMapper objectMapper,
-            String userAgent) {
+            @Value("${property-agent.rightmove.user-agent:Mozilla/5.0}") String userAgent) {
         this.repository = repository;
         this.stateTracker = new ScrapeJobStateTracker(repository);
         this.rightmoveClient = new RightmovePortalClient(headlessChromeService, stationService, objectMapper, userAgent);
@@ -153,6 +149,10 @@ public class RightmoveScraperService {
 
     public boolean tryAcquireMaintenanceLock() {
         return stateTracker.tryAcquireJobLock();
+    }
+
+    public ScrapeJobStatus beginMaintenanceClearJob() {
+        return stateTracker.beginMaintenanceClearJob();
     }
 
     public void releaseMaintenanceLock() {
@@ -219,32 +219,43 @@ public class RightmoveScraperService {
             return stateTracker.buildRejectedSnapshot(rejectMsg);
         }
 
-        StringBuilder filterDesc = new StringBuilder();
-        if (propertyTypes != null && !propertyTypes.isEmpty() && propertyTypes.size() < 5) {
-            filterDesc.append(" • types: ").append(String.join(", ", propertyTypes));
-        }
-        if (maxPrice > 0 && maxPrice < 5_000_000) {
-            filterDesc.append(String.format(Locale.ROOT, " • max: £%,d", maxPrice));
-        }
-        if (minBedrooms > 1) {
-            filterDesc.append(" • min beds: ").append(minBedrooms);
-        }
-
-        ScrapeJobStatus initialSnapshot = stateTracker.beginScrapeJob(resolvedCenter, resolvedRadius, resolvedProvider, filterDesc.toString());
-        final List<String> fPropertyTypes = propertyTypes != null ? List.copyOf(propertyTypes) : null;
-
-        Thread.ofVirtual().name("bg-property-scraper").start(() -> {
-            try {
-                ScrapePassResult result = scrapeAndIndexProperties(
-                    resolvedCenter, resolvedRadius, resolvedProvider, fPropertyTypes, maxPrice, minBedrooms);
-                stateTracker.completeJob("Completed background fetch & local indexing", result.statusMessage());
-            } catch (Exception e) {
-                log.error("Background scrape & indexing job failed: {}", e.getMessage(), e);
-                stateTracker.failJob("Background fetch encountered an error: ", e.getMessage());
+        boolean handedOffToWorker = false;
+        try {
+            StringBuilder filterDesc = new StringBuilder();
+            if (propertyTypes != null && !propertyTypes.isEmpty() && propertyTypes.size() < 5) {
+                filterDesc.append(" • types: ").append(String.join(", ", propertyTypes));
             }
-        });
+            if (maxPrice > 0 && maxPrice < 5_000_000) {
+                filterDesc.append(String.format(Locale.ROOT, " • max: £%,d", maxPrice));
+            }
+            if (minBedrooms > 1) {
+                filterDesc.append(" • min beds: ").append(minBedrooms);
+            }
 
-        return initialSnapshot;
+            ScrapeJobStatus initialSnapshot = stateTracker.beginScrapeJob(resolvedCenter, resolvedRadius, resolvedProvider, filterDesc.toString());
+            final List<String> fPropertyTypes = propertyTypes != null ? List.copyOf(propertyTypes) : null;
+
+            Thread.ofVirtual().name("bg-property-scraper").start(() -> {
+                try {
+                    ScrapePassResult result = scrapeAndIndexProperties(
+                        resolvedCenter, resolvedRadius, resolvedProvider, fPropertyTypes, maxPrice, minBedrooms);
+                    if (stateTracker.isCancelRequested()) {
+                        stateTracker.cancelCompleteJob("Cancelled background fetch", "Cancelled: " + result.statusMessage());
+                    } else {
+                        stateTracker.completeJob("Completed background fetch & local indexing", result.statusMessage());
+                    }
+                } catch (Throwable t) {
+                    log.error("Background scrape & indexing job failed: {}", t.getMessage(), t);
+                    stateTracker.failJob("Background fetch encountered an error: ", t.getMessage());
+                }
+            });
+            handedOffToWorker = true;
+            return initialSnapshot;
+        } finally {
+            if (!handedOffToWorker) {
+                stateTracker.releaseJobLock();
+            }
+        }
     }
 
     public ScrapeJobStatus startBackgroundReanalyzeLlm(int maxCount) {
@@ -260,24 +271,35 @@ public class RightmoveScraperService {
             return stateTracker.buildRejectedSnapshot(rejectMsg);
         }
 
-        long dbTotal = repository.count();
-        int planned = maxCount <= 0 ? (int) dbTotal : Math.min((int) dbTotal, maxCount);
-        ScrapeJobStatus initialSnapshot = stateTracker.beginReanalyzeJob(planned, onlyFailed);
+        boolean handedOffToWorker = false;
+        try {
+            long dbTotal = repository.count();
+            int planned = maxCount <= 0 ? (int) dbTotal : Math.min((int) dbTotal, maxCount);
+            ScrapeJobStatus initialSnapshot = stateTracker.beginReanalyzeJob(planned, onlyFailed);
 
-        Thread.ofVirtual().name("bg-property-reanalyzer").start(() -> {
-            try {
-                Map<String, Object> res = reanalyzeIndexedPropertiesWithLlm(maxCount, onlyFailed);
-                String summaryMsg = String.format(Locale.ROOT,
-                    "Completed LLM Vision re-scan: updated %s properties (%s local images verified/analyzed).",
-                    res.get("reanalyzedCount"), res.get("totalImagesDownloaded"));
-                stateTracker.completeJob("Completed local LLM Vision re-scan", summaryMsg);
-            } catch (Exception e) {
-                log.error("Background LLM re-scan failed: {}", e.getMessage(), e);
-                stateTracker.failJob("Background LLM re-scan encountered an error: ", e.getMessage());
+            Thread.ofVirtual().name("bg-property-reanalyzer").start(() -> {
+                try {
+                    Map<String, Object> res = reanalyzeIndexedPropertiesWithLlm(maxCount, onlyFailed);
+                    String summaryMsg = String.format(Locale.ROOT,
+                        "Completed LLM Vision re-scan: updated %s properties (%s local images verified/analyzed).",
+                        res.get("reanalyzedCount"), res.get("totalImagesDownloaded"));
+                    if (stateTracker.isCancelRequested()) {
+                        stateTracker.cancelCompleteJob("Cancelled LLM re-scan", "Cancelled partial re-scan: " + summaryMsg);
+                    } else {
+                        stateTracker.completeJob("Completed local LLM Vision re-scan", summaryMsg);
+                    }
+                } catch (Throwable t) {
+                    log.error("Background LLM re-scan failed: {}", t.getMessage(), t);
+                    stateTracker.failJob("Background LLM re-scan encountered an error: ", t.getMessage());
+                }
+            });
+            handedOffToWorker = true;
+            return initialSnapshot;
+        } finally {
+            if (!handedOffToWorker) {
+                stateTracker.releaseJobLock();
             }
-        });
-
-        return initialSnapshot;
+        }
     }
 
     public ScrapePassResult scrapeAndIndexRightmove(
@@ -304,23 +326,71 @@ public class RightmoveScraperService {
         log.info("Starting radius scrape: provider='{}', center='{}', radius={} mi, types={}, maxPrice={}, minBedrooms={}",
             provider, centerLocation, radiusMiles, propertyTypes, maxPrice, minBedrooms);
 
-        stateTracker.recordScrapeEnvelope(centerLocation, radiusMiles, propertyTypes, maxPrice, minBedrooms);
-
         Set<String> seenIdsInJob = ConcurrentHashMap.newKeySet();
         Set<String> allowedTypes = PortalListingCandidate.buildAllowedTypeSet(propertyTypes);
         Map<String, IndexedPropertyRepository.ListingPriceSnapshot> existingSnapshots = ingestionPipeline.loadPriceSnapshotMap();
 
-        if ("rightmove".equalsIgnoreCase(provider) || "all".equalsIgnoreCase(provider)) {
-            newlyIndexed += scrapeRightmoveCorridors(
-                centerLocation, radiusMiles, seenIdsInJob, existingSnapshots, propertyTypes, allowedTypes, maxPrice, minBedrooms
-            );
-        }
-        if ("onthemarket".equalsIgnoreCase(provider) || "all".equalsIgnoreCase(provider)) {
-            if (!stateTracker.isCancelRequested()) {
-                newlyIndexed += scrapeOnTheMarketCorridors(
-                    centerLocation, radiusMiles, seenIdsInJob, existingSnapshots, allowedTypes, maxPrice, minBedrooms
-                );
+        boolean runRm = "rightmove".equalsIgnoreCase(provider) || "all".equalsIgnoreCase(provider);
+        boolean runOtm = "onthemarket".equalsIgnoreCase(provider) || "all".equalsIgnoreCase(provider);
+
+        List<RightmovePortalClient.RightmoveCorridor> rmCorridors = (runRm && rightmoveClient.isAvailable())
+            ? rightmoveClient.resolveCorridors(centerLocation, radiusMiles)
+            : List.of();
+        List<String> otmCorridors = runOtm
+            ? otmClient.resolveCorridorSlugs(centerLocation, radiusMiles)
+            : List.of();
+
+        int totalCombinedCorridors = Math.max(1, rmCorridors.size() + otmCorridors.size());
+        stateTracker.initCorridors(totalCombinedCorridors);
+
+        PropertyIngestionPipeline.ScrapePipeline pipeline = ingestionPipeline.openScrapePipeline(
+            centerLocation, radiusMiles, existingSnapshots, allowedTypes
+        );
+        Thread producerThread = Thread.ofVirtual().name("bg-portal-producer").start(() -> {
+            try {
+                if (runRm) {
+                    if (!rightmoveClient.isAvailable()) {
+                        log.error("Cannot scrape Rightmove: Headless Chrome is not available on this system.");
+                        stateTracker.setStatusMessage("Cannot scrape Rightmove: Google Chrome not found on system.");
+                    } else {
+                        produceRightmoveCorridors(
+                            pipeline, rmCorridors, totalCombinedCorridors, seenIdsInJob,
+                            propertyTypes, maxPrice, minBedrooms
+                        );
+                    }
+                }
+                if (runOtm && !stateTracker.isCancelRequested()) {
+                    produceOnTheMarketCorridors(
+                        pipeline, otmCorridors, rmCorridors.size(), totalCombinedCorridors,
+                        radiusMiles, seenIdsInJob, allowedTypes, maxPrice, minBedrooms
+                    );
+                }
+            } catch (Throwable t) {
+                pipeline.markProducerFailed(t);
+                log.warn("Portal producer encountered error: {}", t.getMessage(), t);
+            } finally {
+                pipeline.markProducerDone();
             }
+        });
+
+        try {
+            newlyIndexed = pipeline.consumeUntilDone();
+        } finally {
+            try {
+                producerThread.join(TimeUnit.SECONDS.toMillis(10));
+                if (producerThread.isAlive()) {
+                    producerThread.interrupt();
+                    producerThread.join(TimeUnit.SECONDS.toMillis(3));
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                producerThread.interrupt();
+            }
+            ingestionPipeline.awaitPendingEmbeddings();
+        }
+
+        if (!stateTracker.isCancelRequested()) {
+            stateTracker.recordScrapeEnvelope(centerLocation, radiusMiles, propertyTypes, maxPrice, minBedrooms);
         }
 
         long totalCount = repository.count();
@@ -341,28 +411,18 @@ public class RightmoveScraperService {
         return new ScrapePassResult(newlyIndexed, totalCount, status);
     }
 
-    private int scrapeRightmoveCorridors(
-            String centerLocation,
-            double radiusMiles,
+    private void produceRightmoveCorridors(
+            PropertyIngestionPipeline.ScrapePipeline pipeline,
+            List<RightmovePortalClient.RightmoveCorridor> corridors,
+            int totalCorridors,
             Set<String> seenIdsInJob,
-            Map<String, IndexedPropertyRepository.ListingPriceSnapshot> existingSnapshots,
             List<String> rawPropertyTypes,
-            Set<String> allowedTypes,
             int maxPrice,
             int minBedrooms) {
-        if (!rightmoveClient.isAvailable()) {
-            log.error("Cannot scrape Rightmove: Headless Chrome is not available on this system.");
-            stateTracker.setStatusMessage("Cannot scrape Rightmove: Google Chrome not found on system.");
-            return 0;
-        }
-
-        int added = 0;
         String queryFilters = rightmoveClient.buildRightmoveQueryParams(rawPropertyTypes, maxPrice, minBedrooms);
-        List<RightmovePortalClient.RightmoveCorridor> corridors = rightmoveClient.resolveCorridors(centerLocation, radiusMiles);
-        stateTracker.initCorridors(corridors.size());
 
         for (int idx = 0; idx < corridors.size(); idx++) {
-            if (stateTracker.isCancelRequested()) {
+            if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
                 log.info("Cancellation requested before starting Rightmove corridor {}", idx + 1);
                 break;
             }
@@ -370,36 +430,37 @@ public class RightmoveScraperService {
             RightmovePortalClient.RightmoveCorridor corridor = corridors.get(idx);
             Set<String> seenIdsInCorridor = new HashSet<>();
             stateTracker.resetCorridorPagination();
-            int corridorAdded = 0;
+            int corridorQueued = 0;
+            int oneBasedIdx = idx + 1;
 
             for (int pageIdx = 0; pageIdx < MAX_PAGES_PER_CORRIDOR; pageIdx++) {
-                if (stateTracker.isCancelRequested()) {
+                if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
                     log.info("Cancellation requested in Rightmove corridor '{}' page {}", corridor.displayName(), pageIdx + 1);
                     break;
                 }
 
                 int humanPage = pageIdx + 1;
-                stateTracker.updateCorridorPageStart("Rightmove", corridor.displayName(), idx + 1, corridors.size(), humanPage);
+                stateTracker.updateCorridorPageStart("Rightmove", corridor.displayName(), oneBasedIdx, totalCorridors, humanPage);
                 String url = rightmoveClient.buildSearchUrl(corridor, pageIdx, queryFilters);
 
                 try {
-                    log.info("Fetching Rightmove live listings via Headless Chrome (corridor '{}' page {}): {}",
-                        corridor.displayName(), humanPage, url);
-                    String nextDataJson = rightmoveClient.fetchSearchPageNextData(url, corridor.displayName());
+                    String nextDataJson = fetchWithBoundedJitterRetry(
+                        () -> rightmoveClient.fetchSearchPageNextData(url, corridor.displayName()),
+                        "Rightmove", corridor.displayName(), humanPage
+                    );
                     if (nextDataJson == null) {
                         break;
                     }
                     stateTracker.incrementPagesFetched();
 
                     PortalListingCandidate.PageCards pageCards = rightmoveClient.parseSearchCards(nextDataJson);
-                    PropertyIngestionPipeline.PageParseOutcome outcome = ingestionPipeline.ingestPageCandidates(
-                        pageCards, rightmoveClient::fetchDetail, centerLocation, radiusMiles,
-                        seenIdsInCorridor, seenIdsInJob, existingSnapshots, allowedTypes,
-                        corridor.displayName(), idx + 1, corridors.size(), humanPage, MAX_PAGES_PER_CORRIDOR
+                    PropertyIngestionPipeline.PageParseOutcome outcome = pipeline.producePageCandidates(
+                        pageCards, rightmoveClient::fetchDetail,
+                        seenIdsInCorridor, seenIdsInJob,
+                        corridor.displayName(), oneBasedIdx, totalCorridors, humanPage, MAX_PAGES_PER_CORRIDOR
                     );
-                    added += outcome.newlyIndexed();
-                    corridorAdded += outcome.newlyIndexed();
-                    log.info("Rightmove corridor '{}' page {}/{}: indexed {} new listings ({} items on page, {} unseen in corridor, {} total pages fetched)",
+                    corridorQueued += outcome.newlyIndexed();
+                    log.info("Rightmove corridor '{}' page {}/{}: queued {} new listings ({} items on page, {} unseen in corridor, {} total pages fetched)",
                         corridor.displayName(), humanPage,
                         (stateTracker.getCurrentCorridorMaxPages() > 0 ? stateTracker.getCurrentCorridorMaxPages() : "?"),
                         outcome.newlyIndexed(), outcome.itemsOnPage(), outcome.unseenInCorridorOnPage(), stateTracker.getTotalPagesFetched());
@@ -418,59 +479,59 @@ public class RightmoveScraperService {
                 }
             }
 
-            log.info("Completed Rightmove corridor '{}' ({}/{}): indexed {} new listings across {} pages",
-                corridor.displayName(), idx + 1, corridors.size(), corridorAdded, stateTracker.getCurrentPage());
-            stateTracker.markCorridorCompleted(idx + 1);
+            log.info("Completed Rightmove corridor '{}' ({}/{}): queued {} new listings across {} pages",
+                corridor.displayName(), oneBasedIdx, totalCorridors, corridorQueued, stateTracker.getCurrentPage());
+            stateTracker.markCorridorCompleted(oneBasedIdx);
         }
-        return added;
     }
 
-    private int scrapeOnTheMarketCorridors(
-            String centerLocation,
+    private void produceOnTheMarketCorridors(
+            PropertyIngestionPipeline.ScrapePipeline pipeline,
+            List<String> locations,
+            int corridorOffset,
+            int totalCorridors,
             double radiusMiles,
             Set<String> seenIdsInJob,
-            Map<String, IndexedPropertyRepository.ListingPriceSnapshot> existingSnapshots,
             Set<String> allowedTypes,
             int maxPrice,
             int minBedrooms) {
-        int added = 0;
-        List<String> locations = otmClient.resolveCorridorSlugs(centerLocation, radiusMiles);
-        stateTracker.initCorridors(locations.size());
-
         for (int idx = 0; idx < locations.size(); idx++) {
-            if (stateTracker.isCancelRequested()) {
+            if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                log.info("Cancellation requested before starting OnTheMarket corridor {}", idx + 1);
                 break;
             }
             String loc = locations.get(idx);
             Set<String> seenIdsInCorridor = new HashSet<>();
             stateTracker.resetCorridorPagination();
-            int corridorAdded = 0;
+            int corridorQueued = 0;
+            int oneBasedIdx = corridorOffset + idx + 1;
 
             for (int pageIdx = 0; pageIdx < MAX_PAGES_PER_CORRIDOR; pageIdx++) {
-                if (stateTracker.isCancelRequested()) {
+                if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
                     break;
                 }
                 int humanPage = pageIdx + 1;
-                stateTracker.updateCorridorPageStart("OnTheMarket", loc, idx + 1, locations.size(), humanPage);
+                stateTracker.updateCorridorPageStart("OnTheMarket", loc, oneBasedIdx, totalCorridors, humanPage);
                 String url = otmClient.buildSearchUrl(loc, radiusMiles, allowedTypes, maxPrice, minBedrooms, pageIdx);
 
                 try {
-                    log.info("Fetching OnTheMarket live listings (corridor '{}' page {}): {}", loc, humanPage, url);
-                    String nextDataJson = otmClient.fetchSearchPageNextData(url, loc);
+                    String nextDataJson = fetchWithBoundedJitterRetry(
+                        () -> otmClient.fetchSearchPageNextData(url, loc),
+                        "OnTheMarket", loc, humanPage
+                    );
                     if (nextDataJson == null) {
                         break;
                     }
                     stateTracker.incrementPagesFetched();
 
                     PortalListingCandidate.PageCards pageCards = otmClient.parseSearchCards(nextDataJson);
-                    PropertyIngestionPipeline.PageParseOutcome outcome = ingestionPipeline.ingestPageCandidates(
-                        pageCards, otmClient::fetchDetail, centerLocation, radiusMiles,
-                        seenIdsInCorridor, seenIdsInJob, existingSnapshots, allowedTypes,
-                        loc, idx + 1, locations.size(), humanPage, MAX_PAGES_PER_CORRIDOR
+                    PropertyIngestionPipeline.PageParseOutcome outcome = pipeline.producePageCandidates(
+                        pageCards, otmClient::fetchDetail,
+                        seenIdsInCorridor, seenIdsInJob,
+                        loc, oneBasedIdx, totalCorridors, humanPage, MAX_PAGES_PER_CORRIDOR
                     );
-                    added += outcome.newlyIndexed();
-                    corridorAdded += outcome.newlyIndexed();
-                    log.info("OnTheMarket corridor '{}' page {}/{}: indexed {} new listings ({} items on page, {} unseen in corridor, {} total pages fetched)",
+                    corridorQueued += outcome.newlyIndexed();
+                    log.info("OnTheMarket corridor '{}' page {}/{}: queued {} new listings ({} items on page, {} unseen in corridor, {} total pages fetched)",
                         loc, humanPage,
                         (stateTracker.getCurrentCorridorMaxPages() > 0 ? stateTracker.getCurrentCorridorMaxPages() : "?"),
                         outcome.newlyIndexed(), outcome.itemsOnPage(), outcome.unseenInCorridorOnPage(), stateTracker.getTotalPagesFetched());
@@ -489,11 +550,32 @@ public class RightmoveScraperService {
                 }
             }
 
-            log.info("Completed OnTheMarket corridor '{}' ({}/{}): indexed {} new listings across {} pages",
-                loc, idx + 1, locations.size(), corridorAdded, stateTracker.getCurrentPage());
-            stateTracker.markCorridorCompleted(idx + 1);
+            log.info("Completed OnTheMarket corridor '{}' ({}/{}): queued {} new listings across {} pages",
+                loc, oneBasedIdx, totalCorridors, corridorQueued, stateTracker.getCurrentPage());
+            stateTracker.markCorridorCompleted(oneBasedIdx);
         }
-        return added;
+    }
+
+    @FunctionalInterface
+    private interface PageFetchCall {
+        String fetch() throws Exception;
+    }
+
+    private String fetchWithBoundedJitterRetry(PageFetchCall call, String portal, String corridor, int humanPage) throws Exception {
+        try {
+            return call.fetch();
+        } catch (InterruptedException ie) {
+            throw ie;
+        } catch (Exception firstEx) {
+            if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                throw firstEx;
+            }
+            long jitterMs = 750L + ThreadLocalRandom.current().nextInt(500);
+            log.debug("{} corridor '{}' page {} fetch failed ({}); retrying once after {} ms...",
+                portal, corridor, humanPage, firstEx.getMessage(), jitterMs);
+            Thread.sleep(jitterMs);
+            return call.fetch();
+        }
     }
 
     public Map<String, Object> reanalyzeIndexedPropertiesWithLlm(int maxCount) {

@@ -37,10 +37,11 @@ public class PropertyScoringEngine {
 
     private static final Pattern COMMUTE_PATTERN = Pattern.compile("\\b(glasgow central|direct train|commute|public transport|subway|bus|target)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern FREQUENCY_PATTERN = Pattern.compile("\\b(frequency|/hr|per hour|services/hr|tph|trains/hr|buses/hr|every \\d+)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HEADWAY_MINS_PATTERN = Pattern.compile("\\bevery\\s+(\\d+)\\s*(?:mins?|minutes?|m\\b)", Pattern.CASE_INSENSITIVE);
     private static final Pattern PARK_RIDE_PATTERN = Pattern.compile("\\b(park & ride|park and ride|station parking|free park|p&r)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern STEP_FREE_PATTERN = Pattern.compile("\\b(step-free|step free|category a|lift access)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern SCHOOL_CATCHMENT_PATTERN = Pattern.compile(
-        "\\b(school catchment|secondary school|high school|top-tier school|top school|good school|bearsden academy|boclair academy|douglas academy|williamwood|woodfarm|mearns castle|eastwood high|st ninian|jordanhill school|hyndland secondary|bishopbriggs academy|lenzie academy|uddingston grammar|gryffe high|shawlands academy)\\b",
+        "\\b(school catchment|secondary school|high school|top-tier school|top school|good school|bearsden academy|boclair academy|douglas academy|williamwood|woodfarm|mearns castle|eastwood high|st ninian|jordanhill school|hyndland secondary|bishopbriggs academy|lenzie academy|uddingston grammar|gryffe high|shawlands academy|turnbull high|holyrood secondary|holy cross|dalziel high|calderglen|knightswood secondary)\\b",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SIMD_NEIGHBOURHOOD_PATTERN = Pattern.compile(
@@ -59,15 +60,24 @@ public class PropertyScoringEngine {
         "\\b(driveway|2\\+ cars|multi-car parking|off-street parking|dedicated parking|private parking|parking space|allocated parking)\\b",
         Pattern.CASE_INSENSITIVE
     );
-    private static final Pattern CUL_DE_SAC_PATTERN = Pattern.compile("\\b(cul-de-sac|cul de sac|quiet cul)\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern WALKIN_PATTERN = Pattern.compile("\\b(walk-in|no major diy|turnkey|immaculate condition)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CUL_DE_SAC_PATTERN = Pattern.compile("\\b(cul[-\\s]de[-\\s]sac|quiet cul)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern WALKIN_PATTERN = Pattern.compile("\\b(walk-in|walk in|no major diy|turnkey|immaculate condition)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NO_MAJOR_DIY_PATTERN = Pattern.compile("^no\\s+(?:major\\s+)?(?:diy|renovation|work\\s+needed|modernisation|modernization)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NO_CHAIN_PATTERN = Pattern.compile("\\b(?:no\\s+onward\\s+chain|no\\s+chain|chain[-\\s]free)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern NEGATION_PREFIX_PATTERN = Pattern.compile("^(?:no|not|without|avoid|exclude)\\s+(.+)$");
+    private static final Pattern MAX_NUM_PATTERN = Pattern.compile("(?:<=|under|within|max|at most|less than)\\s*(\\d+)");
+    private static final Pattern MIN_NUM_PATTERN = Pattern.compile("(?:>=|at least|min|minimum)\\s*(\\d+)");
+    private static final Pattern UNIT_NUM_PATTERN = Pattern.compile("(\\d+)\\s*(?:mins|min|m\\b|/hr|services|tph)");
+    private static final Pattern NON_DIGIT_SPACES_PATTERN = Pattern.compile("[^0-9]");
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern NON_ALNUM_SPACE_PATTERN = Pattern.compile("[^a-z0-9 ]");
 
     private static final List<String> SPECIFIC_NAMED_SCHOOLS = List.of(
         "bearsden academy", "boclair academy", "douglas academy", "williamwood", "woodfarm",
         "mearns castle", "eastwood high", "st ninian", "jordanhill school", "hyndland secondary",
         "bishopbriggs academy", "lenzie academy", "uddingston grammar", "gryffe high", "shawlands academy",
-        "turnbull high", "holyrood secondary", "holy cross", "dalziel high", "calderglen"
+        "turnbull high", "holyrood secondary", "holy cross", "dalziel high", "calderglen",
+        "knightswood secondary"
     );
 
     private final ObjectMapper objectMapper;
@@ -174,6 +184,9 @@ public class PropertyScoringEngine {
             ? List.of()
             : filterRequest.dynamicCriteria();
 
+        int activeCriteriaCount = 0;
+        int criteriaMatchedCount = 0;
+        int criteriaCompromisedCount = 0;
         int dynamicScore;
         if (criteria.isEmpty()) {
             int basePoints = 38;
@@ -208,36 +221,52 @@ public class PropertyScoringEngine {
                 matched.add("No soft layout rules active — filtered by Sidebar Cutoffs & ranked by Public Transport (" + transit.doorToTargetMins() + "m, " + transit.servicesPerHourPeak() + "/hr) + Price Value");
             }
         } else {
-            int rawCriteriaPoints = 25;
+            double totalWeight = 0.0;
+            double earnedWeight = 0.0;
             for (SearchFilterRequest.CriterionWeight cw : criteria) {
                 if (cw.rule() == null || cw.rule().isBlank()) continue;
-                String priority = cw.priority() == null ? "MEDIUM" : cw.priority();
-                int matchGain = switch (priority) {
-                    case "MUST_HAVE" -> 12;
-                    case "HIGH" -> 8;
-                    case "MEDIUM" -> 5;
-                    default -> 3;
+                String priority = (cw.priority() == null || cw.priority().isBlank())
+                    ? "MEDIUM"
+                    : cw.priority().trim().toUpperCase(Locale.ROOT);
+                double weight = switch (priority) {
+                    case "MUST_HAVE" -> 12.0;
+                    case "HIGH" -> 8.0;
+                    case "MEDIUM" -> 5.0;
+                    default -> 3.0;
                 };
-                int missPenalty = switch (priority) {
-                    case "MUST_HAVE" -> 14;
-                    case "HIGH" -> 7;
-                    case "MEDIUM" -> 3;
-                    default -> 0;
+                double partialFactor = switch (priority) {
+                    case "MUST_HAVE" -> 0.35;
+                    case "HIGH" -> 0.45;
+                    case "MEDIUM" -> 0.55;
+                    default -> 0.70;
+                };
+                double missFactor = switch (priority) {
+                    case "MUST_HAVE" -> 0.0;
+                    case "HIGH" -> 0.15;
+                    case "MEDIUM" -> 0.30;
+                    default -> 0.50;
                 };
 
                 RuleEvaluation eval = evaluateSingleCriterion(cw.rule(), entity, metadata, station, transit, schoolAndArea, effectiveWorkflow);
+                activeCriteriaCount++;
+                totalWeight += weight;
                 if (eval.outcome() == MatchOutcome.FULL_MATCH) {
-                    rawCriteriaPoints += matchGain;
+                    earnedWeight += weight;
+                    criteriaMatchedCount++;
                     matched.add("[" + priority + "] " + eval.explanation());
                 } else if (eval.outcome() == MatchOutcome.PARTIAL_MATCH) {
-                    rawCriteriaPoints += Math.max(1, matchGain / 3);
+                    earnedWeight += weight * partialFactor;
+                    criteriaCompromisedCount++;
                     compromised.add("[" + priority + " Partial] " + eval.explanation());
                 } else {
-                    rawCriteriaPoints -= missPenalty;
+                    earnedWeight += weight * missFactor;
+                    criteriaCompromisedCount++;
                     compromised.add("[" + priority + " Missing] " + eval.explanation());
                 }
             }
-            dynamicScore = Math.max(0, Math.min(60, rawCriteriaPoints));
+            dynamicScore = totalWeight > 0.0
+                ? (int) Math.max(0, Math.min(60, Math.round((earnedWeight / totalWeight) * 60.0)))
+                : 38;
         }
 
         // 3. Value, Price-Drop, Home Report Equity & Budget Headroom Score (0 - 15 points)
@@ -283,7 +312,7 @@ public class PropertyScoringEngine {
         }
 
         int overallScore = Math.max(0, Math.min(100, commuteScore + dynamicScore + valueScore));
-        String verdict = generateVerdict(metadata, transit, secondSummary, schoolAndArea, costBreakdown, overallScore, criteria.size(), matched.size(), compromised.size());
+        String verdict = generateVerdict(entity.getPropertyType(), metadata, transit, secondSummary, schoolAndArea, costBreakdown, overallScore, activeCriteriaCount, criteriaMatchedCount, criteriaCompromisedCount);
 
         List<String> allImageUrls = parseStringList(entity.getAllImagesJson(), entity.getThumbnailUrl());
         List<String> allFloorplanUrls = parseStringList(entity.getAllFloorplansJson(), entity.getFloorplanUrl());
@@ -357,258 +386,11 @@ public class PropertyScoringEngine {
             SchoolAndAreaProfile schoolAndArea,
             BuyerWorkflowState workflowState) {
 
-        String ruleLower = rawRule.toLowerCase(Locale.ROOT);
-        boolean isFlat = entity.getPropertyType() != null &&
-            (entity.getPropertyType().equalsIgnoreCase("Flat") || entity.getPropertyType().equalsIgnoreCase("Apartment"));
+        String ruleLower = rawRule.toLowerCase(Locale.ROOT).trim();
+        boolean isFlat = isFlatOrApartmentType(entity.getPropertyType());
 
-        // FEAT-03: Secondary school catchment & named school criterion
-        if (SCHOOL_CATCHMENT_PATTERN.matcher(ruleLower).find()) {
-            String schoolCombined = (schoolAndArea.nonDenomSecondary() + " " + schoolAndArea.denomSecondary()).toLowerCase(Locale.ROOT);
-            for (String named : SPECIFIC_NAMED_SCHOOLS) {
-                if (ruleLower.contains(named)) {
-                    if (schoolCombined.contains(named)) {
-                        return new RuleEvaluation(
-                            MatchOutcome.FULL_MATCH,
-                            schoolAndArea.neighbourhoodName() + " catchment: " + schoolAndArea.nonDenomSecondary() + " / " + schoolAndArea.denomSecondary()
-                        );
-                    }
-                    return new RuleEvaluation(
-                        MatchOutcome.NO_MATCH,
-                        "Catchment is " + schoolAndArea.nonDenomSecondary() + " (" + schoolAndArea.neighbourhoodName() + ")"
-                    );
-                }
-            }
-            if ("TOP_TIER".equalsIgnoreCase(schoolAndArea.attainmentTier())) {
-                return new RuleEvaluation(
-                    MatchOutcome.FULL_MATCH,
-                    "Top-tier secondary catchment (" + schoolAndArea.nonDenomSecondary() + " • ~" + schoolAndArea.higherPassPctApprox() + "% 5+ Highers)"
-                );
-            } else if ("STRONG".equalsIgnoreCase(schoolAndArea.attainmentTier())) {
-                return new RuleEvaluation(
-                    MatchOutcome.PARTIAL_MATCH,
-                    "Strong secondary catchment (" + schoolAndArea.nonDenomSecondary() + " • ~" + schoolAndArea.higherPassPctApprox() + "% 5+ Highers)"
-                );
-            }
-            return new RuleEvaluation(
-                MatchOutcome.NO_MATCH,
-                "Catchment rated " + schoolAndArea.attainmentTier() + " (" + schoolAndArea.nonDenomSecondary() + ")"
-            );
-        }
-
-        // FEAT-07: SIMD neighbourhood profile criterion
-        if (SIMD_NEIGHBOURHOOD_PATTERN.matcher(ruleLower).find()) {
-            int targetDecile = extractNumberOrDefault(ruleLower, 8);
-            if (targetDecile < 1 || targetDecile > 10) targetDecile = 8;
-            if (schoolAndArea.simdDecile() >= targetDecile) {
-                return new RuleEvaluation(
-                    MatchOutcome.FULL_MATCH,
-                    schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10 (" + schoolAndArea.councilArea() + ")"
-                );
-            } else if (schoolAndArea.simdDecile() >= targetDecile - 1) {
-                return new RuleEvaluation(
-                    MatchOutcome.PARTIAL_MATCH,
-                    schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10"
-                );
-            }
-            return new RuleEvaluation(
-                MatchOutcome.NO_MATCH,
-                schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10 (below " + targetDecile + ")"
-            );
-        }
-
-        if (FREQUENCY_PATTERN.matcher(ruleLower).find()) {
-            int minFreq = extractNumberOrDefault(ruleLower, 4);
-            if (transit.servicesPerHourPeak() >= minFreq) {
-                return new RuleEvaluation(
-                    MatchOutcome.FULL_MATCH,
-                    transit.bestTransitMode() + " runs " + transit.frequencyLabel() + " to " + transit.targetDestination()
-                );
-            }
-            return new RuleEvaluation(
-                MatchOutcome.NO_MATCH,
-                transit.bestTransitMode() + " runs " + transit.servicesPerHourPeak() + "/hr (below " + minFreq + "/hr target)"
-            );
-        }
-
-        if (COMMUTE_PATTERN.matcher(ruleLower).find()) {
-            int limitMins = extractNumberOrDefault(ruleLower, 25);
-            if (transit.doorToTargetMins() <= limitMins) {
-                return new RuleEvaluation(
-                    MatchOutcome.FULL_MATCH,
-                    transit.bestTransitMode() + " to " + transit.targetDestination() + " is " + transit.doorToTargetMins() + "m door-to-target (" + transit.inVehicleMins() + "m ride, " + transit.servicesPerHourPeak() + "/hr)"
-                );
-            } else if (transit.inVehicleMins() <= limitMins) {
-                return new RuleEvaluation(
-                    MatchOutcome.PARTIAL_MATCH,
-                    transit.bestTransitMode() + " in-vehicle time is " + transit.inVehicleMins() + "m (" + transit.doorToTargetMins() + "m total door-to-" + transit.targetDestination() + ")"
-                );
-            }
-            return new RuleEvaluation(
-                MatchOutcome.NO_MATCH,
-                "Best transit (" + transit.bestTransitMode() + ") to " + transit.targetDestination() + " takes " + transit.doorToTargetMins() + "m"
-            );
-        }
-
-        if (PARK_RIDE_PATTERN.matcher(ruleLower).find()) {
-            if (station.freeParkAndRide()) {
-                return new RuleEvaluation(
-                    MatchOutcome.FULL_MATCH,
-                    "Free Park & Ride at " + station.stationName() + " (" + station.parkAndRideSpaces() + " spaces)"
-                );
-            }
-            if (station.parkAndRideSpaces() > 0) {
-                String fee = (station.parkingFeeSummary() != null && !station.parkingFeeSummary().isBlank())
-                    ? station.parkingFeeSummary() : "paid parking";
-                return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has paid station parking (" + fee + ")");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has no station car park (no free Park & Ride)");
-        }
-
-        if (STEP_FREE_PATTERN.matcher(ruleLower).find()) {
-            if ("A".equalsIgnoreCase(station.accessibilityCategory())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, station.stationName() + " has Category A step-free lift access");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " is Category " + station.accessibilityCategory() + " (no lift)");
-        }
-
-        if (DOWNSTAIRS_WC_PATTERN.matcher(ruleLower).find()) {
-            if (isFlat) {
-                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase() : "";
-                if (!descLower.contains("duplex") && !descLower.contains("split level") && !descLower.contains("maisonette")) {
-                    return new RuleEvaluation(MatchOutcome.NO_MATCH, "Apartment on single floor (no separate ground floor WC)");
-                }
-            }
-            if (Boolean.TRUE.equals(metadata.hasDownstairsWc())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Downstairs WC / cloakroom confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "No downstairs WC mentioned in listing");
-        }
-
-        if (ENSUITE_PATTERN.matcher(ruleLower).find()) {
-            if (Boolean.TRUE.equals(metadata.hasMasterEnsuite())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Master bedroom en-suite confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "No master en-suite mentioned in listing");
-        }
-
-        if (GARDEN_FLOW_PATTERN.matcher(ruleLower).find()) {
-            if (isFlat) {
-                return new RuleEvaluation(MatchOutcome.NO_MATCH, "Flat has shared/communal grounds rather than direct lounge-to-garden flow");
-            }
-            if (Boolean.TRUE.equals(metadata.directGardenAccessFromLiving())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Direct living room to garden flow (" + metadata.gardenSightlineFromSofa() + ")");
-            } else if (metadata.gardenSightlineFromSofa() != null && metadata.gardenSightlineFromSofa().toLowerCase().contains("partial")) {
-                return new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Garden access via Kitchen/Diner patio doors rather than main Lounge");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "No direct living room sightline to rear garden");
-        }
-
-        if (EXTENSION_PATTERN.matcher(ruleLower).find()) {
-            if (isFlat) {
-                return new RuleEvaluation(MatchOutcome.NO_MATCH, "Flat layout does not permit outward rear ground extension");
-            }
-            if (Boolean.TRUE.equals(metadata.kitchenExtensionPotentialToRear())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Generous plot / extension potential mentioned in listing");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "Outward rear extension potential not mentioned in listing");
-        }
-
-        if (ENCLOSED_LAWN_PATTERN.matcher(ruleLower).find()) {
-            if (isFlat) {
-                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase() : "";
-                if (!descLower.contains("private garden") && !descLower.contains("own garden")) {
-                    return new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Communal resident grounds rather than private enclosed lawn");
-                }
-            }
-            if (Boolean.TRUE.equals(metadata.gardenEnclosedForKids())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Enclosed / private rear lawn confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "Enclosed child-safe lawn not explicitly confirmed");
-        }
-
-        if (SOUTH_GARDEN_PATTERN.matcher(ruleLower).find()) {
-            if (metadata.gardenOrientation() != null && metadata.gardenOrientation().toLowerCase().contains("south")) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, metadata.gardenOrientation() + " facing rear garden");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "South-facing orientation not mentioned");
-        }
-
-        if (UTILITY_PATTERN.matcher(ruleLower).find()) {
-            if (Boolean.TRUE.equals(metadata.hasUtilityRoom())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Dedicated utility room confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "No dedicated utility room mentioned");
-        }
-
-        if (STUDY_PATTERN.matcher(ruleLower).find()) {
-            if (Boolean.TRUE.equals(metadata.hasDedicatedStudyOrOffice())) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Dedicated study / home office space confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "No dedicated study/office room mentioned");
-        }
-
-        if (DRIVEWAY_PATTERN.matcher(ruleLower).find()) {
-            boolean multiCarRequired = ruleLower.contains("2+") || ruleLower.contains("multi-car")
-                || ruleLower.contains("two car") || ruleLower.contains("2 car") || ruleLower.contains("multiple cars");
-            boolean hasGarage = metadata.garageType() != null && !metadata.garageType().isBlank() && !"None".equalsIgnoreCase(metadata.garageType());
-            int capacity = metadata.drivewayCarCapacity() != null ? metadata.drivewayCarCapacity() : (hasGarage ? 1 : 0);
-
-            if (isFlat) {
-                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase() : "";
-                boolean hasAllocated = descLower.contains("allocated parking") || descLower.contains("private parking")
-                    || descLower.contains("designated parking") || descLower.contains("residents parking")
-                    || descLower.contains("resident parking") || descLower.contains("allocated space")
-                    || hasGarage || capacity >= 1;
-                if (hasAllocated && !multiCarRequired) {
-                    return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Allocated / private resident parking confirmed for flat");
-                }
-                return new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Flat includes communal / on-street resident parking rather than private multi-car driveway");
-            }
-
-            if (multiCarRequired) {
-                if (capacity >= 2) {
-                    return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Private multi-car driveway (" + capacity + "+ cars)");
-                }
-                return new RuleEvaluation(MatchOutcome.NO_MATCH, "Multi-car driveway (2+ cars) not confirmed");
-            } else {
-                if (capacity >= 1) {
-                    String detail = capacity > 1
-                        ? ("driveway for " + capacity + " cars")
-                        : (hasGarage ? (metadata.garageType() + " garage & driveway") : "private driveway / dedicated parking");
-                    return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Off-street parking confirmed (" + detail + ")");
-                }
-                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase() : "";
-                if (descLower.contains("driveway") || descLower.contains("allocated parking") || descLower.contains("off-street parking") || descLower.contains("off street parking") || hasGarage) {
-                    return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Off-street parking / driveway confirmed in listing");
-                }
-                return new RuleEvaluation(MatchOutcome.NO_MATCH, "Dedicated off-street parking or driveway not confirmed");
-            }
-        }
-
-        if (CUL_DE_SAC_PATTERN.matcher(ruleLower).find()) {
-            boolean inDesc = entity.getRawDescription() != null && entity.getRawDescription().toLowerCase().contains("cul-de-sac");
-            boolean inHighlights = metadata.extractedHighlights() != null && metadata.extractedHighlights().stream().anyMatch(h -> h.toLowerCase().contains("cul-de-sac"));
-            if (inDesc || inHighlights) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Quiet cul-de-sac setting confirmed");
-            }
-            return new RuleEvaluation(MatchOutcome.NO_MATCH, "Not listed as a cul-de-sac");
-        }
-
-        if (WALKIN_PATTERN.matcher(ruleLower).find()) {
-            if (workflowState != null && workflowState.hrCategory3Count() != null && workflowState.hrCategory3Count() > 0) {
-                return new RuleEvaluation(
-                    MatchOutcome.NO_MATCH,
-                    "Home Report flags " + workflowState.hrCategory3Count() + " Category 3 urgent repair item(s)"
-                );
-            }
-            if (metadata.interiorCondition() != null && metadata.interiorCondition().toLowerCase().contains("walk-in")) {
-                return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Walk-in modern interior condition");
-            }
-            return new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Condition rated as: " + metadata.interiorCondition());
-        }
-
-        String trimmedRule = ruleLower.trim();
-        if (trimmedRule.contains("no onward chain") || trimmedRule.contains("no chain") || trimmedRule.contains("chain free")) {
+        // 1. Chain-free phrasing starts with "no ..." but is a positive criterion (never invert)
+        if (NO_CHAIN_PATTERN.matcher(ruleLower).find()) {
             String combinedText = buildCombinedSearchText(entity, metadata);
             if (combinedText.contains("no onward chain") || combinedText.contains("no chain") || combinedText.contains("chain free") || combinedText.contains("chain-free")) {
                 return new RuleEvaluation(MatchOutcome.FULL_MATCH, "Chain-free sale confirmed in listing");
@@ -616,12 +398,38 @@ public class PropertyScoringEngine {
             return new RuleEvaluation(MatchOutcome.NO_MATCH, "No chain-free status mentioned in listing");
         }
 
-        Matcher negMatcher = NEGATION_PREFIX_PATTERN.matcher(trimmedRule);
+        // 2. "No major DIY" / "No renovation needed" maps positively to Walk-In Condition
+        if (NO_MAJOR_DIY_PATTERN.matcher(ruleLower).find()) {
+            return evaluateBuiltInPositiveRule("walk-in condition", isFlat, entity, metadata, station, transit, schoolAndArea, workflowState)
+                .orElse(new RuleEvaluation(MatchOutcome.NO_MATCH, "Walk-in condition not confirmed"));
+        }
+
+        // 3. Check explicit negation prefixes ("Avoid cul-de-sac", "No driveway", "No en-suite", ...) BEFORE built-in positive rules
+        Matcher negMatcher = NEGATION_PREFIX_PATTERN.matcher(ruleLower);
         if (negMatcher.find()) {
             String negatedTarget = negMatcher.group(1).trim();
             if (!negatedTarget.isEmpty()) {
+                Optional<RuleEvaluation> builtInEval = evaluateBuiltInPositiveRule(
+                    negatedTarget, isFlat, entity, metadata, station, transit, schoolAndArea, workflowState
+                );
+                if (builtInEval.isPresent()) {
+                    RuleEvaluation inner = builtInEval.get();
+                    return switch (inner.outcome()) {
+                        case FULL_MATCH -> new RuleEvaluation(MatchOutcome.NO_MATCH, "Excluded feature present: " + inner.explanation());
+                        case NO_MATCH -> new RuleEvaluation(MatchOutcome.FULL_MATCH, "Confirmed free of excluded feature: " + inner.explanation());
+                        case PARTIAL_MATCH -> new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Unverified/partial excluded feature: " + inner.explanation());
+                    };
+                }
                 return evaluateNegatedCriterion(rawRule, negatedTarget, entity, metadata);
             }
+        }
+
+        // 4. Positive structured built-in rules
+        Optional<RuleEvaluation> builtInEval = evaluateBuiltInPositiveRule(
+            ruleLower, isFlat, entity, metadata, station, transit, schoolAndArea, workflowState
+        );
+        if (builtInEval.isPresent()) {
+            return builtInEval.get();
         }
 
         if (embeddingService != null && entity.getListingId() != null) {
@@ -653,6 +461,302 @@ public class PropertyScoringEngine {
         return new RuleEvaluation(MatchOutcome.NO_MATCH, "Does not mention: " + rawRule);
     }
 
+    private Optional<RuleEvaluation> evaluateBuiltInPositiveRule(
+            String ruleLower,
+            boolean isFlat,
+            IndexedPropertyEntity entity,
+            ExtractedPropertyMetadata metadata,
+            StationProfile station,
+            StationCommuteService.TransitEvaluation transit,
+            SchoolAndAreaProfile schoolAndArea,
+            BuyerWorkflowState workflowState) {
+
+        // FEAT-03: Secondary school catchment & named school criterion
+        if (SCHOOL_CATCHMENT_PATTERN.matcher(ruleLower).find()) {
+            String schoolCombined = (schoolAndArea.nonDenomSecondary() + " " + schoolAndArea.denomSecondary()).toLowerCase(Locale.ROOT);
+            String councilLower = schoolAndArea.councilArea() != null ? schoolAndArea.councilArea().toLowerCase(Locale.ROOT) : "";
+            for (String named : SPECIFIC_NAMED_SCHOOLS) {
+                if (ruleLower.contains(named)) {
+                    boolean matchesName = schoolCombined.contains(named);
+                    if (matchesName && "st ninian".equals(named)) {
+                        if (ruleLower.contains("giffnock") || ruleLower.contains("east ren")) {
+                            matchesName = councilLower.contains("east renfrewshire");
+                        } else if (ruleLower.contains("kirkintilloch") || ruleLower.contains("east dunbarton")) {
+                            matchesName = councilLower.contains("east dunbartonshire");
+                        }
+                    }
+                    if (matchesName) {
+                        return Optional.of(new RuleEvaluation(
+                            MatchOutcome.FULL_MATCH,
+                            schoolAndArea.neighbourhoodName() + " catchment: " + schoolAndArea.nonDenomSecondary() + " / " + schoolAndArea.denomSecondary()
+                        ));
+                    }
+                    return Optional.of(new RuleEvaluation(
+                        MatchOutcome.NO_MATCH,
+                        "Catchment is " + schoolAndArea.nonDenomSecondary() + " (" + schoolAndArea.neighbourhoodName() + ")"
+                    ));
+                }
+            }
+            if ("TOP_TIER".equalsIgnoreCase(schoolAndArea.attainmentTier())) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.FULL_MATCH,
+                    "Top-tier secondary catchment (" + schoolAndArea.nonDenomSecondary() + " • ~" + schoolAndArea.higherPassPctApprox() + "% 5+ Highers)"
+                ));
+            } else if ("STRONG".equalsIgnoreCase(schoolAndArea.attainmentTier())) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.PARTIAL_MATCH,
+                    "Strong secondary catchment (" + schoolAndArea.nonDenomSecondary() + " • ~" + schoolAndArea.higherPassPctApprox() + "% 5+ Highers)"
+                ));
+            }
+            return Optional.of(new RuleEvaluation(
+                MatchOutcome.NO_MATCH,
+                "Catchment rated " + schoolAndArea.attainmentTier() + " (" + schoolAndArea.nonDenomSecondary() + ")"
+            ));
+        }
+
+        // FEAT-07: SIMD neighbourhood profile criterion
+        if (SIMD_NEIGHBOURHOOD_PATTERN.matcher(ruleLower).find()) {
+            int targetDecile = extractNumberOrDefault(ruleLower, 8);
+            if (targetDecile < 1 || targetDecile > 10) targetDecile = 8;
+            if (schoolAndArea.simdDecile() >= targetDecile) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.FULL_MATCH,
+                    schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10 (" + schoolAndArea.councilArea() + ")"
+                ));
+            } else if (schoolAndArea.simdDecile() >= targetDecile - 1) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.PARTIAL_MATCH,
+                    schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10"
+                ));
+            }
+            return Optional.of(new RuleEvaluation(
+                MatchOutcome.NO_MATCH,
+                schoolAndArea.neighbourhoodName() + " is SIMD Decile " + schoolAndArea.simdDecile() + "/10 (below " + targetDecile + ")"
+            ));
+        }
+
+        if (FREQUENCY_PATTERN.matcher(ruleLower).find()) {
+            Matcher headwayMatcher = HEADWAY_MINS_PATTERN.matcher(ruleLower);
+            int minFreq;
+            if (headwayMatcher.find()) {
+                int headwayMins = safeParseInt(headwayMatcher.group(1), 15, 1, 120);
+                minFreq = Math.max(1, (int) Math.ceil(60.0 / headwayMins));
+            } else {
+                minFreq = extractNumberOrDefault(ruleLower, 4);
+            }
+            if (transit.servicesPerHourPeak() >= minFreq) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.FULL_MATCH,
+                    transit.bestTransitMode() + " runs " + transit.frequencyLabel() + " to " + transit.targetDestination()
+                ));
+            }
+            return Optional.of(new RuleEvaluation(
+                MatchOutcome.NO_MATCH,
+                transit.bestTransitMode() + " runs " + transit.servicesPerHourPeak() + "/hr (needs >= " + minFreq + "/hr)"
+            ));
+        }
+
+        if (COMMUTE_PATTERN.matcher(ruleLower).find()) {
+            int limitMins = extractNumberOrDefault(ruleLower, 25);
+            if (transit.doorToTargetMins() <= limitMins) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.FULL_MATCH,
+                    transit.bestTransitMode() + " to " + transit.targetDestination() + " is " + transit.doorToTargetMins() + "m door-to-target (" + transit.inVehicleMins() + "m ride, " + transit.servicesPerHourPeak() + "/hr)"
+                ));
+            } else if (transit.inVehicleMins() <= limitMins) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.PARTIAL_MATCH,
+                    transit.bestTransitMode() + " in-vehicle time is " + transit.inVehicleMins() + "m (" + transit.doorToTargetMins() + "m total door-to-" + transit.targetDestination() + ")"
+                ));
+            }
+            return Optional.of(new RuleEvaluation(
+                MatchOutcome.NO_MATCH,
+                "Best transit (" + transit.bestTransitMode() + ") to " + transit.targetDestination() + " takes " + transit.doorToTargetMins() + "m"
+            ));
+        }
+
+        if (PARK_RIDE_PATTERN.matcher(ruleLower).find()) {
+            if (station.freeParkAndRide()) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.FULL_MATCH,
+                    "Free Park & Ride at " + station.stationName() + " (" + station.parkAndRideSpaces() + " spaces)"
+                ));
+            }
+            if (station.parkAndRideSpaces() > 0) {
+                String fee = (station.parkingFeeSummary() != null && !station.parkingFeeSummary().isBlank())
+                    ? station.parkingFeeSummary() : "paid parking";
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has paid station parking (" + fee + ")"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " has no station car park (no free Park & Ride)"));
+        }
+
+        if (STEP_FREE_PATTERN.matcher(ruleLower).find()) {
+            if ("A".equalsIgnoreCase(station.accessibilityCategory())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, station.stationName() + " has Category A step-free lift access"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, station.stationName() + " is Category " + station.accessibilityCategory() + " (no lift)"));
+        }
+
+        if (DOWNSTAIRS_WC_PATTERN.matcher(ruleLower).find()) {
+            if (isFlat) {
+                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
+                if (!descLower.contains("duplex") && !descLower.contains("split level") && !descLower.contains("maisonette")) {
+                    return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Apartment on single floor (no separate ground floor WC)"));
+                }
+            }
+            if (Boolean.TRUE.equals(metadata.hasDownstairsWc())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Downstairs WC / cloakroom confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No downstairs WC mentioned in listing"));
+        }
+
+        if (ENSUITE_PATTERN.matcher(ruleLower).find()) {
+            if (Boolean.TRUE.equals(metadata.hasMasterEnsuite())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Master bedroom en-suite confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No master en-suite mentioned in listing"));
+        }
+
+        if (GARDEN_FLOW_PATTERN.matcher(ruleLower).find()) {
+            if (isFlat) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Flat has shared/communal grounds rather than direct lounge-to-garden flow"));
+            }
+            if (Boolean.TRUE.equals(metadata.directGardenAccessFromLiving())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Direct living room to garden flow (" + metadata.gardenSightlineFromSofa() + ")"));
+            } else if (metadata.gardenSightlineFromSofa() != null && metadata.gardenSightlineFromSofa().toLowerCase(Locale.ROOT).contains("partial")) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Garden access via Kitchen/Diner patio doors rather than main Lounge"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No direct living room sightline to rear garden"));
+        }
+
+        if (EXTENSION_PATTERN.matcher(ruleLower).find()) {
+            if (isFlat) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Flat layout does not permit outward rear ground extension"));
+            }
+            if (Boolean.TRUE.equals(metadata.kitchenExtensionPotentialToRear())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Generous plot / extension potential mentioned in listing"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Outward rear extension potential not mentioned in listing"));
+        }
+
+        if (ENCLOSED_LAWN_PATTERN.matcher(ruleLower).find()) {
+            if (isFlat) {
+                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
+                if (!descLower.contains("private garden") && !descLower.contains("own garden")) {
+                    return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Communal resident grounds rather than private enclosed lawn"));
+                }
+            }
+            if (Boolean.TRUE.equals(metadata.gardenEnclosedForKids())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Enclosed / private rear lawn confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Enclosed child-safe lawn not explicitly confirmed"));
+        }
+
+        if (SOUTH_GARDEN_PATTERN.matcher(ruleLower).find()) {
+            if (metadata.gardenOrientation() != null && metadata.gardenOrientation().toLowerCase(Locale.ROOT).contains("south")) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, metadata.gardenOrientation() + " facing rear garden"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "South-facing orientation not mentioned"));
+        }
+
+        if (UTILITY_PATTERN.matcher(ruleLower).find()) {
+            if (Boolean.TRUE.equals(metadata.hasUtilityRoom())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Dedicated utility room confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No dedicated utility room mentioned"));
+        }
+
+        if (STUDY_PATTERN.matcher(ruleLower).find()) {
+            if (Boolean.TRUE.equals(metadata.hasDedicatedStudyOrOffice())) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Dedicated study / home office space confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No dedicated study/office room mentioned"));
+        }
+
+        if (DRIVEWAY_PATTERN.matcher(ruleLower).find()) {
+            boolean multiCarRequired = ruleLower.contains("2+") || ruleLower.contains("multi-car")
+                || ruleLower.contains("two car") || ruleLower.contains("2 car") || ruleLower.contains("multiple cars");
+            boolean hasGarage = metadata.garageType() != null && !metadata.garageType().isBlank() && !"None".equalsIgnoreCase(metadata.garageType());
+            int capacity = metadata.drivewayCarCapacity() != null ? metadata.drivewayCarCapacity() : (hasGarage ? 1 : 0);
+
+            if (isFlat) {
+                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
+                boolean hasAllocated = descLower.contains("allocated parking") || descLower.contains("private parking")
+                    || descLower.contains("designated parking") || descLower.contains("residents parking")
+                    || descLower.contains("resident parking") || descLower.contains("allocated space")
+                    || hasGarage || capacity >= 1;
+                if (hasAllocated && !multiCarRequired) {
+                    return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Allocated / private resident parking confirmed for flat"));
+                }
+                return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Flat includes communal / on-street resident parking rather than private multi-car driveway"));
+            }
+
+            if (multiCarRequired) {
+                if (capacity >= 2) {
+                    return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Private multi-car driveway (" + capacity + "+ cars)"));
+                }
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Multi-car driveway (2+ cars) not confirmed"));
+            } else {
+                if (capacity >= 1) {
+                    String detail = capacity > 1
+                        ? ("driveway for " + capacity + " cars")
+                        : (hasGarage ? (metadata.garageType() + " garage & driveway") : "private driveway / dedicated parking");
+                    return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Off-street parking confirmed (" + detail + ")"));
+                }
+                String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
+                if (descLower.contains("driveway") || descLower.contains("allocated parking") || descLower.contains("off-street parking") || descLower.contains("off street parking") || hasGarage) {
+                    return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Off-street parking / driveway confirmed in listing"));
+                }
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Dedicated off-street parking or driveway not confirmed"));
+            }
+        }
+
+        if (CUL_DE_SAC_PATTERN.matcher(ruleLower).find()) {
+            String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
+            boolean inDesc = descLower.contains("cul-de-sac") || descLower.contains("cul de sac");
+            boolean inHighlights = metadata.extractedHighlights() != null && metadata.extractedHighlights().stream()
+                .map(h -> h.toLowerCase(Locale.ROOT))
+                .anyMatch(hl -> hl.contains("cul-de-sac") || hl.contains("cul de sac"));
+            if (inDesc || inHighlights) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Quiet cul-de-sac setting confirmed"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Not listed as a cul-de-sac"));
+        }
+
+        if (WALKIN_PATTERN.matcher(ruleLower).find()) {
+            if (workflowState != null && workflowState.hrCategory3Count() != null && workflowState.hrCategory3Count() > 0) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.NO_MATCH,
+                    "Home Report flags " + workflowState.hrCategory3Count() + " Category 3 urgent repair item(s)"
+                ));
+            }
+            String condLower = metadata.interiorCondition() != null ? metadata.interiorCondition().toLowerCase(Locale.ROOT).trim() : "";
+            if (condLower.isEmpty() || condLower.contains("renovation") || condLower.contains("modernisation")
+                    || condLower.contains("modernization") || condLower.contains("diy") || condLower.contains("poor")
+                    || condLower.contains("project") || condLower.contains("dated") || condLower.contains("tlc")
+                    || condLower.contains("upgrading")) {
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.NO_MATCH,
+                    condLower.isEmpty() ? "Interior condition not verified as walk-in" : ("Condition rated as: " + metadata.interiorCondition())
+                ));
+            }
+            if (condLower.contains("walk-in") || condLower.contains("walk in") || condLower.contains("turnkey")
+                    || condLower.contains("immaculate") || condLower.contains("modern") || condLower.contains("refurbished")
+                    || condLower.contains("showhome")) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Walk-in modern interior condition"));
+            }
+            return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Condition rated as: " + metadata.interiorCondition()));
+        }
+
+        return Optional.empty();
+    }
+
+    private static boolean isFlatOrApartmentType(String propertyType) {
+        if (propertyType == null) return false;
+        String t = propertyType.toLowerCase(Locale.ROOT);
+        return t.contains("flat") || t.contains("apartment") || t.contains("tenement");
+    }
+
     private RuleEvaluation evaluateNegatedCriterion(
             String rawRule,
             String negatedTarget,
@@ -668,7 +772,7 @@ public class PropertyScoringEngine {
         }
 
         if (negatedTarget.contains("electric") && negatedTarget.contains("heat")) {
-            String heat = metadata.heatingType() != null ? metadata.heatingType().toLowerCase() : "";
+            String heat = metadata.heatingType() != null ? metadata.heatingType().toLowerCase(Locale.ROOT) : "";
             if (heat.contains("electric") || combined.contains("electric heating") || combined.contains("storage heater") || combined.contains("panel heater")) {
                 return new RuleEvaluation(MatchOutcome.NO_MATCH, "Excluded feature detected: electric heating");
             }
@@ -679,7 +783,7 @@ public class PropertyScoringEngine {
             return new RuleEvaluation(MatchOutcome.NO_MATCH, "Excluded feature detected: " + negatedTarget);
         }
 
-        String[] keywords = negatedTarget.replaceAll("[^a-z0-9 ]", " ").trim().split("\\s+");
+        String[] keywords = WHITESPACE_PATTERN.split(NON_ALNUM_SPACE_PATTERN.matcher(negatedTarget).replaceAll(" ").trim());
         List<String> significant = new ArrayList<>();
         for (String kw : keywords) {
             if (kw.length() > 2 && !Set.of("the", "and", "for", "with", "has", "from", "into", "near", "any").contains(kw)) {
@@ -705,25 +809,32 @@ public class PropertyScoringEngine {
                 + " " + (metadata.garageType() != null ? metadata.garageType() : "")
                 + " " + (metadata.interiorCondition() != null ? metadata.interiorCondition() : "")
                 + " " + (metadata.heatingType() != null ? metadata.heatingType() : "")
-                + " epc " + (metadata.epcRating() != null ? metadata.epcRating() : "")).toLowerCase();
+                + " epc " + (metadata.epcRating() != null ? metadata.epcRating() : "")).toLowerCase(Locale.ROOT);
     }
 
     private int extractNumberOrDefault(String text, int defaultVal) {
         if (text == null || text.isBlank()) return defaultVal;
-        Matcher m1 = Pattern.compile("(?:<=|under|within|max|at most|less than)\\s*(\\d+)").matcher(text);
-        if (m1.find()) return Integer.parseInt(m1.group(1));
+        Matcher m1 = MAX_NUM_PATTERN.matcher(text);
+        if (m1.find()) return safeParseInt(m1.group(1), defaultVal, 1, 10_000);
 
-        Matcher m2 = Pattern.compile("(?:>=|at least|min|minimum)\\s*(\\d+)").matcher(text);
-        if (m2.find()) return Integer.parseInt(m2.group(1));
+        Matcher m2 = MIN_NUM_PATTERN.matcher(text);
+        if (m2.find()) return safeParseInt(m2.group(1), defaultVal, 1, 10_000);
 
-        Matcher m3 = Pattern.compile("(\\d+)\\s*(?:mins|min|m\\b|/hr|services|tph)").matcher(text);
-        if (m3.find()) return Integer.parseInt(m3.group(1));
+        Matcher m3 = UNIT_NUM_PATTERN.matcher(text);
+        if (m3.find()) return safeParseInt(m3.group(1), defaultVal, 1, 10_000);
 
-        String digits = text.replaceAll("[^0-9]", " ").trim();
+        String digits = NON_DIGIT_SPACES_PATTERN.matcher(text).replaceAll(" ").trim();
         if (digits.isBlank()) return defaultVal;
+        return safeParseInt(WHITESPACE_PATTERN.split(digits)[0], defaultVal, 1, 10_000);
+    }
+
+    private static int safeParseInt(String digits, int defaultVal, int min, int max) {
+        if (digits == null || digits.isBlank()) return defaultVal;
         try {
-            return Integer.parseInt(digits.split("\\s+")[0]);
-        } catch (Exception e) {
+            long parsed = Long.parseLong(digits.trim());
+            if (parsed < min || parsed > max) return defaultVal;
+            return (int) parsed;
+        } catch (NumberFormatException e) {
             return defaultVal;
         }
     }
@@ -733,7 +844,7 @@ public class PropertyScoringEngine {
         if (combined.contains(ruleLower)) {
             return true;
         }
-        String[] keywords = ruleLower.replaceAll("[^a-z0-9 ]", " ").trim().split("\\s+");
+        String[] keywords = WHITESPACE_PATTERN.split(NON_ALNUM_SPACE_PATTERN.matcher(ruleLower).replaceAll(" ").trim());
         int meaningfulCount = 0;
         int hits = 0;
         for (String kw : keywords) {
@@ -746,6 +857,7 @@ public class PropertyScoringEngine {
     }
 
     private String generateVerdict(
+            String propertyType,
             ExtractedPropertyMetadata metadata,
             StationCommuteService.TransitEvaluation transit,
             SecondCommuteSummary secondSummary,
@@ -759,6 +871,13 @@ public class PropertyScoringEngine {
         String partnerBSegment = secondSummary != null
             ? String.format(" Partner B to %s: %s (%dm).", secondSummary.targetDestination(), secondSummary.bestTransitMode(), secondSummary.doorToTargetMins())
             : "";
+
+        boolean isFlat = isFlatOrApartmentType(propertyType);
+        String gardenClause = Boolean.TRUE.equals(metadata.directGardenAccessFromLiving())
+            ? "Lounge/living area opens directly to the rear garden."
+            : (isFlat
+                ? "Flat/apartment layout (communal or balcony outdoor space)."
+                : "Garden access is via the kitchen/diner or rear hallway.");
 
         return String.format(
             "Scored %d/100 across %d active criteria (%d matched, %d compromises). Best transit to %s: %s (%dm door-to-target, %s).%s Catchment: %s (SIMD %d/10). Est. upfront cash £%,d (closing ~£%,d, LBTT £%,d). %s",
@@ -776,9 +895,7 @@ public class PropertyScoringEngine {
             costBreakdown.totalUpfrontCashGbp(),
             costBreakdown.estimatedClosingPriceGbp(),
             costBreakdown.lbttGbp(),
-            Boolean.TRUE.equals(metadata.directGardenAccessFromLiving())
-                ? "Lounge/living area opens directly to the rear garden."
-                : "Garden access is via the kitchen/diner or rear hallway."
+            gardenClause
         );
     }
 
@@ -789,7 +906,9 @@ public class PropertyScoringEngine {
                 if (parsed != null && !parsed.isEmpty()) {
                     return parsed;
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                log.debug("Failed parsing JSON string list in scoring engine: {}", e.getMessage());
+            }
         }
         return (fallbackSingle != null && !fallbackSingle.isBlank()) ? List.of(fallbackSingle) : List.of();
     }

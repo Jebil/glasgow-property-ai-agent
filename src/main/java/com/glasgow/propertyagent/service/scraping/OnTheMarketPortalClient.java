@@ -1,6 +1,8 @@
 package com.glasgow.propertyagent.service.scraping;
 
+import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -22,7 +24,7 @@ import java.util.regex.Pattern;
 
 /**
  * Portal client for OnTheMarket search corridors, Next.js card normalization,
- * and detail page enrichment (REF-01).
+ * and detail page enrichment (REF-01, B4-03).
  */
 @Service
 public class OnTheMarketPortalClient {
@@ -31,6 +33,7 @@ public class OnTheMarketPortalClient {
     private static final Pattern NEXT_DATA_PATTERN = Pattern.compile("<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>", Pattern.DOTALL);
     private static final Pattern BEDROOM_PATTERN = Pattern.compile("(\\d+)\\s*(?:bed|bedroom)", Pattern.CASE_INSENSITIVE);
     private static final Pattern BATHROOM_PATTERN = Pattern.compile("(\\d+)\\s*(?:bath|bathroom)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern UK_POSTCODE_PATTERN = Pattern.compile("^([a-z]{1,2}\\d{1,2}[a-z]?)(?:\\s*\\d[a-z]{2})?$", Pattern.CASE_INSENSITIVE);
     private static final String DEFAULT_COVER_IMG =
         "https://images.unsplash.com/photo-1568605114967-8130f3a36994?auto=format&fit=crop&w=800&q=80";
 
@@ -40,9 +43,20 @@ public class OnTheMarketPortalClient {
 
     public OnTheMarketPortalClient(
             ObjectMapper objectMapper,
-            @Value("${property-agent.rightmove.user-agent}") String userAgent) {
+            @Value("${property-agent.rightmove.user-agent:Mozilla/5.0}") String userAgent) {
         this.objectMapper = objectMapper;
-        this.userAgent = userAgent;
+        this.userAgent = (userAgent == null || userAgent.isBlank()) ? "Mozilla/5.0" : userAgent;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing OTM HttpClient: {}", e.getMessage());
+            }
+        }
     }
 
     private HttpClient getHttpClient() {
@@ -80,6 +94,18 @@ public class OnTheMarketPortalClient {
         return locations;
     }
 
+    public double normalizeOtmRadius(double radiusMiles) {
+        if (radiusMiles <= 0.5) return 0.5;
+        if (radiusMiles <= 1.0) return 1.0;
+        if (radiusMiles <= 3.0) return 3.0;
+        if (radiusMiles <= 5.0) return 5.0;
+        if (radiusMiles <= 10.0) return 10.0;
+        if (radiusMiles <= 15.0) return 15.0;
+        if (radiusMiles <= 20.0) return 20.0;
+        if (radiusMiles <= 30.0) return 30.0;
+        return 40.0;
+    }
+
     public String buildSearchUrl(
             String corridorSlug,
             double radiusMiles,
@@ -90,10 +116,13 @@ public class OnTheMarketPortalClient {
         String otmCategory = "property";
         if (allowedTypes != null && !allowedTypes.isEmpty() && allowedTypes.size() < 5) {
             boolean hasFlats = allowedTypes.contains("Flat");
-            boolean hasHouses = allowedTypes.stream().anyMatch(t -> !t.equals("Flat"));
-            if (hasHouses && !hasFlats) {
+            boolean hasBungalow = allowedTypes.contains("Bungalow");
+            boolean hasHouses = allowedTypes.stream().anyMatch(t -> !"Flat".equals(t) && !"Bungalow".equals(t));
+            if (hasBungalow && !hasFlats && !hasHouses) {
+                otmCategory = "bungalows";
+            } else if (hasHouses && !hasBungalow && !hasFlats) {
                 otmCategory = "houses";
-            } else if (hasFlats && !hasHouses) {
+            } else if (hasFlats && !hasBungalow && !hasHouses) {
                 otmCategory = "flats";
             }
         }
@@ -106,7 +135,7 @@ public class OnTheMarketPortalClient {
             otmParams.append("&min-bedrooms=").append(minBedrooms);
         }
 
-        double portalRadius = Math.min(40.0, radiusMiles);
+        double portalRadius = normalizeOtmRadius(radiusMiles);
         int humanPage = pageIdx + 1;
         return (pageIdx == 0)
             ? String.format(Locale.ROOT, "https://www.onthemarket.com/for-sale/%s/%s/?radius=%.1f%s", otmCategory, corridorSlug, portalRadius, otmParams)
@@ -127,12 +156,26 @@ public class OnTheMarketPortalClient {
             log.warn("Received HTTP {} from {} — stopping pagination for corridor '{}'", response.statusCode(), url, corridorSlug);
             return null;
         }
-        Matcher m = NEXT_DATA_PATTERN.matcher(response.body());
-        if (!m.find()) {
+        String nextData = extractNextDataJson(response.body());
+        if (nextData == null || nextData.isBlank()) {
             log.info("No __NEXT_DATA__ payload on {} — stopping pagination for corridor '{}'", url, corridorSlug);
             return null;
         }
-        return m.group(1);
+        return nextData;
+    }
+
+    static String extractNextDataJson(String html) {
+        if (html == null || html.isBlank()) return null;
+        try {
+            Element script = Jsoup.parse(html).selectFirst("script#__NEXT_DATA__");
+            if (script != null && !script.html().isBlank()) {
+                return script.html();
+            }
+        } catch (Exception e) {
+            log.debug("Jsoup __NEXT_DATA__ extraction fallback to regex: {}", e.getMessage());
+        }
+        Matcher m = NEXT_DATA_PATTERN.matcher(html);
+        return m.find() ? m.group(1) : null;
     }
 
     /**
@@ -146,11 +189,14 @@ public class OnTheMarketPortalClient {
             .path("results");
         JsonNode listNode = resultsNode.path("list");
         if (!listNode.isArray() || listNode.isEmpty()) {
-            return new PortalListingCandidate.PageCards(0, 30, List.of());
+            return new PortalListingCandidate.PageCards(0, 20, List.of());
         }
 
         int totalResults = resultsNode.path("totalResults").asInt(
             resultsNode.path("propertyCount").asInt(0)
+        );
+        int rawPageSize = resultsNode.path("pageSize").asInt(
+            resultsNode.path("perPage").asInt(0)
         );
 
         List<PortalListingCandidate> candidates = new ArrayList<>();
@@ -171,14 +217,14 @@ public class OnTheMarketPortalClient {
             if (bedrooms <= 0 && !propTitleRaw.isBlank()) {
                 Matcher m = BEDROOM_PATTERN.matcher(propTitleRaw);
                 if (m.find()) {
-                    try { bedrooms = Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+                    try { bedrooms = Integer.parseInt(m.group(1)); } catch (NumberFormatException ignored) {}
                 }
             }
             int bathrooms = item.path("bathrooms").asInt(0);
             if (bathrooms <= 0 && !propTitleRaw.isBlank()) {
                 Matcher m = BATHROOM_PATTERN.matcher(propTitleRaw);
                 if (m.find()) {
-                    try { bathrooms = Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+                    try { bathrooms = Integer.parseInt(m.group(1)); } catch (NumberFormatException ignored) {}
                 }
             }
 
@@ -227,7 +273,8 @@ public class OnTheMarketPortalClient {
             ));
         }
 
-        return new PortalListingCandidate.PageCards(totalResults, 30, candidates);
+        int effectivePageSize = rawPageSize > 0 ? rawPageSize : Math.max(candidates.size(), 20);
+        return new PortalListingCandidate.PageCards(totalResults, effectivePageSize, candidates);
     }
 
     public PortalListingCandidate.DetailEnrichment fetchDetail(PortalListingCandidate candidate) {
@@ -235,18 +282,34 @@ public class OnTheMarketPortalClient {
     }
 
     public PortalListingCandidate.DetailEnrichment fetchDetail(String detailUrl, String fallbackImg) {
-        try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(detailUrl))
-                .header("User-Agent", userAgent)
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .timeout(Duration.ofSeconds(8))
-                .GET()
-                .build();
-            HttpResponse<String> res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
-            if (res.statusCode() == 200) {
-                Matcher m = NEXT_DATA_PATTERN.matcher(res.body());
-                if (m.find()) {
-                    JsonNode prop = objectMapper.readTree(m.group(1))
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(detailUrl))
+                    .header("User-Agent", userAgent)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .timeout(Duration.ofSeconds(10))
+                    .GET()
+                    .build();
+                HttpResponse<String> res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+                if (res.statusCode() == 429 || res.statusCode() == 503) {
+                    log.warn("OnTheMarket detail returned HTTP {} for {} (attempt {})", res.statusCode(), detailUrl, attempt + 1);
+                    if (attempt == 0) {
+                        Thread.sleep(600);
+                        continue;
+                    }
+                    break;
+                }
+                if (res.statusCode() == 403) {
+                    log.warn("OnTheMarket detail blocked with HTTP 403 for {}", detailUrl);
+                    break;
+                }
+                if (res.statusCode() != 200) {
+                    log.debug("OnTheMarket detail returned HTTP {} for {}", res.statusCode(), detailUrl);
+                    break;
+                }
+                String nextDataJson = extractNextDataJson(res.body());
+                if (nextDataJson != null) {
+                    JsonNode prop = objectMapper.readTree(nextDataJson)
                         .path("props")
                         .path("pageProps")
                         .path("initialReduxState")
@@ -291,8 +354,16 @@ public class OnTheMarketPortalClient {
                     }
                     return new PortalListingCandidate.DetailEnrichment(cleanDesc, floorplanUrl, floorplanUrls, extraFeatures, galleryImages);
                 }
+                break;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                log.debug("Interrupted while fetching OTM detail {}", detailUrl);
+                break;
+            } catch (Exception e) {
+                log.warn("Failed fetching OTM detail {}: {}", detailUrl, e.getMessage());
+                break;
             }
-        } catch (Exception ignored) {}
+        }
         return new PortalListingCandidate.DetailEnrichment(
             "", fallbackImg, List.of(), List.of(), fallbackImg != null ? List.of(fallbackImg) : List.of()
         );
@@ -318,9 +389,14 @@ public class OnTheMarketPortalClient {
         "qeuh", "queen elizabeth", "royal infirmary", "gartnavel"
     );
 
-    String toLocationSlug(String centerLocation) {
+    public String toLocationSlug(String centerLocation) {
         if (centerLocation == null || centerLocation.isBlank()) return "glasgow";
-        String lower = centerLocation.toLowerCase(Locale.ROOT).trim();
+        String trimmed = centerLocation.trim();
+        Matcher pcMatcher = UK_POSTCODE_PATTERN.matcher(trimmed);
+        if (pcMatcher.matches()) {
+            return pcMatcher.group(1).toLowerCase(Locale.ROOT);
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
         for (String hubKw : GLASGOW_CITY_HUB_KEYWORDS) {
             if (lower.contains(hubKw)) {
                 return "glasgow";

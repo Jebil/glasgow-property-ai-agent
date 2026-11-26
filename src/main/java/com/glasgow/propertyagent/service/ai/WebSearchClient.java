@@ -1,10 +1,16 @@
 package com.glasgow.propertyagent.service.ai;
 
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -15,20 +21,21 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Lightweight internet access for the chat assistant (web search + page fetch).
- * Gemma itself cannot browse; the backend runs these on its behalf as tools.
- * Uses the keyless DuckDuckGo HTML endpoint. If the endpoint presents an anti-bot challenge
- * the search simply reports failure (no attempt is made to bypass it).
+ * Enforces streaming 2 MB response size caps and SSRF protection across IPv4/IPv6 ULA/CGNAT/loopback/link-local ranges (B4-10).
  */
 @Component
 public class WebSearchClient {
 
     private static final Logger log = LoggerFactory.getLogger(WebSearchClient.class);
+    private static final int MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_REDIRECTS = 3;
     private static final String USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -50,11 +57,20 @@ public class WebSearchClient {
         this.maxPageChars = Math.max(500, maxPageChars);
     }
 
+    @PreDestroy
+    public void shutdown() {
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing WebSearchClient HttpClient: {}", e.getMessage());
+            }
+        }
+    }
+
     public boolean isEnabled() {
         return enabled;
     }
-
-    private static final int MAX_REDIRECTS = 3;
 
     private HttpClient client() {
         HttpClient c = httpClient;
@@ -82,8 +98,11 @@ public class WebSearchClient {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
-        HttpResponse<String> resp = client().send(req, HttpResponse.BodyHandlers.ofString());
-        String html = resp.body() == null ? "" : resp.body();
+        HttpResponse<InputStream> resp = client().send(req, HttpResponse.BodyHandlers.ofInputStream());
+        String html;
+        try (InputStream in = resp.body()) {
+            html = readBoundedUtf8(in, MAX_HTTP_RESPONSE_BYTES);
+        }
         if (resp.statusCode() != 200 || html.contains("anomaly-modal") || html.toLowerCase().contains("unusual traffic")) {
             throw new IllegalStateException("Search provider unavailable or rate-limited (HTTP " + resp.statusCode() + ")");
         }
@@ -125,7 +144,7 @@ public class WebSearchClient {
     public String fetchPageText(String url) throws Exception {
         if (!enabled) throw new IllegalStateException("Web access is disabled");
         URI currentUri = URI.create(url.trim());
-        HttpResponse<String> resp = null;
+        HttpResponse<InputStream> resp = null;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             assertPublicHttpUri(currentUri);
             HttpRequest req = HttpRequest.newBuilder(currentUri)
@@ -134,9 +153,10 @@ public class WebSearchClient {
                 .header("Accept", "text/html,text/plain")
                 .GET()
                 .build();
-            resp = client().send(req, HttpResponse.BodyHandlers.ofString());
+            resp = client().send(req, HttpResponse.BodyHandlers.ofInputStream());
             int status = resp.statusCode();
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                resp.body().close();
                 if (hop == MAX_REDIRECTS) {
                     throw new IllegalStateException("Too many HTTP redirects (> " + MAX_REDIRECTS + ")");
                 }
@@ -148,10 +168,33 @@ public class WebSearchClient {
             break;
         }
         if (resp == null || resp.statusCode() >= 400) {
+            if (resp != null) resp.body().close();
             throw new IllegalStateException("Page returned HTTP " + (resp == null ? 0 : resp.statusCode()));
         }
-        String text = cleanText(stripNonContent(resp.body() == null ? "" : resp.body()));
+        String rawBody;
+        try (InputStream in = resp.body()) {
+            rawBody = readBoundedUtf8(in, MAX_HTTP_RESPONSE_BYTES);
+        }
+        String text = cleanText(stripNonContent(rawBody));
         return text.length() > maxPageChars ? text.substring(0, maxPageChars) + " …[truncated]" : text;
+    }
+
+    public static String readBoundedUtf8(InputStream in, int maxBytes) throws IOException {
+        if (in == null) return "";
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(16_384);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int r;
+        while ((r = in.read(buf)) != -1) {
+            int remaining = maxBytes - total;
+            if (remaining <= 0) {
+                break;
+            }
+            int toWrite = Math.min(r, remaining);
+            bos.write(buf, 0, toWrite);
+            total += toWrite;
+        }
+        return bos.toString(StandardCharsets.UTF_8);
     }
 
     /** Resolves a redirect Location header against baseUri and enforces the SSRF public-host check on the target. */
@@ -173,11 +216,54 @@ public class WebSearchClient {
         String host = uri.getHost();
         if (host == null || host.isBlank()) throw new IllegalArgumentException("Invalid URL host");
         for (InetAddress addr : InetAddress.getAllByName(host)) {
-            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
-                    || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
-                throw new IllegalArgumentException("Refusing to fetch non-public address");
+            if (isNonPublicAddress(addr)) {
+                throw new IllegalArgumentException("Refusing to fetch non-public address: " + host);
             }
         }
+    }
+
+    public static boolean isNonPublicAddress(InetAddress addr) {
+        if (addr == null) return true;
+        if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = addr.getAddress();
+        if (addr instanceof Inet6Address && raw.length == 16) {
+            // IPv6 Unique Local Address (fc00::/7)
+            if ((raw[0] & 0xFE) == 0xFC) {
+                return true;
+            }
+            // Check IPv4-mapped IPv6 address (::ffff:w.x.y.z)
+            boolean isV4Mapped = true;
+            for (int i = 0; i < 10; i++) {
+                if (raw[i] != 0) { isV4Mapped = false; break; }
+            }
+            if (isV4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
+                return isNonPublicIpv4(Arrays.copyOfRange(raw, 12, 16));
+            }
+            return false;
+        }
+        if (addr instanceof Inet4Address || raw.length == 4) {
+            return isNonPublicIpv4(raw);
+        }
+        return false;
+    }
+
+    private static boolean isNonPublicIpv4(byte[] b) {
+        if (b == null || b.length != 4) return true;
+        int o0 = b[0] & 0xFF;
+        int o1 = b[1] & 0xFF;
+        // 0.0.0.0/8 ("this network"), 127.0.0.0/8, 10.0.0.0/8, 169.254.0.0/16
+        if (o0 == 0 || o0 == 10 || o0 == 127) return true;
+        if (o0 == 169 && o1 == 254) return true;
+        if (o0 == 192 && o1 == 168) return true;
+        if (o0 == 172 && (o1 >= 16 && o1 <= 31)) return true;
+        // CGNAT 100.64.0.0/10
+        if (o0 == 100 && (o1 >= 64 && o1 <= 127)) return true;
+        // Benchmarking 198.18.0.0/15
+        if (o0 == 198 && (o1 == 18 || o1 == 19)) return true;
+        return false;
     }
 
     private static String stripNonContent(String html) {

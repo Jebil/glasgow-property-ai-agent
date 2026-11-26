@@ -1,7 +1,12 @@
 package com.glasgow.propertyagent.service.app;
 
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
-
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
+import org.apache.pdfbox.rendering.ImageType;
+import org.apache.pdfbox.rendering.PDFRenderer;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -10,7 +15,16 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import javax.imageio.IIOImage;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.regex.Matcher;
@@ -26,13 +40,23 @@ import java.util.zip.Inflater;
  * - Council Tax Band (A–H) & EPC Energy Band (A–G)
  * - Single Survey Repair Category counts (Cat 1 / Cat 2 / Cat 3) & explicit Category 2/3 defect warnings
  *
- * Works 100% offline via pure-Java PDF FlateDecode/text-stream decompression + Scottish RICS Single Survey
- * regex extraction, and enriches summaries via local Ollama (gemma4:e4b) when available.
+ * Uses Apache PDFBox 3.x as primary PDF extractor (Type0/CIDFonts, /ToUnicode CMaps, /ObjStm, encrypted detection)
+ * with a strictly memory-capped FlateDecode fallback for synthetic single-stream PDFs, plus optional local Ollama enrichment.
  */
 @Service
 public class HomeReportAnalyzerService {
 
     private static final Logger log = LoggerFactory.getLogger(HomeReportAnalyzerService.class);
+
+    private static final int MAX_PDF_INPUT_BYTES = 25 * 1024 * 1024;
+    private static final int MAX_PDF_PAGES = 150;
+    private static final int MAX_EXTRACTED_CHARS = 1_500_000;
+    private static final int MAX_FALLBACK_INFLATED_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_WARNINGS_DISPLAY = 12;
+    private static final int MIN_TEXT_CHARS_BEFORE_OCR = 120;
+    private static final int MAX_OCR_PAGES = 6;
+    private static final float OCR_RENDER_DPI = 150f;
+    private static final int OCR_MAX_DIMENSION = 1280;
 
     public record HomeReportAnalysis(
         Integer homeReportValuationGbp,
@@ -48,12 +72,12 @@ public class HomeReportAnalyzerService {
     ) {}
 
     private static final Pattern MARKET_VALUE_PATTERN = Pattern.compile(
-        "(?:present\\s+market\\s+value|market\\s+value|current\\s+value|opinion\\s+of\\s+value|home\\s+report\\s+valuation)[^£]{0,220}£\\s*([0-9]{2,3}(?:,[0-9]{3})+|[0-9]{5,7})",
+        "(?:present\\s+market\\s+value|market\\s+value|current\\s+value|opinion\\s+of\\s+value|home\\s+report\\s+valuation)[^£]{0,220}£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{5,8})",
         Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
 
     private static final Pattern GENERIC_VALUATION_PATTERN = Pattern.compile(
-        "valuation[^£]{0,140}£\\s*([0-9]{2,3}(?:,[0-9]{3})+|[0-9]{5,7})",
+        "valuation[^£]{0,140}£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{5,8})",
         Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
 
@@ -67,18 +91,46 @@ public class HomeReportAnalyzerService {
         Pattern.CASE_INSENSITIVE
     );
 
+    // Require case-sensitive uppercase [A-H] (or explicit Band/: before lowercase) so "Council Tax is a matter" never captures "A"
     private static final Pattern COUNCIL_TAX_PATTERN = Pattern.compile(
-        "council\\s+tax(?:\\s+band)?[\\s:\\-–—]*(?:is\\s+|band\\s+)?([A-H])\\b",
-        Pattern.CASE_INSENSITIVE
+        "(?i)council\\s+tax(?:\\s+(?:band|rating|category))?[\\s:\\-–—]*(?:(?:is|band|rating)\\s+)?((?-i:[A-H]))\\b"
     );
 
+    private static final Pattern COUNCIL_TAX_EXPLICIT_LOWER_PATTERN = Pattern.compile(
+        "(?i)council\\s+tax\\s+(?:band|rating)\\s*(?:[:\\-–—]|is)\\s*([A-Ha-h])\\b"
+    );
+
+    // Require uppercase [A-G] (or explicit Band/: separator) and filter chart-scale rows cleanly
     private static final Pattern EPC_BAND_PATTERN = Pattern.compile(
-        "(?:current\\s+energy\\s+efficiency\\s+rating|current\\s+energy\\s+rating|energy\\s+efficiency\\s+rating|epc\\s+rating|epc\\s+band)[\\s:\\-–—]*(?:is\\s+|band\\s+|\\d{1,3}\\s*\\(?\\s*(?:band\\s*)?)?([A-G])\\b",
-        Pattern.CASE_INSENSITIVE
+        "(?i)(?:current\\s+energy\\s+efficiency\\s+rating|current\\s+energy\\s+rating|energy\\s+efficiency\\s+rating|energy\\s+performance\\s+rating|epc\\s+rating|epc\\s+band)[\\s:\\-–—]*(?:is\\s+|band\\s+|\\d{1,3}\\s*\\(?\\s*(?:band\\s*)?)?((?-i:[A-G]))\\b"
     );
 
     private static final Pattern EXPLICIT_REPAIR_CATEGORY_PATTERN = Pattern.compile(
-        "(?:repair\\s+category|category)\\s*[:\\-]?\\s*([123])\\b",
+        "(?:repair\\s+category|category)\\s*[:\\-–]?\\s*([123])\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern LEGEND_BOILERPLATE_PATTERN = Pattern.compile(
+        "(?:urgent\\s+repairs\\s+or\\s+replacement\\s+are\\s+needed\\s+now"
+        + "|failure\\s+to\\s+deal\\s+with\\s+them"
+        + "|repairs\\s+or\\s+replacement\\s+requiring\\s+future\\s+attention"
+        + "|estimates\\s+are\\s+still\\s+advised"
+        + "|no\\s+immediate\\s+action\\s+or\\s+repair\\s+is\\s+needed"
+        + "|no\\s+immediate\\s+action\\s+(?:is\\s+)?needed"
+        + "|meaning\\s+of\\s+repair\\s+categor"
+        + "|repair\\s+category\\s+descriptions"
+        + "|repair\\s+category\\s+definitions"
+        + "|category\\s+[123]\\s*[-–:]\\s*(?:no\\s+immediate|repairs\\s+or\\s+replacement|urgent\\s+repairs))",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern EPC_SCALE_BOILERPLATE_PATTERN = Pattern.compile(
+        "(?:92\\+|81[-–]91|69[-–]80|55[-–]68|39[-–]54|21[-–]38|1[-–]20|bands?\\s+a\\s+to\\s+g|a\\s+b\\s+c\\s+d\\s+e\\s+f\\s+g)",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern TARGETED_SECTION_ANCHOR_PATTERN = Pattern.compile(
+        "(?:section\\s+4|market\\s+value|opinion\\s+of\\s+value|valuation\\s+and\\s+market\\s+comments|council\\s+tax|energy\\s+efficiency|gross\\s+internal|floor\\s+area|repair\\s+category\\s*[:\\-]?\\s*[23]|category\\s*[:\\-]?\\s*[23]|dampness|roof\\s+coverings|timber|japanese\\s+knotweed|structural\\s+movement|factors?\\s+charge|common\\s+repairs)",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -116,19 +168,29 @@ public class HomeReportAnalyzerService {
     private final ObjectMapper objectMapper;
     private final OllamaApiClient ollamaClient;
     private final String rankingModel;
+    private final String visionModel;
 
     public HomeReportAnalyzerService() {
-        this(new ObjectMapper(), null, "gemma4:e4b");
+        this(new ObjectMapper(), null, "gemma4:e2b", "gemma4:e2b");
+    }
+
+    public HomeReportAnalyzerService(
+            ObjectMapper objectMapper,
+            OllamaApiClient ollamaClient,
+            String rankingModel) {
+        this(objectMapper, ollamaClient, rankingModel, rankingModel);
     }
 
     @Autowired
     public HomeReportAnalyzerService(
             ObjectMapper objectMapper,
             OllamaApiClient ollamaClient,
-            @Value("${property-agent.ollama.ranking-model:gemma4:e4b}") String rankingModel) {
+            @Value("${property-agent.ollama.ranking-model:gemma4:e2b}") String rankingModel,
+            @Value("${property-agent.ollama.vision-model:gemma4:e2b}") String visionModel) {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.ollamaClient = ollamaClient;
-        this.rankingModel = (rankingModel == null || rankingModel.isBlank()) ? "gemma4:e4b" : rankingModel;
+        this.rankingModel = (rankingModel == null || rankingModel.isBlank()) ? "gemma4:e2b" : rankingModel;
+        this.visionModel = (visionModel == null || visionModel.isBlank()) ? this.rankingModel : visionModel;
     }
 
     public HomeReportAnalysis analyzePdfBytes(byte[] pdfBytes, Integer askingPriceHint) {
@@ -136,35 +198,223 @@ public class HomeReportAnalyzerService {
             throw new IllegalArgumentException("Empty Home Report file uploaded.");
         }
         String extractedText = extractTextFromPdfBytes(pdfBytes);
+        boolean usedVisionOcr = false;
+        if (extractedText.trim().length() < MIN_TEXT_CHARS_BEFORE_OCR && isPdfBytes(pdfBytes) && ollamaClient != null) {
+            String ocrText = extractTextViaVisionOcr(pdfBytes);
+            if (!ocrText.isBlank()) {
+                extractedText = extractedText.isBlank() ? ocrText : (extractedText + "\n\n" + ocrText);
+                usedVisionOcr = true;
+            }
+        }
         if (extractedText.isBlank()) {
             throw new IllegalArgumentException("Could not extract readable text from PDF (file may be a scanned image-only PDF; paste Single Survey text instead).");
         }
-        return analyzeHomeReportText(extractedText, askingPriceHint);
+        HomeReportAnalysis analysis = analyzeHomeReportText(extractedText, askingPriceHint);
+        if (usedVisionOcr) {
+            String summary = analysis.summary();
+            if (!summary.toLowerCase(Locale.ROOT).contains("vision ocr")) {
+                summary = summary + " [Extracted via Vision OCR fallback]";
+            }
+            return new HomeReportAnalysis(
+                analysis.homeReportValuationGbp(),
+                analysis.floorAreaSqm(),
+                analysis.councilTaxBand(),
+                analysis.energyBand(),
+                analysis.category1Count(),
+                analysis.category2Count(),
+                analysis.category3Count(),
+                analysis.repairWarnings(),
+                summary,
+                true
+            );
+        }
+        return analysis;
+    }
+
+    private static boolean isPdfBytes(byte[] pdfBytes) {
+        if (pdfBytes == null || pdfBytes.length == 0) return false;
+        String head = new String(pdfBytes, 0, Math.min(pdfBytes.length, 32), StandardCharsets.ISO_8859_1);
+        return head.contains("%PDF-");
     }
 
     /**
-     * Pure-Java PDF text extractor supporting uncompressed & FlateDecode (zlib/deflate) content streams,
-     * literal (...) Tj / [...] TJ operators, octal escapes, and UTF-16BE / WinAnsi <...> hex strings.
+     * P3-04: Renders up to {@code maxPages} of a PDF into RGB JPEGs bounded to {@value #OCR_MAX_DIMENSION}px
+     * for local multimodal Vision OCR when embedded text extraction is empty or scanned.
+     */
+    public List<byte[]> renderPdfPagesForOcr(byte[] pdfBytes, int maxPages, float dpi) {
+        if (pdfBytes == null || pdfBytes.length == 0 || !isPdfBytes(pdfBytes)) {
+            return List.of();
+        }
+        if (pdfBytes.length > MAX_PDF_INPUT_BYTES) {
+            throw new IllegalArgumentException("Uploaded Home Report exceeds the 25 MB size limit.");
+        }
+        List<byte[]> pages = new ArrayList<>();
+        try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+            PDFRenderer renderer = new PDFRenderer(doc);
+            int limit = Math.min(doc.getNumberOfPages(), Math.max(1, maxPages));
+            for (int pageIdx = 0; pageIdx < limit; pageIdx++) {
+                BufferedImage raw = null;
+                BufferedImage scaled = null;
+                try {
+                    raw = renderer.renderImageWithDPI(pageIdx, dpi, ImageType.RGB);
+                    BufferedImage target = raw;
+                    int maxDim = Math.max(raw.getWidth(), raw.getHeight());
+                    if (maxDim > OCR_MAX_DIMENSION) {
+                        double scale = (double) OCR_MAX_DIMENSION / maxDim;
+                        int w = Math.max(1, (int) Math.round(raw.getWidth() * scale));
+                        int h = Math.max(1, (int) Math.round(raw.getHeight() * scale));
+                        scaled = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+                        Graphics2D g = scaled.createGraphics();
+                        try {
+                            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                            g.drawImage(raw, 0, 0, w, h, null);
+                        } finally {
+                            g.dispose();
+                        }
+                        target = scaled;
+                    }
+                    pages.add(encodeJpeg(target, 0.80f));
+                } finally {
+                    if (scaled != null) scaled.flush();
+                    if (raw != null) raw.flush();
+                }
+            }
+        } catch (InvalidPasswordException encrypted) {
+            throw new IllegalArgumentException("This Home Report PDF is password-protected or encrypted and cannot be analyzed automatically.");
+        } catch (Exception e) {
+            log.debug("PDF page rasterization for Vision OCR skipped: {}", e.getMessage());
+        }
+        return pages;
+    }
+
+    public String extractTextViaVisionOcr(byte[] pdfBytes) {
+        if (ollamaClient == null) {
+            return "";
+        }
+        List<byte[]> pageImages = renderPdfPagesForOcr(pdfBytes, MAX_OCR_PAGES, OCR_RENDER_DPI);
+        if (pageImages.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        String ocrPrompt = """
+            Transcribe all readable text from this Scottish Home Report page verbatim, paying special attention to:
+            - Section 4 Market Value / Opinion of Value (£)
+            - Gross internal floor area (m² / sq m)
+            - Council Tax Band (A-H) and EPC Energy Efficiency Rating (A-G)
+            - Any Single Survey Repair Category 1, 2, or 3 items and defect summaries
+            Output clean plain text only.
+            """;
+        for (int i = 0; i < pageImages.size(); i++) {
+            try {
+                String b64 = Base64.getEncoder().encodeToString(pageImages.get(i));
+                Map<String, Object> msg = Map.of(
+                    "role", "user",
+                    "content", ocrPrompt,
+                    "images", List.of(b64)
+                );
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("model", visionModel);
+                req.put("messages", List.of(msg));
+                req.put("stream", false);
+                req.put("think", false);
+                req.put("options", ollamaClient.buildChatOptions(0.1, 900, ollamaClient.getDefaultNumCtx()));
+
+                JsonNode resp = ollamaClient.postChatJson(req);
+                String text = resp != null ? resp.path("message").path("content").asString("").trim() : "";
+                if (!text.isBlank()) {
+                    out.append("--- Vision OCR Page ").append(i + 1).append(" ---\n").append(text).append("\n\n");
+                }
+            } catch (Exception e) {
+                log.debug("Vision OCR page {}/{} skipped: {}", i + 1, pageImages.size(), e.getMessage());
+            }
+        }
+        return normalizeExtractedText(out.toString());
+    }
+
+    private static byte[] encodeJpeg(BufferedImage img, float quality) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(32_768);
+        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+        if (!writers.hasNext()) {
+            ImageIO.write(img, "jpg", baos);
+            return baos.toByteArray();
+        }
+        ImageWriter writer = writers.next();
+        try (ImageOutputStream ios = ImageIO.createImageOutputStream(baos)) {
+            writer.setOutput(ios);
+            ImageWriteParam param = writer.getDefaultWriteParam();
+            if (param.canWriteCompressed()) {
+                param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                param.setCompressionQuality(quality);
+            }
+            writer.write(null, new IIOImage(img, null, null), param);
+        } finally {
+            writer.dispose();
+        }
+        return baos.toByteArray();
+    }
+
+    /**
+     * Extracts text using Apache PDFBox 3.x (handles Type0/CIDFonts + /ToUnicode CMaps, /ObjStm, /Predictor,
+     * and detects encrypted/password-protected PDFs). Falls back to memory-capped FlateDecode stream
+     * extraction ONLY when PDFBox encounters a headerless/non-standard single-stream PDF fixture.
      */
     public String extractTextFromPdfBytes(byte[] pdfBytes) {
         if (pdfBytes == null || pdfBytes.length == 0) return "";
-
-        // Check if user uploaded a plain-text file directly
-        String head = new String(pdfBytes, 0, Math.min(pdfBytes.length, 16), StandardCharsets.ISO_8859_1);
-        if (!head.contains("%PDF-")) {
-            return new String(pdfBytes, StandardCharsets.UTF_8).trim();
+        if (pdfBytes.length > MAX_PDF_INPUT_BYTES) {
+            throw new IllegalArgumentException("Uploaded Home Report exceeds the 25 MB size limit.");
         }
 
-        // ISO-8859-1 maps 1 byte = 1 char, keeping exact byte indices intact for stream slicing
+        String head = new String(pdfBytes, 0, Math.min(pdfBytes.length, 32), StandardCharsets.ISO_8859_1);
+        if (!head.contains("%PDF-")) {
+            String plain = new String(pdfBytes, StandardCharsets.UTF_8).trim();
+            return plain.length() > MAX_EXTRACTED_CHARS ? plain.substring(0, MAX_EXTRACTED_CHARS) : plain;
+        }
+
+        // Primary extractor: Apache PDFBox 3.x
+        try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+            PDFTextStripper stripper = new PDFTextStripper();
+            stripper.setSortByPosition(true);
+            int totalPages = doc.getNumberOfPages();
+            if (totalPages > 0) {
+                stripper.setStartPage(1);
+                stripper.setEndPage(Math.min(totalPages, MAX_PDF_PAGES));
+            }
+            String pdfBoxText = stripper.getText(doc);
+            if (pdfBoxText != null && !pdfBoxText.isBlank()) {
+                return normalizeExtractedText(pdfBoxText);
+            }
+        } catch (InvalidPasswordException encrypted) {
+            throw new IllegalArgumentException("This Home Report PDF is password-protected or encrypted and cannot be analyzed automatically.");
+        } catch (IOException ioEx) {
+            log.debug("PDFBox structural parse failed (falling back to bounded stream extractor): {}", ioEx.getMessage());
+        } catch (Exception ex) {
+            log.warn("Unexpected PDFBox error (trying bounded stream fallback): {}", ex.getMessage());
+        }
+
+        // Bounded legacy FlateDecode fallback for minimal/synthetic single-stream fixtures without /Root/Catalog
+        return extractTextFromLegacyFlateStreams(pdfBytes);
+    }
+
+    private static String normalizeExtractedText(String raw) {
+        String normalized = raw
+            .replaceAll("[ \\t]+", " ")
+            .replaceAll("\\n{3,}", "\n\n")
+            .trim();
+        return normalized.length() > MAX_EXTRACTED_CHARS
+            ? normalized.substring(0, MAX_EXTRACTED_CHARS)
+            : normalized;
+    }
+
+    private static String extractTextFromLegacyFlateStreams(byte[] pdfBytes) {
         String rawIso = new String(pdfBytes, StandardCharsets.ISO_8859_1);
         StringBuilder fullText = new StringBuilder(8192);
+        int remainingInflateBudget = MAX_FALLBACK_INFLATED_BYTES;
 
         int searchFrom = 0;
-        while (searchFrom < rawIso.length()) {
+        while (searchFrom < rawIso.length() && remainingInflateBudget > 0 && fullText.length() < MAX_EXTRACTED_CHARS) {
             int streamKeyword = rawIso.indexOf("stream", searchFrom);
             if (streamKeyword < 0) break;
 
-            // Ensure "stream" is not the suffix of "endstream"
             if (streamKeyword >= 3 && rawIso.startsWith("end", streamKeyword - 3)) {
                 searchFrom = streamKeyword + 6;
                 continue;
@@ -174,7 +424,6 @@ public class HomeReportAnalyzerService {
             if (dataStart < rawIso.length() && rawIso.charAt(dataStart) == '\r') dataStart++;
             if (dataStart < rawIso.length() && rawIso.charAt(dataStart) == '\n') dataStart++;
             else if (dataStart == streamKeyword + 6) {
-                // Not followed by EOL -> not a valid PDF stream operator
                 searchFrom = streamKeyword + 6;
                 continue;
             }
@@ -195,8 +444,9 @@ public class HomeReportAnalyzerService {
 
             if (!isImageOrFont && dataEnd > dataStart) {
                 byte[] streamSlice = Arrays.copyOfRange(pdfBytes, dataStart, dataEnd);
-                byte[] decodedBytes = isFlate ? tryInflate(streamSlice) : streamSlice;
+                byte[] decodedBytes = isFlate ? tryInflate(streamSlice, remainingInflateBudget) : streamSlice;
                 if (decodedBytes != null && decodedBytes.length > 0) {
+                    remainingInflateBudget = Math.max(0, remainingInflateBudget - decodedBytes.length);
                     String content = new String(decodedBytes, StandardCharsets.ISO_8859_1);
                     if (content.contains("Tj") || content.contains("TJ") || content.contains("BT")) {
                         String decodedText = parsePdfContentStreamText(content);
@@ -210,21 +460,23 @@ public class HomeReportAnalyzerService {
             searchFrom = endStreamIdx + 9;
         }
 
-        return fullText.toString()
-            .replaceAll("[ \\t]+", " ")
-            .replaceAll("\\n{3,}", "\n\n")
-            .trim();
+        return normalizeExtractedText(fullText.toString());
     }
 
-    private static byte[] tryInflate(byte[] compressed) {
+    private static byte[] tryInflate(byte[] compressed, int maxOutputBytes) {
+        if (maxOutputBytes <= 0 || compressed == null || compressed.length == 0) {
+            return null;
+        }
+        int cap = Math.min(maxOutputBytes, MAX_FALLBACK_INFLATED_BYTES);
         for (boolean nowrap : new boolean[]{false, true}) {
             Inflater inflater = new Inflater(nowrap);
-            try (ByteArrayOutputStream bos = new ByteArrayOutputStream(compressed.length * 3)) {
+            try (ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(compressed.length * 3, cap))) {
                 inflater.setInput(compressed);
                 byte[] buf = new byte[4096];
                 int guard = 0;
-                while (!inflater.finished() && guard++ < 5000) {
-                    int count = inflater.inflate(buf);
+                while (!inflater.finished() && guard++ < 5000 && bos.size() < cap) {
+                    int allowed = Math.min(buf.length, cap - bos.size());
+                    int count = inflater.inflate(buf, 0, allowed);
                     if (count > 0) {
                         bos.write(buf, 0, count);
                     } else if (inflater.needsInput() || inflater.needsDictionary()) {
@@ -234,7 +486,8 @@ public class HomeReportAnalyzerService {
                 if (bos.size() > 0) {
                     return bos.toByteArray();
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                log.debug("FlateDecode inflate attempt failed: {}", e.getMessage());
             } finally {
                 inflater.end();
             }
@@ -335,7 +588,6 @@ public class HomeReportAnalyzerService {
     }
 
     private static char mapPdfCharCode(int code) {
-        // WinAnsi / MacRoman common pound & euro & bullet codes in Scottish Home Reports
         return switch (code) {
             case 0xA3 -> '£';
             case 0xB2 -> '²';
@@ -423,7 +675,7 @@ public class HomeReportAnalyzerService {
                 continue;
             }
             Integer parsed = parseAmount(mv.group(1));
-            if (parsed != null && parsed >= 45_000 && parsed <= 5_000_000) {
+            if (parsed != null && parsed >= 45_000 && parsed <= 15_000_000) {
                 candidates.add(parsed);
             }
         }
@@ -440,7 +692,7 @@ public class HomeReportAnalyzerService {
                 continue;
             }
             Integer parsed = parseAmount(gv.group(1));
-            if (parsed != null && parsed >= 45_000 && parsed <= 5_000_000) {
+            if (parsed != null && parsed >= 45_000 && parsed <= 15_000_000) {
                 candidates.add(parsed);
             }
         }
@@ -479,6 +731,10 @@ public class HomeReportAnalyzerService {
     }
 
     private String extractCouncilTaxBand(String text) {
+        Matcher explicitLower = COUNCIL_TAX_EXPLICIT_LOWER_PATTERN.matcher(text);
+        if (explicitLower.find()) {
+            return explicitLower.group(1).toUpperCase(Locale.ROOT);
+        }
         Matcher m = COUNCIL_TAX_PATTERN.matcher(text);
         if (m.find()) {
             return m.group(1).toUpperCase(Locale.ROOT);
@@ -488,7 +744,16 @@ public class HomeReportAnalyzerService {
 
     private String extractEnergyBand(String text) {
         Matcher m = EPC_BAND_PATTERN.matcher(text);
-        if (m.find()) {
+        while (m.find()) {
+            int lineStart = Math.max(0, text.lastIndexOf('\n', m.start()) + 1);
+            int lineEnd = text.indexOf('\n', m.end());
+            if (lineEnd < 0) lineEnd = text.length();
+            int winStart = Math.max(lineStart, m.start() - 25);
+            int winEnd = Math.min(lineEnd, m.end() + 30);
+            String window = text.substring(winStart, winEnd);
+            if (EPC_SCALE_BOILERPLATE_PATTERN.matcher(window).find()) {
+                continue;
+            }
             return m.group(1).toUpperCase(Locale.ROOT);
         }
         return null;
@@ -500,22 +765,31 @@ public class HomeReportAnalyzerService {
         int cat1 = 0;
         int cat2 = 0;
         int cat3 = 0;
-        Set<String> warnings = new LinkedHashSet<>();
+        Set<String> countedSections = new HashSet<>();
+        Set<String> cat3Warnings = new LinkedHashSet<>();
+        Set<String> cat2Warnings = new LinkedHashSet<>();
 
-        // 1. Scan explicit "Repair category: 1/2/3" occurrences
+        // 1. Scan explicit "Repair category: 1/2/3" occurrences (excluding RICS Page 2 boilerplate legend definitions)
         Matcher explicitMatcher = EXPLICIT_REPAIR_CATEGORY_PATTERN.matcher(text);
         while (explicitMatcher.find()) {
+            if (isInsideLegendBoilerplate(text, explicitMatcher.start(), explicitMatcher.end())) {
+                continue;
+            }
             String digit = explicitMatcher.group(1);
+            int beforeStart = Math.max(0, explicitMatcher.start() - 140);
+            String beforeWindow = text.substring(beforeStart, explicitMatcher.start());
+            String section = findClosestPrecedingSection(beforeWindow);
+            if (section != null) {
+                countedSections.add(canonicalSectionKey(section));
+            }
+
             switch (digit) {
                 case "1" -> cat1++;
                 case "2" -> cat2++;
                 case "3" -> cat3++;
             }
-            if ("2".equals(digit) || "3".equals(digit)) {
-                int beforeStart = Math.max(0, explicitMatcher.start() - 140);
-                String beforeWindow = text.substring(beforeStart, explicitMatcher.start());
-                String section = findClosestPrecedingSection(beforeWindow);
 
+            if ("2".equals(digit) || "3".equals(digit)) {
                 int winEnd = Math.min(text.length(), explicitMatcher.end() + 220);
                 String afterCat = truncateRepairNote(text.substring(explicitMatcher.end(), winEnd))
                     .replaceAll("\\s+", " ")
@@ -524,41 +798,87 @@ public class HomeReportAnalyzerService {
                     afterCat = afterCat.substring(0, 137) + "...";
                 }
                 String prefix = "3".equals(digit) ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
-                String label = section != null ? (prefix + " " + section + ": " + afterCat) : (prefix + " " + afterCat);
-                if (warnings.size() < 10) {
-                    warnings.add(label.trim());
+                String label = (section != null ? (prefix + " " + section + (afterCat.isBlank() ? "" : ": " + afterCat)) : (prefix + " " + afterCat)).trim();
+                if ("3".equals(digit)) {
+                    cat3Warnings.add(label);
+                } else {
+                    cat2Warnings.add(label);
                 }
             }
         }
 
-        // 2. Scan known Scottish RICS Single Survey table rows (e.g. "Roof coverings  2  Moss and weathered ridge tiles")
+        // 2. Scan known Scottish RICS Single Survey table rows without double-counting sections counted in Pass 1
         for (String sec : SINGLE_SURVEY_SECTIONS) {
             Pattern rowPat = Pattern.compile(
                 Pattern.quote(sec) + "\\s+(?:repair\\s+category\\s*[:\\-]?\\s*)?([123])\\b([^\\n]{0,180})",
                 Pattern.CASE_INSENSITIVE
             );
             Matcher rm = rowPat.matcher(text);
-            if (rm.find()) {
+            if (rm.find() && !isInsideLegendBoilerplate(text, rm.start(), rm.end())) {
+                String secKey = canonicalSectionKey(sec);
                 String digit = rm.group(1);
                 String note = rm.group(2) != null ? rm.group(2).replaceAll("\\s+", " ").trim() : "";
-                if (cat1 + cat2 + cat3 == 0 || !text.toLowerCase(Locale.ROOT).contains("repair category")) {
+
+                if (!countedSections.contains(secKey)) {
+                    countedSections.add(secKey);
                     switch (digit) {
                         case "1" -> cat1++;
                         case "2" -> cat2++;
                         case "3" -> cat3++;
                     }
                 }
-                if (("2".equals(digit) || "3".equals(digit)) && warnings.size() < 10) {
-                    String prefix = "3".equals(digit) ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
-                    boolean alreadyCovered = warnings.stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).contains(sec.toLowerCase(Locale.ROOT)));
+
+                if ("2".equals(digit) || "3".equals(digit)) {
+                    boolean alreadyCovered = cat3Warnings.stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).contains(secKey))
+                        || cat2Warnings.stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).contains(secKey));
                     if (!alreadyCovered) {
-                        warnings.add(prefix + " " + sec + (note.isBlank() ? "" : ": " + note));
+                        String prefix = "3".equals(digit) ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
+                        String label = (prefix + " " + sec + (note.isBlank() ? "" : ": " + note)).trim();
+                        if ("3".equals(digit)) {
+                            cat3Warnings.add(label);
+                        } else {
+                            cat2Warnings.add(label);
+                        }
                     }
                 }
             }
         }
 
-        return new SurveyCategoryResult(cat1, cat2, cat3, new ArrayList<>(warnings));
+        // Prioritize ALL [Cat 3 Urgent] warnings first ahead of display cap
+        List<String> orderedWarnings = new ArrayList<>(cat3Warnings);
+        for (String w : cat2Warnings) {
+            if (orderedWarnings.size() >= MAX_WARNINGS_DISPLAY) {
+                break;
+            }
+            orderedWarnings.add(w);
+        }
+
+        return new SurveyCategoryResult(cat1, cat2, cat3, orderedWarnings);
+    }
+
+    private static boolean isInsideLegendBoilerplate(String text, int matchStart, int matchEnd) {
+        int lineStart = Math.max(0, text.lastIndexOf('\n', matchStart) + 1);
+        int lineEnd = text.indexOf('\n', matchEnd);
+        if (lineEnd < 0) {
+            lineEnd = text.length();
+        } else {
+            // Peek at most one immediately wrapped continuation line (not across blank lines)
+            int nextNl = text.indexOf('\n', lineEnd + 1);
+            int wrappedEnd = nextNl >= 0 ? nextNl : text.length();
+            if (wrappedEnd - lineEnd > 1 && text.charAt(lineEnd + 1) != '\n' && wrappedEnd - lineStart <= 240) {
+                lineEnd = wrappedEnd;
+            }
+        }
+        String sameLineBefore = text.substring(lineStart, matchStart);
+        if (findClosestPrecedingSection(sameLineBefore) != null) {
+            return false;
+        }
+        String window = text.substring(lineStart, Math.min(lineEnd, matchEnd + 200));
+        return LEGEND_BOILERPLATE_PATTERN.matcher(window).find();
+    }
+
+    private static String canonicalSectionKey(String section) {
+        return section == null ? "" : section.toLowerCase(Locale.ROOT).trim();
     }
 
     private static String findClosestPrecedingSection(String beforeWindow) {
@@ -615,7 +935,7 @@ public class HomeReportAnalyzerService {
             SurveyCategoryResult cat) {
         List<String> parts = new ArrayList<>();
         if (hrValuation != null) {
-            parts.add("Home Report Market Valuation: £" + String.format("%,d", hrValuation));
+            parts.add("Home Report Market Valuation: £" + String.format(Locale.ROOT, "%,d", hrValuation));
         }
         if (floorAreaSqm != null) {
             parts.add("Internal Floor Area: " + floorAreaSqm + " m²");
@@ -638,6 +958,36 @@ public class HomeReportAnalyzerService {
             : String.join(" • ", parts) + ".";
     }
 
+    public static String buildTargetedLlmExtract(String rawText, int maxChars) {
+        if (rawText == null) return "";
+        if (rawText.length() <= maxChars) {
+            return rawText;
+        }
+        StringBuilder sb = new StringBuilder(maxChars);
+        int headLen = Math.min(4_000, maxChars / 3);
+        sb.append(rawText, 0, headLen);
+
+        int coveredUntil = headLen;
+        Matcher anchor = TARGETED_SECTION_ANCHOR_PATTERN.matcher(rawText);
+        while (anchor.find() && sb.length() < maxChars - 2_000) {
+            int s = Math.max(coveredUntil, anchor.start() - 180);
+            int e = Math.min(rawText.length(), anchor.end() + 420);
+            if (e <= s) continue;
+            if (sb.length() + (e - s) + 6 > maxChars - 2_000) {
+                break;
+            }
+            sb.append("\n...\n").append(rawText, s, e);
+            coveredUntil = e;
+        }
+
+        int tailBudget = maxChars - sb.length() - 6;
+        if (tailBudget > 200 && rawText.length() > coveredUntil) {
+            int tailStart = Math.max(coveredUntil, rawText.length() - tailBudget);
+            sb.append("\n...\n").append(rawText, tailStart, rawText.length());
+        }
+        return sb.length() > maxChars ? sb.substring(0, maxChars) : sb.toString();
+    }
+
     private HomeReportAnalysis tryEnrichWithOllama(
             String rawText,
             Integer regexHrVal,
@@ -645,7 +995,7 @@ public class HomeReportAnalyzerService {
             String regexTaxBand,
             String regexEpc,
             SurveyCategoryResult catResult) {
-        String truncated = rawText.length() > 14_000 ? rawText.substring(0, 14_000) : rawText;
+        String targetedExtract = buildTargetedLlmExtract(rawText, 14_000);
         String prompt = """
             You are an expert Scottish property solicitor & surveyor assistant reviewing a Scottish Home Report (Single Survey & Energy Report).
             Extract accurate figures into strict JSON:
@@ -661,27 +1011,35 @@ public class HomeReportAnalyzerService {
             }
 
             HOME REPORT TEXT:
-            """ + truncated;
+            """ + targetedExtract;
 
+        int numCtx = ollamaClient.getDefaultNumCtx();
         Map<String, Object> req = Map.of(
             "model", rankingModel,
             "messages", List.of(Map.of("role", "user", "content", prompt)),
             "format", "json",
             "stream", false,
-            "options", Map.of("temperature", 0.1, "num_predict", 600, "num_ctx", 4096)
+            "options", ollamaClient.buildChatOptions(0.1, 600, numCtx)
         );
 
         JsonNode resp = ollamaClient.postChatJson(req);
+        if (resp == null || resp.isMissingNode()) {
+            return null;
+        }
         String content = resp.path("message").path("content").asString("");
         if (content.isBlank()) return null;
 
         JsonNode parsed = objectMapper.readTree(content);
-        Integer llmVal = parsed.hasNonNull("homeReportValuationGbp") ? parsed.get("homeReportValuationGbp").asInt() : null;
-        Double llmSqm = parsed.hasNonNull("floorAreaSqm") ? parsed.get("floorAreaSqm").asDouble() : null;
-        String llmTax = parsed.hasNonNull("councilTaxBand") ? parsed.get("councilTaxBand").asString("") : null;
-        String llmEpc = parsed.hasNonNull("energyBand") ? parsed.get("energyBand").asString("") : null;
-        int llmCat2 = parsed.path("category2Count").asInt(catResult.cat2());
-        int llmCat3 = parsed.path("category3Count").asInt(catResult.cat3());
+        if (parsed == null || !parsed.isObject()) return null;
+
+        Integer llmVal = safeJsonInt(parsed.path("homeReportValuationGbp"));
+        Double llmSqm = safeJsonDouble(parsed.path("floorAreaSqm"));
+        String llmTax = normalizeValidatedBand(parsed.path("councilTaxBand").asString(""), "[A-H]");
+        String llmEpc = normalizeValidatedBand(parsed.path("energyBand").asString(""), "[A-G]");
+        Integer parsedCat2 = safeJsonInt(parsed.path("category2Count"));
+        Integer parsedCat3 = safeJsonInt(parsed.path("category3Count"));
+        int llmCat2 = parsedCat2 != null && parsedCat2 >= 0 ? parsedCat2 : catResult.cat2();
+        int llmCat3 = parsedCat3 != null && parsedCat3 >= 0 ? parsedCat3 : catResult.cat3();
         String llmSummary = parsed.path("summary").asString("");
 
         List<String> mergedWarnings = new ArrayList<>(catResult.warnings());
@@ -693,10 +1051,10 @@ public class HomeReportAnalyzerService {
             }
         }
 
-        Integer finalVal = regexHrVal != null ? regexHrVal : (llmVal != null && llmVal >= 40_000 ? llmVal : null);
-        Double finalSqm = regexSqm != null ? regexSqm : (llmSqm != null && llmSqm >= 25.0 ? llmSqm : null);
-        String finalTax = regexTaxBand != null ? regexTaxBand : (llmTax != null && !llmTax.isBlank() ? llmTax : null);
-        String finalEpc = regexEpc != null ? regexEpc : (llmEpc != null && !llmEpc.isBlank() ? llmEpc : null);
+        Integer finalVal = regexHrVal != null ? regexHrVal : (llmVal != null && llmVal >= 40_000 && llmVal <= 15_000_000 ? llmVal : null);
+        Double finalSqm = regexSqm != null ? regexSqm : (llmSqm != null && llmSqm >= 25.0 && llmSqm <= 1_500.0 ? llmSqm : null);
+        String finalTax = regexTaxBand != null ? regexTaxBand : llmTax;
+        String finalEpc = regexEpc != null ? regexEpc : llmEpc;
 
         return new HomeReportAnalysis(
             finalVal,
@@ -710,6 +1068,39 @@ public class HomeReportAnalyzerService {
             !llmSummary.isBlank() ? llmSummary : buildDeterministicSummary(finalVal, finalSqm, finalTax, finalEpc, catResult),
             true
         );
+    }
+
+    private static String normalizeValidatedBand(String raw, String regex) {
+        if (raw == null || raw.isBlank()) return null;
+        String norm = raw.trim().toUpperCase(Locale.ROOT);
+        if (norm.startsWith("BAND ")) {
+            norm = norm.substring(5).trim();
+        }
+        return norm.matches(regex) ? norm : null;
+    }
+
+    private static Integer safeJsonInt(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
+        if (node.isNumber()) return node.asInt();
+        String raw = node.asString("").replace(",", "").replace("£", "").trim();
+        if (raw.isEmpty()) return null;
+        try {
+            return (int) Math.round(Double.parseDouble(raw));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Double safeJsonDouble(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
+        if (node.isNumber()) return node.asDouble();
+        String raw = node.asString("").replace(",", "").trim();
+        if (raw.isEmpty()) return null;
+        try {
+            return Double.parseDouble(raw);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static Integer parseAmount(String raw) {

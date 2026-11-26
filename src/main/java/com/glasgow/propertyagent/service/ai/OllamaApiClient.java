@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.ai;
 
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -7,18 +8,36 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * REF-02 / SIMP-03: Shared, Virtual-Thread-friendly Ollama HTTP & Process Client.
@@ -30,52 +49,160 @@ import java.util.concurrent.atomic.AtomicLong;
 public class OllamaApiClient {
 
     private static final Logger log = LoggerFactory.getLogger(OllamaApiClient.class);
+    private static final long MODEL_CACHE_TTL_MS = 5_000L;
+
+    private record CachedModels(List<String> models, long fetchedAtMs) {}
 
     private final ObjectMapper objectMapper;
     private final String ollamaBaseUrl;
+    private final int timeoutSeconds;
+    private final int defaultNumCtx;
+    private final int embeddingNumGpu;
+    private final int modelNumGpu;
     private final AtomicLong lastOllamaAutoStartEpochMs = new AtomicLong(0);
+    private final AtomicReference<CachedModels> installedModelsCache = new AtomicReference<>();
+
+    private volatile HttpClient httpClient;
+    private volatile ExecutorService httpExecutor;
     private volatile RestClient restClient;
+    private volatile RestClient metadataRestClient;
+
+    public OllamaApiClient(ObjectMapper objectMapper, String ollamaBaseUrl) {
+        this(objectMapper, ollamaBaseUrl, 90, 8192, 0, 99);
+    }
+
+    public OllamaApiClient(ObjectMapper objectMapper, String ollamaBaseUrl, int timeoutSeconds, int defaultNumCtx) {
+        this(objectMapper, ollamaBaseUrl, timeoutSeconds, defaultNumCtx, 0, 99);
+    }
+
+    public OllamaApiClient(
+            ObjectMapper objectMapper,
+            String ollamaBaseUrl,
+            int timeoutSeconds,
+            int defaultNumCtx,
+            int embeddingNumGpu) {
+        this(objectMapper, ollamaBaseUrl, timeoutSeconds, defaultNumCtx, embeddingNumGpu, 99);
+    }
 
     @Autowired
     public OllamaApiClient(
             ObjectMapper objectMapper,
-            @Value("${property-agent.ollama.base-url:http://127.0.0.1:11434}") String ollamaBaseUrl) {
+            @Value("${property-agent.ollama.base-url:http://127.0.0.1:11434}") String ollamaBaseUrl,
+            @Value("${property-agent.ollama.timeout-seconds:90}") int timeoutSeconds,
+            @Value("${property-agent.ollama.chat-num-ctx:8192}") int defaultNumCtx,
+            @Value("${property-agent.ollama.embedding-num-gpu:0}") int embeddingNumGpu,
+            @Value("${property-agent.ollama.model-num-gpu:99}") int modelNumGpu) {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.ollamaBaseUrl = (ollamaBaseUrl == null || ollamaBaseUrl.isBlank())
             ? "http://127.0.0.1:11434"
             : ollamaBaseUrl;
+        this.timeoutSeconds = Math.max(30, timeoutSeconds);
+        this.defaultNumCtx = Math.max(2048, defaultNumCtx);
+        this.embeddingNumGpu = Math.max(-1, embeddingNumGpu);
+        this.modelNumGpu = Math.max(-1, modelNumGpu);
     }
 
     public String getBaseUrl() {
         return ollamaBaseUrl;
     }
 
-    private RestClient getRestClient() {
-        RestClient client = this.restClient;
-        if (client == null) {
+    public int getDefaultNumCtx() {
+        return defaultNumCtx;
+    }
+
+    public int getTimeoutSeconds() {
+        return timeoutSeconds;
+    }
+
+    public int getEmbeddingNumGpu() {
+        return embeddingNumGpu;
+    }
+
+    public int getModelNumGpu() {
+        return modelNumGpu;
+    }
+
+    public Map<String, Object> buildChatOptions(Double temperature, int numPredict, int numCtx) {
+        Map<String, Object> opts = new LinkedHashMap<>();
+        if (temperature != null) {
+            opts.put("temperature", temperature);
+        }
+        opts.put("num_predict", numPredict);
+        opts.put("num_ctx", numCtx);
+        if (modelNumGpu >= 0) {
+            opts.put("num_gpu", modelNumGpu);
+        }
+        return opts;
+    }
+
+    private void ensureClientsInitialized() {
+        if (this.restClient == null || this.metadataRestClient == null) {
             synchronized (this) {
-                client = this.restClient;
-                if (client == null) {
-                    HttpClient jdkClient = HttpClient.newBuilder()
+                if (this.httpExecutor == null) {
+                    this.httpExecutor = Executors.newVirtualThreadPerTaskExecutor();
+                }
+                if (this.httpClient == null) {
+                    this.httpClient = HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(5))
-                        .executor(Executors.newVirtualThreadPerTaskExecutor())
+                        .executor(this.httpExecutor)
                         .build();
-                    JdkClientHttpRequestFactory reqFactory = new JdkClientHttpRequestFactory(jdkClient);
-                    reqFactory.setReadTimeout(Duration.ofSeconds(180));
-                    client = RestClient.builder()
+                }
+                if (this.restClient == null) {
+                    JdkClientHttpRequestFactory reqFactory = new JdkClientHttpRequestFactory(this.httpClient);
+                    reqFactory.setReadTimeout(Duration.ofSeconds(timeoutSeconds));
+                    this.restClient = RestClient.builder()
                         .baseUrl(ollamaBaseUrl)
                         .requestFactory(reqFactory)
                         .build();
-                    this.restClient = client;
+                }
+                if (this.metadataRestClient == null) {
+                    JdkClientHttpRequestFactory shortFactory = new JdkClientHttpRequestFactory(this.httpClient);
+                    shortFactory.setReadTimeout(Duration.ofSeconds(5));
+                    this.metadataRestClient = RestClient.builder()
+                        .baseUrl(ollamaBaseUrl)
+                        .requestFactory(shortFactory)
+                        .build();
                 }
             }
         }
-        return client;
+    }
+
+    private RestClient getRestClient() {
+        ensureClientsInitialized();
+        return this.restClient;
+    }
+
+    private RestClient getMetadataRestClient() {
+        ensureClientsInitialized();
+        return this.metadataRestClient;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Ollama HTTP client close notice: {}", e.getMessage());
+            }
+        }
+        if (httpExecutor != null) {
+            httpExecutor.shutdownNow();
+        }
+    }
+
+    public void invalidateModelCache() {
+        installedModelsCache.set(null);
     }
 
     public List<String> fetchInstalledModels() {
+        long now = System.currentTimeMillis();
+        CachedModels cached = installedModelsCache.get();
+        if (cached != null && (now - cached.fetchedAtMs()) < MODEL_CACHE_TTL_MS) {
+            return cached.models();
+        }
         try {
-            String raw = getRestClient().get()
+            String raw = getMetadataRestClient().get()
                 .uri("/api/tags")
                 .retrieve()
                 .body(String.class);
@@ -89,9 +216,33 @@ public class OllamaApiClient {
                     if (!name.isBlank()) names.add(name);
                 }
             }
-            return names;
+            List<String> immutable = List.copyOf(names);
+            installedModelsCache.set(new CachedModels(immutable, System.currentTimeMillis()));
+            return immutable;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    public List<String> fetchRunningModels() {
+        try {
+            String raw = getMetadataRestClient().get()
+                .uri("/api/ps")
+                .retrieve()
+                .body(String.class);
+            if (raw == null || raw.isBlank()) return List.of();
+            JsonNode root = objectMapper.readTree(raw);
+            List<String> names = new ArrayList<>();
+            JsonNode arr = root.path("models");
+            if (arr.isArray()) {
+                for (JsonNode m : arr) {
+                    String name = m.path("name").asString("");
+                    if (!name.isBlank()) names.add(name);
+                }
+            }
+            return names;
+        } catch (Exception e) {
+            return List.of();
         }
     }
 
@@ -99,38 +250,172 @@ public class OllamaApiClient {
         if (modelPrefix == null || modelPrefix.isBlank()) return false;
         List<String> models = fetchInstalledModels();
         if (models == null) return false;
-        String lower = modelPrefix.toLowerCase();
-        return models.stream().anyMatch(m -> m.toLowerCase().contains(lower));
+        String lower = modelPrefix.toLowerCase(Locale.ROOT);
+        return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).contains(lower));
     }
 
     public String postChatRaw(Map<String, Object> requestBody) {
-        return getRestClient().post()
+        return withTransientRetry(() -> getRestClient().post()
             .uri("/api/chat")
             .contentType(MediaType.APPLICATION_JSON)
             .body(requestBody)
             .retrieve()
-            .body(String.class);
+            .body(String.class));
+    }
+
+    @FunctionalInterface
+    public interface StreamTokenConsumer {
+        void onChunk(String contentDelta, String thinkingDelta);
+    }
+
+    public boolean isStreamingSupported() {
+        return getClass() == OllamaApiClient.class || getClass().getName().contains("$$SpringCGLIB");
     }
 
     public JsonNode postChatJson(Map<String, Object> requestBody) {
         String raw = postChatRaw(requestBody);
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalStateException("Ollama /api/chat returned an empty response body.");
+        }
         return objectMapper.readTree(raw);
+    }
+
+    /**
+     * P3-05: Executes Ollama {@code /api/chat} with {@code "stream": true} over persistent JDK HttpClient,
+     * emitting incremental NDJSON deltas to {@code consumer} and returning an aggregated Ollama-shaped payload.
+     */
+    public JsonNode postChatStream(
+            Map<String, Object> requestBody,
+            StreamTokenConsumer consumer,
+            BooleanSupplier cancelledCheck) {
+        ensureClientsInitialized();
+        Map<String, Object> streamingBody = new LinkedHashMap<>(requestBody != null ? requestBody : Map.of());
+        streamingBody.put("stream", true);
+        try {
+            String jsonBody = objectMapper.writeValueAsString(streamingBody);
+            HttpRequest req = HttpRequest.newBuilder(URI.create(ollamaBaseUrl + "/api/chat"))
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                .build();
+            HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream bodyStream = resp.body()) {
+                if (resp.statusCode() >= 400) {
+                    byte[] errBytes = bodyStream != null ? bodyStream.readNBytes(2048) : new byte[0];
+                    String errText = new String(errBytes, StandardCharsets.UTF_8).trim();
+                    throw new IllegalStateException("Ollama /api/chat stream failed (HTTP " + resp.statusCode() + "): " + errText);
+                }
+                return aggregateNdjsonStream(bodyStream, consumer, cancelledCheck);
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ollama chat stream interrupted", ie);
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception e) {
+            throw new IllegalStateException("Ollama chat stream failed: " + e.getMessage(), e);
+        }
+    }
+
+    public JsonNode aggregateNdjsonStream(
+            InputStream in,
+            StreamTokenConsumer consumer,
+            BooleanSupplier cancelledCheck) throws IOException {
+        StringBuilder fullContent = new StringBuilder();
+        StringBuilder fullThinking = new StringBuilder();
+        ArrayNode mergedToolCalls = objectMapper.createArrayNode();
+        String doneReason = "";
+        int promptTokens = -1;
+        int evalTokens = -1;
+
+        if (in != null) {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (cancelledCheck != null && cancelledCheck.getAsBoolean()) {
+                        break;
+                    }
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    if (trimmed.startsWith("data:")) {
+                        trimmed = trimmed.substring(5).trim();
+                        if (trimmed.isEmpty() || "[DONE]".equals(trimmed)) continue;
+                    }
+                    JsonNode chunk = objectMapper.readTree(trimmed);
+                    JsonNode msg = chunk.path("message");
+                    String contentDelta = msg.path("content").isString() ? msg.path("content").asString("") : "";
+                    String thinkingDelta = msg.path("thinking").isString()
+                        ? msg.path("thinking").asString("")
+                        : (msg.path("reasoning_content").isString() ? msg.path("reasoning_content").asString("") : "");
+
+                    if (!contentDelta.isEmpty()) {
+                        fullContent.append(contentDelta);
+                    }
+                    if (!thinkingDelta.isEmpty()) {
+                        fullThinking.append(thinkingDelta);
+                    }
+                    if (consumer != null && (!contentDelta.isEmpty() || !thinkingDelta.isEmpty())) {
+                        consumer.onChunk(contentDelta, thinkingDelta);
+                    }
+
+                    JsonNode chunkTools = msg.path("tool_calls");
+                    if (chunkTools.isArray()) {
+                        for (JsonNode tc : chunkTools) {
+                            mergedToolCalls.add(tc);
+                        }
+                    }
+                    if (chunk.has("prompt_eval_count") && chunk.path("prompt_eval_count").isNumber()) {
+                        promptTokens = chunk.path("prompt_eval_count").asInt(-1);
+                    }
+                    if (chunk.has("eval_count") && chunk.path("eval_count").isNumber()) {
+                        evalTokens = chunk.path("eval_count").asInt(-1);
+                    }
+                    if (chunk.has("done_reason") && chunk.path("done_reason").isString()) {
+                        doneReason = chunk.path("done_reason").asString("");
+                    }
+                    if (chunk.path("done").asBoolean(false)) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        ObjectNode result = objectMapper.createObjectNode();
+        ObjectNode msgNode = result.putObject("message");
+        msgNode.put("role", "assistant");
+        msgNode.put("content", fullContent.toString());
+        msgNode.put("thinking", fullThinking.toString());
+        if (!mergedToolCalls.isEmpty()) {
+            msgNode.set("tool_calls", mergedToolCalls);
+        }
+        result.put("done", true);
+        result.put("done_reason", doneReason);
+        result.put("prompt_eval_count", promptTokens);
+        result.put("eval_count", evalTokens);
+        return result;
+    }
+
+    public Map<String, Object> buildEmbedRequest(String embeddingModel, List<String> sanitizedInputs) {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("model", embeddingModel);
+        req.put("input", sanitizedInputs);
+        req.put("keep_alive", "30m");
+        if (embeddingNumGpu >= 0) {
+            req.put("options", Map.of("num_gpu", embeddingNumGpu));
+        }
+        return req;
     }
 
     public List<float[]> embedBatch(String embeddingModel, List<String> sanitizedInputs) {
         if (sanitizedInputs == null || sanitizedInputs.isEmpty()) return List.of();
         try {
-            Map<String, Object> req = Map.of(
-                "model", embeddingModel,
-                "input", sanitizedInputs,
-                "keep_alive", "30m"
-            );
-            String responseBody = getRestClient().post()
+            Map<String, Object> req = buildEmbedRequest(embeddingModel, sanitizedInputs);
+            String responseBody = withTransientRetry(() -> getRestClient().post()
                 .uri("/api/embed")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(req)
                 .retrieve()
-                .body(String.class);
+                .body(String.class));
 
             if (responseBody == null || responseBody.isBlank()) return List.of();
             JsonNode root = objectMapper.readTree(responseBody);
@@ -154,11 +439,40 @@ public class OllamaApiClient {
         }
     }
 
+    private <T> T withTransientRetry(Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (RuntimeException firstEx) {
+            if (!isRetryable(firstEx) || Thread.currentThread().isInterrupted()) {
+                throw firstEx;
+            }
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw firstEx;
+            }
+            return call.get();
+        }
+    }
+
+    private static boolean isRetryable(RuntimeException ex) {
+        if (ex instanceof ResourceAccessException) {
+            return true;
+        }
+        if (ex instanceof HttpStatusCodeException statusEx) {
+            int code = statusEx.getStatusCode().value();
+            return code == 502 || code == 503 || code == 504;
+        }
+        return false;
+    }
+
     public void warmupModel(String model) {
         warmupModel(model, false);
     }
 
     public void warmupModel(String model, boolean warmVisionProjector) {
+        if (model == null || model.isBlank()) return;
         if (warmVisionProjector) {
             try {
                 java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(8, 8, java.awt.image.BufferedImage.TYPE_INT_RGB);
@@ -171,7 +485,7 @@ public class OllamaApiClient {
                     "stream", false,
                     "think", false,
                     "keep_alive", "30m",
-                    "options", Map.of("num_predict", 1, "num_ctx", 4096)
+                    "options", buildChatOptions(null, 1, defaultNumCtx)
                 );
                 postChatRaw(visionWarmReq);
                 return;
@@ -185,7 +499,7 @@ public class OllamaApiClient {
             "stream", false,
             "think", false,
             "keep_alive", "30m",
-            "options", Map.of("num_predict", 1, "num_ctx", 4096)
+            "options", buildChatOptions(null, 1, defaultNumCtx)
         );
         postChatRaw(req);
     }
@@ -198,11 +512,22 @@ public class OllamaApiClient {
                 "messages", List.of(),
                 "keep_alive", 0
             );
-            postChatRaw(req);
-        } catch (Exception ignored) {}
+            getMetadataRestClient().post()
+                .uri("/api/chat")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(req)
+                .retrieve()
+                .body(String.class);
+        } catch (Exception e) {
+            log.debug("Non-fatal Ollama unload notice: {}", e.getMessage());
+        }
     }
 
     public void tryAutoStartLocalOllama() {
+        if (!isLocalOllamaEndpoint()) {
+            log.debug("Skipping local Ollama auto-start because configured base URL '{}' is non-local.", ollamaBaseUrl);
+            return;
+        }
         long now = System.currentTimeMillis();
         // N16: Rate limit auto-start to at most once per 60 seconds
         long prev = lastOllamaAutoStartEpochMs.get();
@@ -213,17 +538,58 @@ public class OllamaApiClient {
             return;
         }
         try {
-            File localExe = new File(System.getProperty("user.home"), "AppData\\Local\\Programs\\Ollama\\ollama.exe");
-            if (localExe.exists()) {
-                log.info("Found local Ollama executable at {}; starting 'ollama serve' in background...", localExe.getAbsolutePath());
-                new ProcessBuilder(localExe.getAbsolutePath(), "serve")
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-                Thread.sleep(2000);
+            String ollamaCommand = resolveOllamaExecutable();
+            if (ollamaCommand == null) {
+                return;
             }
+            log.info("Found local Ollama executable at '{}'; starting 'ollama serve' in background...", ollamaCommand);
+            new ProcessBuilder(ollamaCommand, "serve")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
+            invalidateModelCache();
+            Thread.sleep(2000);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            log.debug("Interrupted while waiting for local Ollama startup.");
         } catch (Exception e) {
             log.warn("Could not auto-start local Ollama daemon: {}", e.getMessage());
         }
+    }
+
+    private boolean isLocalOllamaEndpoint() {
+        try {
+            String host = URI.create(ollamaBaseUrl).getHost();
+            if (host == null) return false;
+            String normalized = host.trim().toLowerCase(Locale.ROOT);
+            return "localhost".equals(normalized)
+                || "127.0.0.1".equals(normalized)
+                || "::1".equals(normalized)
+                || "[::1]".equals(normalized);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String resolveOllamaExecutable() {
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            for (String dir : pathEnv.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (dir == null || dir.isBlank()) continue;
+                File winExe = new File(dir.trim(), "ollama.exe");
+                if (winExe.isFile() && winExe.canExecute()) {
+                    return winExe.getAbsolutePath();
+                }
+                File unixBin = new File(dir.trim(), "ollama");
+                if (unixBin.isFile() && unixBin.canExecute()) {
+                    return unixBin.getAbsolutePath();
+                }
+            }
+        }
+        File localExe = new File(System.getProperty("user.home", ""), "AppData\\Local\\Programs\\Ollama\\ollama.exe");
+        if (localExe.isFile()) {
+            return localExe.getAbsolutePath();
+        }
+        return null;
     }
 }

@@ -23,40 +23,45 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
 /**
- * IMP-02: Persistent warm Headless Chrome service via Chrome DevTools Protocol (CDP)
- * with automatic fallback to fast image-disabled --dump-dom execution.
- *
- * Eliminates the 2.5s-4.5s cold OS process & V8 startup penalty per Rightmove page
- * and skips unnecessary image rendering while extracting embedded JSON payloads.
+ * IMP-02 / B4-06: Persistent warm Headless Chrome service via Chrome DevTools Protocol (CDP)
+ * with ReadWriteLock coordination, CSWSH-safe loopback websocket handling, bounded --dump-dom stdout,
+ * and reliable Windows profile cleanup after process exit.
  */
 @Service
 public class HeadlessChromeService {
 
     private static final Logger log = LoggerFactory.getLogger(HeadlessChromeService.class);
+    private static final int MAX_DUMP_DOM_BYTES = 15 * 1024 * 1024;
 
     private final ObjectMapper objectMapper;
 
-    @Value("${property.agent.chrome-path:}")
+    @Value("${property-agent.chrome.path:${property.agent.chrome-path:}}")
     private String configuredChromePath;
 
     @Value("${property-agent.chrome.persistent-cdp:true}")
     private boolean persistentCdpEnabled = true;
 
+    @Value("${property-agent.chrome.user-agent:}")
+    private String chromeUserAgentOverride = "";
+
     private String resolvedChromePath;
     private boolean chromeAvailable;
 
-    private final Object cdpLock = new Object();
+    private final ReentrantReadWriteLock cdpRwLock = new ReentrantReadWriteLock();
     private volatile Process warmChromeProcess;
     private volatile int warmDebugPort = -1;
     private volatile Path warmProfileDir;
@@ -80,6 +85,13 @@ public class HeadlessChromeService {
     @PreDestroy
     public void shutdown() {
         stopWarmChrome();
+        if (cdpHttpClient != null) {
+            try {
+                cdpHttpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing Chrome CDP HttpClient: {}", e.getMessage());
+            }
+        }
     }
 
     public boolean isChromeAvailable() {
@@ -90,9 +102,43 @@ public class HeadlessChromeService {
         return resolvedChromePath;
     }
 
+    public List<String> buildWarmChromeLaunchCommand(int debugPort, Path profileDir) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(resolvedChromePath != null ? resolvedChromePath : "chrome");
+        cmd.add("--headless=new");
+        cmd.add("--remote-debugging-port=" + debugPort);
+        cmd.add("--remote-debugging-address=127.0.0.1");
+        cmd.add("--user-data-dir=" + profileDir.toAbsolutePath());
+        if (chromeUserAgentOverride != null && !chromeUserAgentOverride.isBlank()) {
+            cmd.add("--user-agent=" + chromeUserAgentOverride.trim());
+        }
+        cmd.add("--blink-settings=imagesEnabled=false");
+        cmd.add("--disable-gpu");
+        if (shouldUseNoSandbox()) {
+            cmd.add("--no-sandbox");
+            cmd.add("--disable-dev-shm-usage");
+        }
+        cmd.add("--disable-extensions");
+        cmd.add("--disable-background-networking");
+        cmd.add("--disable-sync");
+        cmd.add("--no-first-run");
+        cmd.add("--mute-audio");
+        cmd.add("--window-size=1920,1080");
+        cmd.add("about:blank");
+        return cmd;
+    }
+
+    private static boolean shouldUseNoSandbox() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win") || os.contains("mac")) {
+            return false;
+        }
+        return Files.exists(Path.of("/.dockerenv")) || "root".equals(System.getProperty("user.name"));
+    }
+
     /**
-     * Fetches and renders the given URL using the warm CDP Chrome instance (opening and closing
-     * a lightweight tab in ~350-700ms), seamlessly falling back to --dump-dom if CDP fails.
+     * Fetches and renders the given URL using the warm CDP Chrome instance,
+     * falling back to isolated --dump-dom if CDP fails.
      */
     public String fetchRenderedDom(String url, int timeoutSeconds) throws IOException, InterruptedException, TimeoutException {
         if (!chromeAvailable) {
@@ -109,7 +155,7 @@ public class HeadlessChromeService {
                 Thread.currentThread().interrupt();
                 throw ie;
             } catch (Exception cdpEx) {
-                log.debug("Warm CDP fetch fell back to --dump-dom for {}: {}", url, cdpEx.getMessage());
+                log.warn("Warm CDP fetch fell back to --dump-dom for {}: {}", url, cdpEx.getMessage());
                 if (!isWarmChromeResponsive()) {
                     stopWarmChrome();
                 }
@@ -122,99 +168,131 @@ public class HeadlessChromeService {
     private String fetchViaWarmCdp(String url, int timeoutSeconds) throws Exception {
         long startMs = System.currentTimeMillis();
         int port = ensureWarmChromeRunning();
-        HttpClient client = getCdpHttpClient();
-
-        // 1. Open a fresh isolated tab target
-        HttpRequest newTabReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/new"))
-            .timeout(Duration.ofSeconds(5))
-            .PUT(HttpRequest.BodyPublishers.noBody())
-            .build();
-        HttpResponse<String> newTabRes = client.send(newTabReq, HttpResponse.BodyHandlers.ofString());
-        if (newTabRes.statusCode() != 200) {
-            throw new IOException("CDP /json/new returned HTTP " + newTabRes.statusCode());
-        }
-
-        JsonNode tabNode = objectMapper.readTree(newTabRes.body());
-        String targetId = tabNode.path("id").asString("");
-        String wsUrl = tabNode.path("webSocketDebuggerUrl").asString("");
-        if (targetId.isBlank() || wsUrl.isBlank()) {
-            throw new IOException("CDP /json/new missing id or webSocketDebuggerUrl");
-        }
-
-        WebSocket ws = null;
+        cdpRwLock.readLock().lock();
         try {
-            CompletableFuture<Void> loadFired = new CompletableFuture<>();
-            Map<Integer, CompletableFuture<JsonNode>> pendingResponses = new ConcurrentHashMap<>();
+            if (port != this.warmDebugPort || this.warmChromeProcess == null || !this.warmChromeProcess.isAlive()) {
+                throw new IOException("Warm Chrome daemon restarted concurrently");
+            }
+            HttpClient client = getCdpHttpClient();
 
-            WebSocket.Listener listener = new WebSocket.Listener() {
-                private final StringBuilder buffer = new StringBuilder();
+            HttpRequest newTabReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/new"))
+                .timeout(Duration.ofSeconds(5))
+                .PUT(HttpRequest.BodyPublishers.noBody())
+                .build();
+            HttpResponse<String> newTabRes = client.send(newTabReq, HttpResponse.BodyHandlers.ofString());
+            if (newTabRes.statusCode() != 200) {
+                throw new IOException("CDP /json/new returned HTTP " + newTabRes.statusCode());
+            }
 
-                @Override
-                public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-                    buffer.append(data);
-                    if (last) {
-                        String jsonText = buffer.toString();
-                        buffer.setLength(0);
-                        try {
-                            JsonNode msg = objectMapper.readTree(jsonText);
-                            if (msg.has("id")) {
-                                int id = msg.get("id").asInt();
-                                CompletableFuture<JsonNode> fut = pendingResponses.remove(id);
-                                if (fut != null) fut.complete(msg);
-                            } else {
-                                String method = msg.path("method").asString("");
-                                if ("Page.loadEventFired".equals(method) || "Page.domContentEventFired".equals(method)) {
-                                    loadFired.complete(null);
+            JsonNode tabNode = objectMapper.readTree(newTabRes.body());
+            String targetId = tabNode.path("id").asString("");
+            String wsUrl = tabNode.path("webSocketDebuggerUrl").asString("");
+            if (targetId.isBlank() || wsUrl.isBlank()) {
+                throw new IOException("CDP /json/new missing id or webSocketDebuggerUrl");
+            }
+
+            WebSocket ws = null;
+            try {
+                CompletableFuture<Void> loadFired = new CompletableFuture<>();
+                Map<Integer, CompletableFuture<JsonNode>> pendingResponses = new ConcurrentHashMap<>();
+
+                WebSocket.Listener listener = new WebSocket.Listener() {
+                    private final StringBuilder buffer = new StringBuilder();
+
+                    @Override
+                    public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                        buffer.append(data);
+                        if (last) {
+                            String jsonText = buffer.toString();
+                            buffer.setLength(0);
+                            try {
+                                JsonNode msg = objectMapper.readTree(jsonText);
+                                if (msg.has("id")) {
+                                    int id = msg.get("id").asInt();
+                                    CompletableFuture<JsonNode> fut = pendingResponses.remove(id);
+                                    if (fut != null) fut.complete(msg);
+                                } else {
+                                    String method = msg.path("method").asString("");
+                                    if ("Page.loadEventFired".equals(method) || "Page.domContentEventFired".equals(method)) {
+                                        loadFired.complete(null);
+                                    }
                                 }
+                            } catch (Exception parseEx) {
+                                log.debug("CDP message parse error: {}", parseEx.getMessage());
                             }
-                        } catch (Exception ignored) {}
+                        }
+                        webSocket.request(1);
+                        return null;
                     }
-                    webSocket.request(1);
-                    return null;
+
+                    @Override
+                    public void onError(WebSocket webSocket, Throwable error) {
+                        loadFired.completeExceptionally(error);
+                        pendingResponses.forEach((k, f) -> f.completeExceptionally(error));
+                        pendingResponses.clear();
+                    }
+
+                    @Override
+                    public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+                        IOException closedEx = new IOException("CDP WebSocket closed (" + statusCode + ": " + reason + ")");
+                        loadFired.completeExceptionally(closedEx);
+                        pendingResponses.forEach((k, f) -> f.completeExceptionally(closedEx));
+                        pendingResponses.clear();
+                        return null;
+                    }
+                };
+
+                ws = client.newWebSocketBuilder()
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .buildAsync(URI.create(wsUrl), listener)
+                    .get(5, TimeUnit.SECONDS);
+
+                sendCdpCommand(ws, pendingResponses, 1, "Page.enable", Map.of(), 5);
+                JsonNode navRes = sendCdpCommand(ws, pendingResponses, 2, "Page.navigate", Map.of("url", url), Math.max(5, timeoutSeconds));
+                String navErr = navRes.path("result").path("errorText").asString("");
+                if (!navErr.isBlank()) {
+                    throw new IOException("Chrome Page.navigate error for " + url + ": " + navErr);
                 }
-            };
 
-            ws = client.newWebSocketBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .buildAsync(URI.create(wsUrl), listener)
-                .get(5, TimeUnit.SECONDS);
-
-            // Enable Page lifecycle notifications and navigate
-            sendCdpCommand(ws, pendingResponses, 1, "Page.enable", Map.of(), 5);
-            sendCdpCommand(ws, pendingResponses, 2, "Page.navigate", Map.of("url", url), Math.max(5, timeoutSeconds));
-
-            try {
-                loadFired.get(Math.max(4, timeoutSeconds - 2), TimeUnit.SECONDS);
-            } catch (TimeoutException ignored) {
-                // Even if subresources stall, inspect whatever DOM is already hydrated
-            }
-            Thread.sleep(200);
-
-            JsonNode evalRes = sendCdpCommand(
-                ws,
-                pendingResponses,
-                3,
-                "Runtime.evaluate",
-                Map.of("expression", "document.documentElement.outerHTML", "returnByValue", true),
-                10
-            );
-            String dom = evalRes.path("result").path("result").path("value").asString("");
-            long elapsedMs = System.currentTimeMillis() - startMs;
-            log.debug("Warm CDP Chrome fetched {} ({} chars) in {} ms", url, dom.length(), elapsedMs);
-            return dom;
-        } finally {
-            if (ws != null) {
                 try {
-                    ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
-                } catch (Exception ignored) {}
+                    loadFired.get(Math.max(4, timeoutSeconds - 2), TimeUnit.SECONDS);
+                } catch (TimeoutException te) {
+                    log.debug("CDP load event timeout after {}s for {} — reading hydrated DOM", timeoutSeconds, url);
+                }
+                Thread.sleep(200);
+
+                JsonNode evalRes = sendCdpCommand(
+                    ws,
+                    pendingResponses,
+                    3,
+                    "Runtime.evaluate",
+                    Map.of("expression", "document.documentElement.outerHTML", "returnByValue", true),
+                    10
+                );
+                String dom = evalRes.path("result").path("result").path("value").asString("");
+                long elapsedMs = System.currentTimeMillis() - startMs;
+                log.debug("Warm CDP Chrome fetched {} ({} chars) in {} ms", url, dom.length(), elapsedMs);
+                return dom;
+            } finally {
+                if (ws != null) {
+                    try {
+                        ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+                    } catch (Exception e) {
+                        log.debug("CDP WebSocket close note: {}", e.getMessage());
+                    }
+                }
+                try {
+                    HttpRequest closeReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/close/" + targetId))
+                        .timeout(Duration.ofSeconds(3))
+                        .GET()
+                        .build();
+                    client.send(closeReq, HttpResponse.BodyHandlers.discarding());
+                } catch (Exception e) {
+                    log.debug("CDP tab close note: {}", e.getMessage());
+                }
             }
-            try {
-                HttpRequest closeReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/close/" + targetId))
-                    .timeout(Duration.ofSeconds(3))
-                    .GET()
-                    .build();
-                client.send(closeReq, HttpResponse.BodyHandlers.discarding());
-            } catch (Exception ignored) {}
+        } finally {
+            cdpRwLock.readLock().unlock();
         }
     }
 
@@ -241,64 +319,55 @@ public class HeadlessChromeService {
         if (proc != null && proc.isAlive() && this.warmDebugPort > 0) {
             return this.warmDebugPort;
         }
-        synchronized (cdpLock) {
+        cdpRwLock.writeLock().lock();
+        try {
             if (this.warmChromeProcess != null && this.warmChromeProcess.isAlive() && this.warmDebugPort > 0) {
                 return this.warmDebugPort;
             }
-            stopWarmChrome();
+            stopWarmChromeLocked();
 
             int freePort;
             try (ServerSocket ss = new ServerSocket(0)) {
                 freePort = ss.getLocalPort();
             }
             Path profileDir = Files.createTempDirectory("glasgow-prop-chrome-cdp-");
-
-            List<String> cmd = List.of(
-                resolvedChromePath,
-                "--headless=new",
-                "--remote-debugging-port=" + freePort,
-                "--remote-debugging-address=127.0.0.1",
-                "--remote-allow-origins=*",
-                "--user-data-dir=" + profileDir.toAbsolutePath(),
-                "--blink-settings=imagesEnabled=false",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--no-first-run",
-                "--mute-audio",
-                "--window-size=1920,1080",
-                "about:blank"
-            );
+            List<String> cmd = buildWarmChromeLaunchCommand(freePort, profileDir);
 
             Process started = new ProcessBuilder(cmd).start();
             drainStreamAsync(started.getInputStream());
             drainStreamAsync(started.getErrorStream());
 
-            // Poll /json/version for up to 6 seconds until CDP HTTP listener is ready
             HttpClient client = getCdpHttpClient();
             URI versionUri = URI.create("http://127.0.0.1:" + freePort + "/json/version");
             boolean ready = false;
-            for (int attempt = 0; attempt < 24; attempt++) {
-                if (!started.isAlive()) {
-                    break;
-                }
-                try {
-                    HttpRequest req = HttpRequest.newBuilder(versionUri).timeout(Duration.ofMillis(400)).GET().build();
-                    HttpResponse<String> res = client.send(req, HttpResponse.BodyHandlers.ofString());
-                    if (res.statusCode() == 200) {
-                        ready = true;
+            try {
+                for (int attempt = 0; attempt < 24; attempt++) {
+                    if (!started.isAlive()) {
                         break;
                     }
-                } catch (Exception ignored) {
-                    Thread.sleep(250);
+                    try {
+                        HttpRequest req = HttpRequest.newBuilder(versionUri).timeout(Duration.ofMillis(400)).GET().build();
+                        HttpResponse<String> res = client.send(req, HttpResponse.BodyHandlers.ofString());
+                        if (res.statusCode() == 200) {
+                            ready = true;
+                            break;
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ie;
+                    } catch (Exception e) {
+                        Thread.sleep(250);
+                    }
                 }
+            } catch (InterruptedException ie) {
+                killProcessAndWait(started);
+                deleteDirectoryQuietly(profileDir);
+                Thread.currentThread().interrupt();
+                throw ie;
             }
 
             if (!ready) {
-                killProcessTree(started);
+                killProcessAndWait(started);
                 deleteDirectoryQuietly(profileDir);
                 throw new IOException("Timed out waiting for warm Chrome CDP port " + freePort);
             }
@@ -308,6 +377,8 @@ public class HeadlessChromeService {
             this.warmProfileDir = profileDir;
             log.info("Started warm persistent Headless Chrome CDP daemon on 127.0.0.1:{}", freePort);
             return freePort;
+        } finally {
+            cdpRwLock.writeLock().unlock();
         }
     }
 
@@ -330,25 +401,32 @@ public class HeadlessChromeService {
     }
 
     private void stopWarmChrome() {
-        synchronized (cdpLock) {
-            Process proc = this.warmChromeProcess;
-            this.warmChromeProcess = null;
-            this.warmDebugPort = -1;
-            if (proc != null) {
-                killProcessTree(proc);
-            }
-            Path dir = this.warmProfileDir;
-            this.warmProfileDir = null;
-            if (dir != null) {
-                deleteDirectoryQuietly(dir);
-            }
+        cdpRwLock.writeLock().lock();
+        try {
+            stopWarmChromeLocked();
+        } finally {
+            cdpRwLock.writeLock().unlock();
+        }
+    }
+
+    private void stopWarmChromeLocked() {
+        Process proc = this.warmChromeProcess;
+        this.warmChromeProcess = null;
+        this.warmDebugPort = -1;
+        if (proc != null) {
+            killProcessAndWait(proc);
+        }
+        Path dir = this.warmProfileDir;
+        this.warmProfileDir = null;
+        if (dir != null) {
+            deleteDirectoryQuietly(dir);
         }
     }
 
     private HttpClient getCdpHttpClient() {
         HttpClient client = this.cdpHttpClient;
         if (client == null) {
-            synchronized (cdpLock) {
+            synchronized (this) {
                 client = this.cdpHttpClient;
                 if (client == null) {
                     client = HttpClient.newBuilder()
@@ -365,7 +443,9 @@ public class HeadlessChromeService {
         Thread.ofVirtual().start(() -> {
             try (InputStream in = stream) {
                 in.transferTo(OutputStream.nullOutputStream());
-            } catch (IOException ignored) {}
+            } catch (IOException e) {
+                log.debug("Chrome stream drain ended: {}", e.getMessage());
+            }
         });
     }
 
@@ -374,85 +454,126 @@ public class HeadlessChromeService {
             walk.sorted(Comparator.reverseOrder()).forEach(p -> {
                 try {
                     Files.deleteIfExists(p);
-                } catch (IOException ignored) {}
+                } catch (IOException e) {
+                    log.debug("Failed deleting temp Chrome file {}: {}", p, e.getMessage());
+                }
             });
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            log.debug("Failed walking temp Chrome profile dir {}: {}", dir, e.getMessage());
+        }
     }
 
     private String fetchViaDumpDom(String url, int timeoutSeconds) throws IOException, InterruptedException, TimeoutException {
-        List<String> command = List.of(
-            resolvedChromePath,
-            "--headless=new",
-            "--blink-settings=imagesEnabled=false",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--no-first-run",
-            "--mute-audio",
-            "--window-size=1920,1080",
-            "--dump-dom",
-            url
-        );
-
-        long startMs = System.currentTimeMillis();
-        ProcessBuilder pb = new ProcessBuilder(command);
-        Process process = pb.start();
-
-        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-        Thread outThread = Thread.ofVirtual().start(() -> {
-            try (InputStream is = process.getInputStream()) {
-                is.transferTo(stdout);
-            } catch (IOException ignored) {}
-        });
-
-        Thread errThread = Thread.ofVirtual().start(() -> {
-            try (InputStream es = process.getErrorStream()) {
-                es.transferTo(OutputStream.nullOutputStream());
-            } catch (IOException ignored) {}
-        });
-
-        boolean finished;
+        Path dumpProfileDir = Files.createTempDirectory("glasgow-prop-dump-dom-");
+        Process process = null;
         try {
-            finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        } catch (InterruptedException ie) {
-            killProcessTree(process);
-            Thread.currentThread().interrupt();
-            throw ie;
-        }
-        if (!finished) {
-            killProcessTree(process);
-            throw new TimeoutException("Headless Chrome timed out after " + timeoutSeconds + "s fetching " + url);
-        }
+            List<String> command = new ArrayList<>();
+            command.add(resolvedChromePath);
+            command.add("--headless=new");
+            command.add("--user-data-dir=" + dumpProfileDir.toAbsolutePath());
+            if (chromeUserAgentOverride != null && !chromeUserAgentOverride.isBlank()) {
+                command.add("--user-agent=" + chromeUserAgentOverride.trim());
+            }
+            command.add("--blink-settings=imagesEnabled=false");
+            command.add("--disable-gpu");
+            if (shouldUseNoSandbox()) {
+                command.add("--no-sandbox");
+                command.add("--disable-dev-shm-usage");
+            }
+            command.add("--disable-extensions");
+            command.add("--disable-background-networking");
+            command.add("--no-first-run");
+            command.add("--mute-audio");
+            command.add("--window-size=1920,1080");
+            command.add("--dump-dom");
+            command.add(url);
 
-        try {
-            outThread.join(2000);
-            errThread.join(1000);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+            long startMs = System.currentTimeMillis();
+            process = new ProcessBuilder(command).start();
+            final Process procRef = process;
+
+            ByteArrayOutputStream stdout = new ByteArrayOutputStream(65_536);
+            Thread outThread = Thread.ofVirtual().start(() -> {
+                byte[] buf = new byte[8192];
+                try (InputStream is = procRef.getInputStream()) {
+                    int total = 0;
+                    int r;
+                    while ((r = is.read(buf)) != -1) {
+                        int remaining = MAX_DUMP_DOM_BYTES - total;
+                        if (remaining > 0) {
+                            int writeLen = Math.min(r, remaining);
+                            stdout.write(buf, 0, writeLen);
+                            total += writeLen;
+                        }
+                    }
+                } catch (IOException e) {
+                    log.debug("Chrome --dump-dom stdout closed: {}", e.getMessage());
+                }
+            });
+
+            Thread errThread = Thread.ofVirtual().start(() -> {
+                try (InputStream es = procRef.getErrorStream()) {
+                    es.transferTo(OutputStream.nullOutputStream());
+                } catch (IOException e) {
+                    log.debug("Chrome --dump-dom stderr closed: {}", e.getMessage());
+                }
+            });
+
+            boolean finished;
+            try {
+                finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                killProcessAndWait(process);
+                Thread.currentThread().interrupt();
+                throw ie;
+            }
+            if (!finished) {
+                killProcessAndWait(process);
+                throw new TimeoutException("Headless Chrome timed out after " + timeoutSeconds + "s fetching " + url);
+            }
+
+            try {
+                outThread.join(2000);
+                errThread.join(1000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+
+            int exitCode = process.exitValue();
+            String dom = stdout.toString(StandardCharsets.UTF_8);
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            log.debug("Headless Chrome (--dump-dom) fetched {} ({} chars, exitCode={}) in {} ms", url, dom.length(), exitCode, elapsedMs);
+
+            return dom;
+        } finally {
+            if (process != null && process.isAlive()) {
+                killProcessAndWait(process);
+            }
+            deleteDirectoryQuietly(dumpProfileDir);
         }
-
-        int exitCode = process.exitValue();
-        String dom = stdout.toString(StandardCharsets.UTF_8);
-        long elapsedMs = System.currentTimeMillis() - startMs;
-        log.debug("Headless Chrome (--dump-dom) fetched {} ({} chars, exitCode={}) in {} ms", url, dom.length(), exitCode, elapsedMs);
-
-        return dom;
     }
 
-    private void killProcessTree(Process process) {
+    private void killProcessAndWait(Process process) {
         if (process == null) return;
         try {
             process.descendants().forEach(ph -> {
                 try {
                     ph.destroyForcibly();
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    log.debug("Failed destroying Chrome child process: {}", e.getMessage());
+                }
             });
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            log.debug("Error listing Chrome process descendants: {}", e.getMessage());
+        }
         try {
             process.destroyForcibly();
-        } catch (Exception ignored) {}
+            process.waitFor(3, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.debug("Error waiting for Chrome process termination: {}", e.getMessage());
+        }
     }
 
     private String detectChromeExecutable() {
@@ -485,7 +606,9 @@ public class HeadlessChromeService {
                 if (Files.exists(p) && Files.isExecutable(p)) {
                     return p.toAbsolutePath().toString();
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                log.debug("Chrome candidate probe skipped ({}): {}", c, e.getMessage());
+            }
         }
 
         return null;

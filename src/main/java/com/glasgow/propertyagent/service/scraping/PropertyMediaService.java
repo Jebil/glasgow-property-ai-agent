@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.scraping;
 
+import com.glasgow.propertyagent.service.ai.WebSearchClient;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,39 +11,44 @@ import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * Downloads and caches ALL property gallery images and ALL architectural floorplan images
- * locally under ./data/property-images/<listingId>/ so the local Vision LLM can inspect every image
- * from disk and the UI can browse the full local gallery.
- *
- * Phase 2.5 (SIMP-03 + UPG-01):
- *  - Uses Java 25 Virtual Threads gated by a Semaphore(8) concurrency cap instead of 8 idle OS threads.
- *  - Lazy-initializes HttpClient so unit tests in restricted sandboxes never open NIO selector pipes.
- *  - Decodes .webp, .png, and .jpg transparently via TwelveMonkeys ImageIO WebP ServiceLoader.
+ * Downloads and caches property gallery images & architectural floorplans under ./data/property-images/<listingId>/.
+ * Enforces SSRF public host checks, canonical directory containment, streaming 10 MB size cap,
+ * Content-Type & magic-byte validation, atomic writes, and interruptible futures (B4-07).
  */
 @Service
 public class PropertyMediaService {
 
     private static final Logger log = LoggerFactory.getLogger(PropertyMediaService.class);
-    private static final Path ROOT_MEDIA_DIR = Path.of("data", "property-images");
+    private static final Path ROOT_MEDIA_DIR = Path.of("data", "property-images").toAbsolutePath().normalize();
+    static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    static final Pattern NON_PHOTO_URL_TOKEN_PATTERN = Pattern.compile(
+        "(?i)(?:^|[/._-])(epc|energy|logo|qr|qrcode|badge|watermark)(?:$|[/._-])"
+    );
 
     private volatile HttpClient httpClient;
     private final ExecutorService downloadExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -57,6 +63,9 @@ public class PropertyMediaService {
         int totalDownloadedFiles
     ) {
         public String localThumbnailWebUrl(String fallbackUrl) {
+            if (listingId == null || listingId.isBlank()) {
+                return fallbackUrl;
+            }
             String safeId = listingId.replaceAll("[^a-zA-Z0-9_-]", "_");
             Path thumbFile = ROOT_MEDIA_DIR.resolve(safeId).resolve("photo-01-thumb.jpg");
             if (Files.exists(thumbFile) && thumbFile.toFile().length() > 200) {
@@ -79,7 +88,7 @@ public class PropertyMediaService {
                 client = this.httpClient;
                 if (client == null) {
                     client = HttpClient.newBuilder()
-                        .followRedirects(HttpClient.Redirect.NORMAL)
+                        .followRedirects(HttpClient.Redirect.NEVER)
                         .connectTimeout(Duration.ofSeconds(10))
                         .build();
                     this.httpClient = client;
@@ -96,7 +105,57 @@ public class PropertyMediaService {
             if (!downloadExecutor.awaitTermination(3, TimeUnit.SECONDS)) {
                 downloadExecutor.shutdownNow();
             }
-        } catch (Exception ignored) {}
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            downloadExecutor.shutdownNow();
+        } catch (Exception e) {
+            log.debug("Error closing media download executor: {}", e.getMessage());
+        }
+        if (httpClient != null) {
+            try {
+                httpClient.close();
+            } catch (Exception e) {
+                log.debug("Error closing media HttpClient: {}", e.getMessage());
+            }
+        }
+    }
+
+    public static boolean isLikelyNonPhotoUrl(String url) {
+        return url != null && NON_PHOTO_URL_TOKEN_PATTERN.matcher(url).find();
+    }
+
+    public static Path resolveListingDir(String listingId) {
+        if (listingId == null || listingId.isBlank() || listingId.contains("..")) {
+            throw new IllegalArgumentException("Invalid listingId for media storage");
+        }
+        String safeId = listingId.replaceAll("[^a-zA-Z0-9_-]", "_");
+        if (safeId.isBlank() || safeId.equals("_") || safeId.equals("__")) {
+            throw new IllegalArgumentException("Invalid sanitized listingId for media storage");
+        }
+        Path candidate = ROOT_MEDIA_DIR.resolve(safeId).normalize();
+        if (!candidate.startsWith(ROOT_MEDIA_DIR) || candidate.equals(ROOT_MEDIA_DIR)) {
+            throw new IllegalArgumentException("Listing media path escaped root media directory: " + listingId);
+        }
+        return candidate;
+    }
+
+    public static boolean isValidImageMagicBytes(byte[] bytes) {
+        if (bytes == null || bytes.length < 12) return false;
+        // JPEG
+        if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return true;
+        }
+        // PNG
+        if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') {
+            return true;
+        }
+        // WEBP
+        if (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return true;
+        }
+        // GIF
+        return bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8';
     }
 
     public DownloadedMediaBundle downloadAllPropertyMedia(
@@ -104,8 +163,8 @@ public class PropertyMediaService {
             List<String> remoteFloorplanUrls,
             List<String> remotePhotoUrls) {
 
-        String safeId = listingId.replaceAll("[^a-zA-Z0-9_-]", "_");
-        Path listingDir = ROOT_MEDIA_DIR.resolve(safeId);
+        Path listingDir = resolveListingDir(listingId);
+        String safeId = listingDir.getFileName().toString();
         try {
             Files.createDirectories(listingDir);
         } catch (Exception e) {
@@ -123,10 +182,7 @@ public class PropertyMediaService {
         if (remotePhotoUrls != null) {
             for (String u : remotePhotoUrls) {
                 if (u != null && u.startsWith("http") && !uniqueFloorplans.contains(u)) {
-                    // N8: Skip non-informative EPC charts, agency logos, QR codes, and badges based on URL cues before downloading
-                    String lower = u.toLowerCase();
-                    if (lower.contains("epc") || lower.contains("energy") || lower.contains("logo")
-                            || lower.contains("qr") || lower.contains("badge") || lower.contains("watermark")) {
+                    if (NON_PHOTO_URL_TOKEN_PATTERN.matcher(u).find()) {
                         continue;
                     }
                     uniquePhotos.add(u);
@@ -145,42 +201,28 @@ public class PropertyMediaService {
         List<CompletableFuture<Path>> photoFutures = new ArrayList<>();
         int photoIdx = 1;
         for (String photoUrl : uniquePhotos) {
-            final int currIdx = photoIdx++;
             String ext = guessExtension(photoUrl);
-            Path target = listingDir.resolve(String.format("photo-%02d.%s", currIdx, ext));
-            photoFutures.add(CompletableFuture.supplyAsync(() -> {
-                Path downloaded = downloadIfMissing(photoUrl, target);
-                if (downloaded != null && currIdx == 1) {
-                    Path thumbTarget = listingDir.resolve("photo-01-thumb.jpg");
-                    generateThumbnailIfMissing(downloaded, thumbTarget);
-                }
-                return downloaded;
-            }, downloadExecutor));
+            Path target = listingDir.resolve(String.format("photo-%02d.%s", photoIdx++, ext));
+            photoFutures.add(CompletableFuture.supplyAsync(() -> downloadIfMissing(photoUrl, target), downloadExecutor));
         }
 
         List<Path> savedFloorplans = new ArrayList<>();
         List<String> webFloorplans = new ArrayList<>();
-        for (CompletableFuture<Path> f : fpFutures) {
-            Path p = f.join();
-            if (p != null) {
-                savedFloorplans.add(p);
-                webFloorplans.add("/property-media/" + safeId + "/" + p.getFileName().toString());
-            }
-        }
+        collectCompletedPaths(fpFutures, safeId, savedFloorplans, webFloorplans);
 
         List<Path> savedPhotos = new ArrayList<>();
         List<String> webPhotos = new ArrayList<>();
-        for (CompletableFuture<Path> f : photoFutures) {
-            Path p = f.join();
-            if (p != null) {
-                savedPhotos.add(p);
-                webPhotos.add("/property-media/" + safeId + "/" + p.getFileName().toString());
-            }
+        collectCompletedPaths(photoFutures, safeId, savedPhotos, webPhotos);
+
+        // Generate thumbnail from first valid downloaded photo (not strictly index 1 if photo-01 failed)
+        if (!savedPhotos.isEmpty()) {
+            Path thumbTarget = listingDir.resolve("photo-01-thumb.jpg");
+            generateThumbnailIfMissing(savedPhotos.get(0), thumbTarget);
         }
 
         int total = savedFloorplans.size() + savedPhotos.size();
         log.info("Downloaded/verified {} media files for {} ({} floorplans + {} photos) -> {}",
-            total, listingId, savedFloorplans.size(), savedPhotos.size(), listingDir.toAbsolutePath());
+            total, listingId, savedFloorplans.size(), savedPhotos.size(), listingDir);
 
         return new DownloadedMediaBundle(
             listingId,
@@ -192,9 +234,33 @@ public class PropertyMediaService {
         );
     }
 
+    private static void collectCompletedPaths(
+            List<CompletableFuture<Path>> futures,
+            String safeId,
+            List<Path> savedPaths,
+            List<String> webUrls) {
+        for (int i = 0; i < futures.size(); i++) {
+            try {
+                Path p = futures.get(i).get(35, TimeUnit.SECONDS);
+                if (p != null) {
+                    savedPaths.add(p);
+                    webUrls.add("/property-media/" + safeId + "/" + p.getFileName().toString());
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                for (int j = i; j < futures.size(); j++) {
+                    futures.get(j).cancel(true);
+                }
+                break;
+            } catch (Exception e) {
+                log.debug("Media download future skipped: {}", e.getMessage());
+            }
+        }
+    }
+
     public DownloadedMediaBundle loadExistingLocalMedia(String listingId) {
-        String safeId = listingId.replaceAll("[^a-zA-Z0-9_-]", "_");
-        Path listingDir = ROOT_MEDIA_DIR.resolve(safeId);
+        Path listingDir = resolveListingDir(listingId);
+        String safeId = listingDir.getFileName().toString();
         List<Path> floorplans = new ArrayList<>();
         List<Path> photos = new ArrayList<>();
         List<String> webFloorplans = new ArrayList<>();
@@ -204,7 +270,7 @@ public class PropertyMediaService {
             try (Stream<Path> stream = Files.list(listingDir)) {
                 stream.sorted().forEach(p -> {
                     String name = p.getFileName().toString();
-                    if (name.contains("-thumb.")) return; // Ignore generated card thumbnails
+                    if (name.contains("-thumb.") || name.endsWith(".tmp")) return;
                     if (name.startsWith("floorplan-")) {
                         floorplans.add(p);
                         webFloorplans.add("/property-media/" + safeId + "/" + name);
@@ -213,7 +279,9 @@ public class PropertyMediaService {
                         webPhotos.add("/property-media/" + safeId + "/" + name);
                     }
                 });
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                log.debug("Failed listing local media dir {}: {}", listingDir, e.getMessage());
+            }
         }
 
         return new DownloadedMediaBundle(
@@ -226,17 +294,35 @@ public class PropertyMediaService {
         );
     }
 
+    public void deleteListingMedia(String listingId) {
+        Path listingDir = resolveListingDir(listingId);
+        if (!Files.exists(listingDir)) return;
+        try (Stream<Path> walk = Files.walk(listingDir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception e) {
+                    log.debug("Could not delete media file {}: {}", p, e.getMessage());
+                }
+            });
+        } catch (Exception e) {
+            log.debug("Could not delete listing media dir {}: {}", listingDir, e.getMessage());
+        }
+    }
+
     public void deleteAllDownloadedMedia() {
         if (!Files.exists(ROOT_MEDIA_DIR)) return;
         try (Stream<Path> walk = Files.walk(ROOT_MEDIA_DIR)) {
-            walk.sorted((a, b) -> b.compareTo(a))
+            walk.sorted(Comparator.reverseOrder())
                 .filter(p -> !p.equals(ROOT_MEDIA_DIR))
                 .forEach(p -> {
                     try {
                         Files.deleteIfExists(p);
-                    } catch (Exception ignored) {}
+                    } catch (Exception e) {
+                        log.debug("Could not delete media item {}: {}", p, e.getMessage());
+                    }
                 });
-            log.info("Cleared local downloaded media directory: {}", ROOT_MEDIA_DIR.toAbsolutePath());
+            log.info("Cleared local downloaded media directory: {}", ROOT_MEDIA_DIR);
         } catch (Exception e) {
             log.warn("Could not clear media directory: {}", e.getMessage());
         }
@@ -246,27 +332,40 @@ public class PropertyMediaService {
         if (Files.exists(thumbTarget) && thumbTarget.toFile().length() > 200) {
             return;
         }
+        BufferedImage img = null;
+        BufferedImage thumb = null;
+        Path tmp = thumbTarget.resolveSibling(thumbTarget.getFileName() + ".tmp");
         try {
-            BufferedImage img = ImageIO.read(original.toFile());
+            img = ImageIO.read(original.toFile());
             if (img == null) return;
             int origW = img.getWidth();
             int origH = img.getHeight();
+            if (origW <= 0 || origH <= 0) return;
             int newW = Math.min(400, origW);
-            int newH = origW <= 400 ? origH : (int) Math.round((double) origH * (400.0 / origW));
-            BufferedImage thumb = new BufferedImage(newW, newH, BufferedImage.TYPE_INT_RGB);
+            int newH = origW <= 400 ? origH : Math.max(1, (int) Math.round((double) origH * (400.0 / origW)));
+            thumb = new BufferedImage(newW, newH, BufferedImage.TYPE_INT_RGB);
             Graphics2D g = thumb.createGraphics();
-            g.setColor(Color.WHITE);
-            g.fillRect(0, 0, newW, newH);
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            g.drawImage(img, 0, 0, newW, newH, null);
-            g.dispose();
-            ImageIO.write(thumb, "jpg", thumbTarget.toFile());
+            try {
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, newW, newH);
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                g.drawImage(img, 0, 0, newW, newH, null);
+            } finally {
+                g.dispose();
+            }
+            ImageIO.write(thumb, "jpg", tmp.toFile());
+            Files.move(tmp, thumbTarget, StandardCopyOption.REPLACE_EXISTING);
         } catch (Exception e) {
+            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp thumbnail cleanup failed: {}", cleanupEx.getMessage()); }
             log.debug("Thumbnail generation skipped for {}: {}", original.getFileName(), e.getMessage());
+        } finally {
+            if (thumb != null) thumb.flush();
+            if (img != null) img.flush();
         }
     }
 
     private Path downloadIfMissing(String url, Path target) {
+        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
         try {
             if (Files.exists(target) && Files.size(target) > 500) {
                 return target;
@@ -276,32 +375,79 @@ public class PropertyMediaService {
                 if (Files.exists(target) && Files.size(target) > 500) {
                     return target;
                 }
-                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                    .timeout(Duration.ofSeconds(10))
-                    .GET()
-                    .build();
-                HttpResponse<byte[]> res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofByteArray());
-                if (res.statusCode() == 200 && res.body() != null && res.body().length > 500) {
-                    Files.write(target, res.body());
-                    return target;
-                } else {
-                    log.debug("Image download unsuccessful (HTTP {}, len={}): {}",
-                        res.statusCode(), (res.body() != null ? res.body().length : 0), url);
+                URI currentUri = URI.create(url);
+                HttpResponse<InputStream> res = null;
+                for (int hop = 0; hop <= 2; hop++) {
+                    WebSearchClient.assertPublicHttpUri(currentUri);
+                    HttpRequest req = HttpRequest.newBuilder(currentUri)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .timeout(Duration.ofSeconds(10))
+                        .GET()
+                        .build();
+                    res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofInputStream());
+                    int status = res.statusCode();
+                    if (status == 301 || status == 302 || status == 307 || status == 308) {
+                        res.body().close();
+                        String loc = res.headers().firstValue("Location").orElse("");
+                        currentUri = WebSearchClient.resolveAndValidateRedirect(currentUri, loc);
+                        continue;
+                    }
+                    break;
                 }
+                if (res == null || res.statusCode() != 200) {
+                    if (res != null) {
+                        res.body().close();
+                        log.debug("Image download unsuccessful (HTTP {}): {}", res.statusCode(), url);
+                    }
+                    return null;
+                }
+                String ct = res.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+                if (!ct.isBlank() && !ct.startsWith("image/") && !ct.startsWith("application/octet-stream")) {
+                    res.body().close();
+                    log.debug("Rejected non-image Content-Type '{}' for {}", ct, url);
+                    return null;
+                }
+
+                byte[] bytes;
+                try (InputStream in = res.body()) {
+                    bytes = readBoundedBytes(in, MAX_IMAGE_BYTES);
+                }
+                if (bytes == null || bytes.length <= 500 || !isValidImageMagicBytes(bytes)) {
+                    log.debug("Rejected invalid/oversized image payload (len={}) from {}", bytes == null ? -1 : bytes.length, url);
+                    return null;
+                }
+                Files.write(tmp, bytes);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                return target;
             } finally {
                 concurrencyLimiter.release();
             }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
+            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup failed: {}", cleanupEx.getMessage()); }
             log.debug("Failed downloading image {} -> {}: {}", url, target.getFileName(), e.getMessage());
         }
         return null;
     }
 
+    private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(32_768);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int r;
+        while ((r = in.read(buf)) != -1) {
+            total += r;
+            if (total > maxBytes) {
+                return null;
+            }
+            bos.write(buf, 0, r);
+        }
+        return bos.toByteArray();
+    }
+
     private String guessExtension(String url) {
-        String lower = url.toLowerCase();
+        String lower = url.toLowerCase(Locale.ROOT);
         if (lower.contains(".png")) return "png";
         if (lower.contains(".webp")) return "webp";
         return "jpg";

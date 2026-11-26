@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.app;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.SchoolAndAreaProfile;
 import org.slf4j.Logger;
@@ -7,12 +8,15 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -26,9 +30,25 @@ public class GlasgowSchoolAndAreaService {
 
     private static final Logger log = LoggerFactory.getLogger(GlasgowSchoolAndAreaService.class);
     private static final String DATASET_RESOURCE = "/data/glasgow-schools-and-areas.json";
-    private static final Pattern POSTCODE_SECTOR_PATTERN = Pattern.compile("\\b((?:G|ML|PA|KA|FK)\\d{1,2})\\s+(\\d)[A-Z]{0,2}\\b");
-    private static final Pattern POSTCODE_DISTRICT_PATTERN = Pattern.compile("\\b([A-Z]{1,2}\\d{1,2})[A-Z]?\\b");
+    private static final Pattern POSTCODE_SECTOR_PATTERN = Pattern.compile(
+        "\\b((?:G|ML|PA|KA|FK)\\d{1,2})(?:\\s*(\\d)[A-Z]{2}|\\s+(\\d)[A-Z]{0,2})\\b"
+    );
+    private static final Pattern FULL_POSTCODE_OUTWARD_PATTERN = Pattern.compile(
+        "\\b((?:G|ML|PA|KA|FK)\\d{1,2})\\s*\\d[A-Z]{2}\\b"
+    );
+    private static final Pattern POSTCODE_DISTRICT_PATTERN = Pattern.compile("\\b((?:G|ML|PA|KA|FK)\\d{1,2})[A-Z]?\\b");
+    private static final Pattern FLAT_PREFIX_BEFORE_DISTRICT = Pattern.compile("(?i)(?:flat|apt|apartment|unit|floor|plot|block|room|suite)\\s+$");
+    private static final double GEOGRAPHIC_FALLBACK_MAX_MILES = 2.5;
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record DatasetMetadata(
+        String lastVerified,
+        String version,
+        List<String> sources,
+        String notes
+    ) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record AreaHubEntry(
         String neighbourhoodName,
         String councilArea,
@@ -47,6 +67,14 @@ public class GlasgowSchoolAndAreaService {
     ) {}
 
     private final List<AreaHubEntry> areaHubs;
+    private final DatasetMetadata datasetMetadata;
+    private final Map<String, List<Pattern>> keywordPatternsByArea;
+    private volatile UkPostcodeGeocodingClient postcodeGeocodingClient;
+
+    @Autowired(required = false)
+    public void setPostcodeGeocodingClient(UkPostcodeGeocodingClient postcodeGeocodingClient) {
+        this.postcodeGeocodingClient = postcodeGeocodingClient;
+    }
 
     public GlasgowSchoolAndAreaService() {
         this(new ObjectMapper());
@@ -59,8 +87,36 @@ public class GlasgowSchoolAndAreaService {
             if (is == null) {
                 throw new IllegalStateException("Missing school/area dataset: " + DATASET_RESOURCE);
             }
-            List<AreaHubEntry> loaded = mapper.readValue(is, new TypeReference<List<AreaHubEntry>>() {});
+            JsonNode root = mapper.readTree(is);
+            List<AreaHubEntry> loaded;
+            DatasetMetadata meta = null;
+            if (root != null && root.isObject()) {
+                JsonNode areasNode = root.get("areas");
+                loaded = areasNode != null
+                    ? mapper.convertValue(areasNode, new TypeReference<List<AreaHubEntry>>() {})
+                    : List.of();
+                JsonNode metaNode = root.get("datasetMetadata");
+                if (metaNode != null && !metaNode.isNull()) {
+                    meta = mapper.convertValue(metaNode, DatasetMetadata.class);
+                }
+            } else {
+                loaded = mapper.convertValue(root, new TypeReference<List<AreaHubEntry>>() {});
+            }
             this.areaHubs = loaded != null ? Collections.unmodifiableList(loaded) : List.of();
+            this.datasetMetadata = meta != null ? meta : new DatasetMetadata(
+                "2026-04-20", "2026.04",
+                List.of("Scottish Government SIMD 2020v2", "Education Scotland / Local Authority Catchments"),
+                "Indicative Strathclyde secondary catchment profiles."
+            );
+            Map<String, List<Pattern>> compiled = new LinkedHashMap<>();
+            for (AreaHubEntry hub : this.areaHubs) {
+                List<Pattern> patterns = hub.keywords() == null ? List.of() : hub.keywords().stream()
+                    .filter(kw -> kw != null && !kw.isBlank())
+                    .map(kw -> Pattern.compile("(?<![a-z0-9])" + Pattern.quote(kw.toLowerCase(Locale.ROOT).trim()) + "(?![a-z0-9])"))
+                    .toList();
+                compiled.put(hub.neighbourhoodName(), patterns);
+            }
+            this.keywordPatternsByArea = Collections.unmodifiableMap(compiled);
             log.info("Loaded {} Greater Glasgow school catchment & neighbourhood profiles.", this.areaHubs.size());
         } catch (Exception e) {
             throw new IllegalStateException("Failed to load " + DATASET_RESOURCE + ": " + e.getMessage(), e);
@@ -69,6 +125,10 @@ public class GlasgowSchoolAndAreaService {
 
     public List<AreaHubEntry> getAllAreaHubs() {
         return areaHubs;
+    }
+
+    public DatasetMetadata getDatasetMetadata() {
+        return datasetMetadata;
     }
 
     public SchoolAndAreaProfile resolveProfile(IndexedPropertyEntity entity) {
@@ -83,7 +143,26 @@ public class GlasgowSchoolAndAreaService {
         String combinedLower = ((address != null ? address : "") + " " + (title != null ? title : "")).toLowerCase(Locale.ROOT);
         String postcodeSector = extractPostcodeSector(addrUpper);
         String postcodeDistrict = extractPostcodeDistrict(addrUpper);
-        boolean hasCoords = lat != 0.0 && lon != 0.0;
+        double resolvedLat = lat;
+        double resolvedLon = lon;
+        boolean hasCoords = StationCommuteService.isValidCoordinates(resolvedLat, resolvedLon);
+        String resolvedAdminDistrict = null;
+
+        UkPostcodeGeocodingClient geocoder = this.postcodeGeocodingClient;
+        if (geocoder != null && geocoder.isEnabled() && address != null && !address.isBlank()) {
+            var fullPc = geocoder.extractFullPostcode(address);
+            if (fullPc.isPresent()) {
+                var pcRes = geocoder.lookupPostcode(fullPc.get());
+                if (pcRes.isPresent()) {
+                    resolvedAdminDistrict = pcRes.get().adminDistrict();
+                    if (!hasCoords && StationCommuteService.isValidCoordinates(pcRes.get().latitude(), pcRes.get().longitude())) {
+                        resolvedLat = pcRes.get().latitude();
+                        resolvedLon = pcRes.get().longitude();
+                        hasCoords = true;
+                    }
+                }
+            }
+        }
 
         AreaHubEntry bestHub = null;
         double bestScore = -1.0;
@@ -91,12 +170,12 @@ public class GlasgowSchoolAndAreaService {
         for (AreaHubEntry hub : areaHubs) {
             double score = 0.0;
 
-            if (hub.keywords() != null) {
-                for (String kw : hub.keywords()) {
-                    if (kw != null && !kw.isBlank() && combinedLower.contains(kw.toLowerCase(Locale.ROOT))) {
-                        score += 45.0 + Math.min(10.0, kw.length() * 0.5);
-                        break;
-                    }
+            List<Pattern> kwPatterns = keywordPatternsByArea.getOrDefault(hub.neighbourhoodName(), List.of());
+            List<String> kws = hub.keywords() != null ? hub.keywords() : List.of();
+            for (int i = 0; i < Math.min(kwPatterns.size(), kws.size()); i++) {
+                if (kwPatterns.get(i).matcher(combinedLower).find()) {
+                    score += 45.0 + Math.min(10.0, kws.get(i).length() * 0.5);
+                    break;
                 }
             }
 
@@ -113,13 +192,23 @@ public class GlasgowSchoolAndAreaService {
                 }
             }
 
+            if (resolvedAdminDistrict != null && !resolvedAdminDistrict.isBlank()
+                    && hub.councilArea() != null && hub.councilArea().equalsIgnoreCase(resolvedAdminDistrict)) {
+                score += 12.0;
+            }
+
+            boolean isStrictMicroEnclave = (hub.postcodePrefixes() == null || hub.postcodePrefixes().isEmpty())
+                && hub.radiusMiles() <= 0.65;
+
             if (hasCoords) {
-                double distMiles = haversineMiles(lat, lon, hub.lat(), hub.lon());
+                double distMiles = haversineMiles(resolvedLat, resolvedLon, hub.lat(), hub.lon());
                 if (distMiles <= hub.radiusMiles()) {
-                    double proximityRatio = 1.0 - (distMiles / Math.max(0.5, hub.radiusMiles()));
-                    score += 30.0 + (proximityRatio * 25.0);
-                } else if (distMiles <= hub.radiusMiles() * 1.6) {
-                    score += 10.0;
+                    double proximityRatio = 1.0 - (distMiles / Math.max(0.35, hub.radiusMiles()));
+                    score += isStrictMicroEnclave
+                        ? (85.0 + (proximityRatio * 20.0))
+                        : (30.0 + (proximityRatio * 25.0));
+                } else if (!isStrictMicroEnclave && distMiles <= hub.radiusMiles() * 1.5) {
+                    score += 8.0;
                 } else if (distMiles > 5.0) {
                     score -= 25.0;
                 }
@@ -135,12 +224,12 @@ public class GlasgowSchoolAndAreaService {
             return refineSectorCatchment(toProfile(bestHub), postcodeSector, combinedLower);
         }
 
-        // Nearest geographic fallback within 4.5 miles if coordinates are present
+        // Nearest geographic fallback within 2.5 miles if coordinates are valid
         if (hasCoords) {
             AreaHubEntry closest = null;
-            double minDist = 4.5;
+            double minDist = GEOGRAPHIC_FALLBACK_MAX_MILES;
             for (AreaHubEntry hub : areaHubs) {
-                double d = haversineMiles(lat, lon, hub.lat(), hub.lon());
+                double d = haversineMiles(resolvedLat, resolvedLon, hub.lat(), hub.lon());
                 if (d < minDist) {
                     minDist = d;
                     closest = hub;
@@ -176,12 +265,13 @@ public class GlasgowSchoolAndAreaService {
             String combinedLower) {
         if (base == null) return null;
         String nonDenom = base.nonDenomSecondary();
+        boolean mentionsThornliebank = combinedLower != null && combinedLower.contains("thornliebank");
         if (postcodeSector != null) {
             if ("G61 4".equals(postcodeSector)) {
                 nonDenom = "Boclair Academy (G61 4) / Bearsden Academy";
             } else if (postcodeSector.startsWith("G61 ")) {
                 nonDenom = "Bearsden Academy (" + postcodeSector + ") / Boclair Academy";
-            } else if ("G46 8".equals(postcodeSector) || combinedLower.contains("thornliebank")) {
+            } else if ("G46 8".equals(postcodeSector) || mentionsThornliebank) {
                 nonDenom = "Woodfarm High (G46 8) / Williamwood High";
             } else if ("G46 6".equals(postcodeSector) || "G46 7".equals(postcodeSector)) {
                 nonDenom = "Williamwood High (" + postcodeSector + ") / Woodfarm High";
@@ -190,6 +280,8 @@ public class GlasgowSchoolAndAreaService {
             } else if ("G77 6".equals(postcodeSector)) {
                 nonDenom = "Eastwood High (G77 6) / Mearns Castle High";
             }
+        } else if (mentionsThornliebank) {
+            nonDenom = "Woodfarm High (Thornliebank) / Williamwood High";
         }
         if (nonDenom.equals(base.nonDenomSecondary())) {
             return base;
@@ -240,21 +332,32 @@ public class GlasgowSchoolAndAreaService {
         Matcher m = POSTCODE_SECTOR_PATTERN.matcher(upperText);
         String found = null;
         while (m.find()) {
-            found = m.group(1) + " " + m.group(2);
+            String sectorDigit = m.group(2) != null ? m.group(2) : m.group(3);
+            if (sectorDigit != null) {
+                found = m.group(1) + " " + sectorDigit;
+            }
         }
         return found;
     }
 
     private static String extractPostcodeDistrict(String upperText) {
         if (upperText == null || upperText.isBlank()) return null;
-        Matcher m = POSTCODE_DISTRICT_PATTERN.matcher(upperText);
+        // Prefer full outward code from a complete UK postcode (e.g. "Flat G1, 200 Byres Rd, G12 8SN" -> "G12")
+        Matcher full = FULL_POSTCODE_OUTWARD_PATTERN.matcher(upperText);
         String found = null;
+        while (full.find()) {
+            found = full.group(1);
+        }
+        if (found != null) {
+            return found;
+        }
+        Matcher m = POSTCODE_DISTRICT_PATTERN.matcher(upperText);
         while (m.find()) {
-            String candidate = m.group(1);
-            if (candidate.startsWith("G") || candidate.startsWith("ML") || candidate.startsWith("PA")
-                    || candidate.startsWith("KA") || candidate.startsWith("FK")) {
-                found = candidate;
+            String before = upperText.substring(Math.max(0, m.start() - 16), m.start());
+            if (FLAT_PREFIX_BEFORE_DISTRICT.matcher(before).find()) {
+                continue;
             }
+            found = m.group(1);
         }
         return found;
     }
@@ -266,6 +369,7 @@ public class GlasgowSchoolAndAreaService {
         double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
             + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
             * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        return r * 2.0 * Math.atan2(Math.sqrt(a), Math.sqrt(1.0 - a));
+        double clampedA = Math.min(1.0, Math.max(0.0, a));
+        return r * 2.0 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1.0 - clampedA));
     }
 }

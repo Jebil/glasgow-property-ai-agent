@@ -6,24 +6,41 @@ window.propertyAgentApp = function propertyAgentApp() {
     const Api = window.PropertyAgentApi;
     const MapEngine = window.GlasgowTransitMap;
 
+    function clampNum(val, fallback, min, max) {
+        const n = (val === '' || val === null || val === undefined) ? NaN : Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(min, Math.min(max, n));
+    }
+
+    function clampInt(val, fallback, min, max) {
+        return Math.round(clampNum(val, fallback, min, max));
+    }
+
     return {
         allPropertyTypes: State.ALL_PROPERTY_TYPES,
         allTransportModes: State.ALL_TRANSPORT_MODES,
         viewingStatusOptions: State.VIEWING_STATUS_OPTIONS,
+        placeholderImageUrl: '/img/placeholder.svg',
         suggestions: [],
         stations: [],
         results: [],
         totalIndexedCount: 0,
         selectedProperty: null,
         activeModalPhoto: '',
+        modalDetailLoading: false,
+        modalDetailError: '',
         newRuleText: '',
         newRulePriority: 'HIGH',
         semanticQuery: '',
         semanticQueryActive: '',
         searchingSemantic: false,
         semanticResults: null,
+        semanticAbortController: null,
+        semanticSequenceId: 0,
         embeddingStats: { totalProperties: 0, embeddedProperties: 0, totalChunks: 0, embeddingModel: 'nomic-embed-text' },
         embeddingInProgress: false,
+        embedPollTimer: null,
+        embedPollErrors: 0,
         scraping: false,
         clearingDb: false,
         scrapeStatus: '',
@@ -40,21 +57,28 @@ window.propertyAgentApp = function propertyAgentApp() {
         rankDebounceTimer: null,
         scrapeEventSource: null,
         sseConnected: false,
+        sseReconnectTimer: null,
+        pagehideBound: false,
         showLogs: false,
         logFilePath: './logs/property-agent.log',
         logLines: [],
         commuteReports: {},
+        commuteAbortControllers: {},
+        commuteSeqByListing: {},
         filters: State.createInitialFilters(),
 
         // AI chat assistant
         chatOpen: false,
         chatInput: '',
         chatBusy: false,
+        chatAbortController: null,
+        chatSequenceId: 0,
         chatShowDetails: State.loadPersistedChatShowDetails(),
         chatMessages: State.loadPersistedChatMessages(),
         chatLiveStatus: '',
         chatLiveTools: [],
         chatLiveThinking: '',
+        chatLiveReply: '',
         chatHints: [
             'Summarise my current filters',
             'Why is property #1 marked with off-street parking?',
@@ -69,6 +93,9 @@ window.propertyAgentApp = function propertyAgentApp() {
         offersOverSelectValue: 'AUTO',
         viewMode: 'LIST', // 'LIST', 'SPLIT', 'MAP'
         transitMapData: null,
+        transitAbortController: null,
+        transitSequenceId: 0,
+        lastTransitMapKey: '',
         mapController: null,
         mapPreviewProperty: null,
         mapLayers: { rail: true, subway: true, schools: false, radius: true },
@@ -85,7 +112,88 @@ window.propertyAgentApp = function propertyAgentApp() {
         hrStatusMsg: '',
         hrErrorMsg: '',
 
+        safeExternalUrl(url) {
+            if (typeof url !== 'string') return '#';
+            const trimmed = url.trim();
+            if (!trimmed) return '#';
+            if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+            if (/^https?:\/\//i.test(trimmed)) return trimmed;
+            return '#';
+        },
+
+        buildSanitizedFilters() {
+            const copy = JSON.parse(JSON.stringify(this.filters));
+            copy.radiusMiles = clampNum(copy.radiusMiles, 15.0, 0.5, 50.0);
+            copy.minServicesPerHour = clampInt(copy.minServicesPerHour, 0, 0, 60);
+            copy.maxPrice = clampInt(copy.maxPrice, 500000, 0, 10000000);
+            copy.minBedrooms = clampInt(copy.minBedrooms, 1, 0, 15);
+            copy.maxDoorToCentralCommuteMins = clampInt(copy.maxDoorToCentralCommuteMins, 45, 5, 240);
+            copy.maxSecondCommuteMins = clampInt(copy.maxSecondCommuteMins, 45, 5, 240);
+            copy.depositPct = clampInt(copy.depositPct, 15, 0, 100);
+            copy.maxUpfrontCashGbp = clampInt(copy.maxUpfrontCashGbp, 0, 0, 10000000);
+            if (copy.offersOverPremiumPct !== null && copy.offersOverPremiumPct !== undefined && copy.offersOverPremiumPct !== '') {
+                copy.offersOverPremiumPct = clampInt(copy.offersOverPremiumPct, 0, -20, 50);
+            } else {
+                copy.offersOverPremiumPct = null;
+            }
+            if (copy.additionalDwelling) {
+                copy.firstTimeBuyer = false;
+            }
+            return copy;
+        },
+
+        handleEscapeKey() {
+            if (this.showCompareModal) {
+                this.showCompareModal = false;
+            } else if (this.selectedProperty !== null) {
+                this.selectedProperty = null;
+            } else if (this.chatOpen) {
+                this.chatOpen = false;
+            }
+        },
+
+        cleanupResources() {
+            if (this.rankDebounceTimer) {
+                clearTimeout(this.rankDebounceTimer);
+                this.rankDebounceTimer = null;
+            }
+            if (this.scrapePollTimer) {
+                clearInterval(this.scrapePollTimer);
+                this.scrapePollTimer = null;
+            }
+            if (this.embedPollTimer) {
+                clearTimeout(this.embedPollTimer);
+                this.embedPollTimer = null;
+            }
+            if (this.sseReconnectTimer) {
+                clearTimeout(this.sseReconnectTimer);
+                this.sseReconnectTimer = null;
+            }
+            if (this.scrapeEventSource) {
+                try { this.scrapeEventSource.close(); } catch (e) {}
+                this.scrapeEventSource = null;
+            }
+            this.sseConnected = false;
+            for (const ctrl of [this.rankAbortController, this.transitAbortController, this.semanticAbortController, this.chatAbortController]) {
+                if (ctrl) {
+                    try { ctrl.abort(); } catch (e) {}
+                }
+            }
+            for (const k of Object.keys(this.commuteAbortControllers || {})) {
+                try { this.commuteAbortControllers[k].abort(); } catch (e) {}
+            }
+            this.commuteAbortControllers = {};
+            if (this.mapController && typeof this.mapController.destroy === 'function') {
+                this.mapController.destroy();
+                this.mapController = null;
+            }
+        },
+
         async initApp() {
+            if (!this.pagehideBound) {
+                this.pagehideBound = true;
+                window.addEventListener('pagehide', () => this.cleanupResources());
+            }
             await this.loadScrapeStatus(true);
             this.initSse();
             await Promise.all([
@@ -93,9 +201,11 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.loadStations(),
                 this.loadSuggestions(),
                 this.fetchEmbeddingStats(),
-                this.loadWorkflowSummary(),
-                this.loadTransitMapData()
+                this.loadWorkflowSummary()
             ]);
+            if (this.embeddingInProgress) {
+                this.startEmbeddingPoll();
+            }
             await this.runRanker();
             await this.loadLogs();
         },
@@ -107,22 +217,37 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async loadTransitMapData() {
+            const center = (this.filters.centerLocation || '').trim();
+            const second = (this.filters.secondCenterLocation || '').trim();
+            const hubKey = center + '|' + second;
+            if (hubKey === this.lastTransitMapKey && this.transitMapData) {
+                return;
+            }
+            if (this.transitAbortController) {
+                try { this.transitAbortController.abort(); } catch (e) {}
+            }
+            this.transitAbortController = new AbortController();
+            const seq = ++this.transitSequenceId;
             try {
-                this.transitMapData = await Api.getTransitMapData(
-                    this.filters.centerLocation,
-                    this.filters.secondCenterLocation
-                );
-                this.refreshMap(false);
-            } catch (e) {}
+                const data = await Api.getTransitMapData(center, second, this.transitAbortController.signal);
+                if (seq === this.transitSequenceId) {
+                    this.transitMapData = data;
+                    this.lastTransitMapKey = hubKey;
+                    this.refreshMap(false);
+                }
+            } catch (e) {
+                if (e && e.name === 'AbortError') return;
+            }
         },
 
         setViewMode(mode) {
             this.viewMode = mode;
             if (mode === 'SPLIT' || mode === 'MAP') {
-                setTimeout(() => {
+                this.$nextTick(() => {
+                    if (this.viewMode !== 'SPLIT' && this.viewMode !== 'MAP') return;
                     this.ensureMapInitialized();
                     this.refreshMap(true);
-                }, 40);
+                });
             }
         },
 
@@ -165,22 +290,28 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         focusPropertyOnMap(prop) {
-            if (this.viewMode === 'LIST') {
-                this.setViewMode('SPLIT');
+            if (!prop) return;
+            const needsModeSwitch = this.viewMode === 'LIST';
+            if (needsModeSwitch) {
+                this.viewMode = 'SPLIT';
             }
             this.mapPreviewProperty = prop;
-            setTimeout(() => {
+            this.$nextTick(() => {
+                if (this.viewMode !== 'SPLIT' && this.viewMode !== 'MAP') return;
+                this.ensureMapInitialized();
+                if (needsModeSwitch) {
+                    this.refreshMap(true);
+                }
                 if (this.mapController) {
                     this.mapController.selectListing(prop.listingId);
                 }
-            }, 60);
+            });
         },
 
         toggleSecondCommuter() {
             this.showSecondCommuter = !this.showSecondCommuter;
             if (!this.showSecondCommuter && this.filters.secondCenterLocation) {
                 this.filters.secondCenterLocation = '';
-                this.loadTransitMapData();
                 this.runRanker();
             }
         },
@@ -200,158 +331,59 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.runRanker();
         },
 
-        async toggleShortlist(prop) {
-            const current = !!(prop.workflow && prop.workflow.shortlisted);
-            try {
-                const updated = await Api.updateWorkflow(prop.listingId, { shortlisted: !current });
-                prop.workflow = updated;
-                if (this.selectedProperty && this.selectedProperty.listingId === prop.listingId) {
-                    this.selectedProperty.workflow = updated;
-                }
-                await this.loadWorkflowSummary();
-                if (this.filters.workflowFilter === 'SHORTLISTED' && !updated.shortlisted) {
-                    await this.runRanker();
-                } else {
-                    this.refreshMap(false);
-                }
-            } catch (e) {
-                console.warn('Shortlist update failed', e);
-            }
-        },
-
-        async toggleHideProperty(prop) {
-            const current = !!(prop.workflow && prop.workflow.hidden);
-            try {
-                const updated = await Api.updateWorkflow(prop.listingId, { hidden: !current });
-                prop.workflow = updated;
-                if (this.selectedProperty && this.selectedProperty.listingId === prop.listingId && updated.hidden) {
-                    this.selectedProperty = null;
-                }
-                await this.loadWorkflowSummary();
-                await this.runRanker();
-            } catch (e) {
-                console.warn('Hide toggle failed', e);
-            }
-        },
-
-        isCompared(listingId) {
-            return this.compareIds.includes(listingId);
-        },
-
-        toggleCompare(prop) {
-            const idx = this.compareIds.indexOf(prop.listingId);
-            if (idx !== -1) {
-                this.compareIds.splice(idx, 1);
-            } else {
-                if (this.compareIds.length >= 4) {
-                    this.compareIds.shift();
-                }
-                this.compareIds.push(prop.listingId);
-                this.compareCache[prop.listingId] = prop;
-            }
-        },
-
-        clearComparison() {
-            this.compareIds = [];
-            this.showCompareModal = false;
-        },
-
-        comparedProperties() {
-            return this.compareIds
-                .map(id => this.results.find(r => r.listingId === id) || this.compareCache[id])
-                .filter(Boolean);
-        },
-
-        viewingStatusBadgeText(status) {
-            switch (status) {
-                case 'BOOKED': return '📅 Viewing Booked';
-                case 'VISITED': return '✅ Visited';
-                case 'OFFER_PLACED': return '📝 Offer Placed';
-                default: return '';
-            }
-        },
-
-        async saveModalWorkflow() {
-            if (!this.selectedProperty) return;
-            this.savingWorkflow = true;
-            this.workflowSavedMsg = '';
-            try {
-                const updated = await Api.updateWorkflow(this.selectedProperty.listingId, {
-                    viewingStatus: this.modalViewingStatus,
-                    viewingNotes: this.modalViewingNotes
-                });
+        syncWorkflowAcrossState(listingId, updated) {
+            if (!listingId || !updated) return;
+            const match = (this.results || []).find(r => r.listingId === listingId);
+            if (match) match.workflow = updated;
+            if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
                 this.selectedProperty.workflow = updated;
-                const match = this.results.find(r => r.listingId === this.selectedProperty.listingId);
-                if (match) match.workflow = updated;
-                this.compareCache[this.selectedProperty.listingId] = match || this.selectedProperty;
-                this.workflowSavedMsg = '✓ Saved viewing status & notes to PostgreSQL';
-            } catch (e) {
-                this.workflowSavedMsg = '⚠ Failed to save: ' + e.message;
-            } finally {
-                this.savingWorkflow = false;
             }
-        },
-
-        async onHomeReportFileSelected(event) {
-            const file = event && event.target && event.target.files && event.target.files[0];
-            if (!file || !this.selectedProperty) return;
-            const listingId = this.selectedProperty.listingId;
-            this.hrAnalyzing = true;
-            this.hrStatusMsg = '';
-            this.hrErrorMsg = '';
-            try {
-                const resp = await Api.uploadHomeReportFile(listingId, file);
-                await this.applyHomeReportResponse(listingId, resp);
-            } catch (e) {
-                this.hrErrorMsg = e.message || 'Could not parse Home Report PDF.';
-            } finally {
-                this.hrAnalyzing = false;
-                if (event && event.target) event.target.value = '';
+            if (this.mapPreviewProperty && this.mapPreviewProperty.listingId === listingId) {
+                this.mapPreviewProperty.workflow = updated;
             }
-        },
-
-        async analyzePastedHomeReport() {
-            if (!this.selectedProperty || !this.hrRawText.trim()) return;
-            const listingId = this.selectedProperty.listingId;
-            this.hrAnalyzing = true;
-            this.hrStatusMsg = '';
-            this.hrErrorMsg = '';
-            try {
-                const resp = await Api.analyzeHomeReportText(listingId, this.hrRawText);
-                await this.applyHomeReportResponse(listingId, resp);
-                this.hrRawText = '';
-            } catch (e) {
-                this.hrErrorMsg = e.message || 'Could not analyze Home Report text.';
-            } finally {
-                this.hrAnalyzing = false;
+            if (this.compareCache && this.compareCache[listingId]) {
+                this.compareCache[listingId].workflow = updated;
             }
-        },
-
-        async applyHomeReportResponse(listingId, resp) {
-            if (resp.summaryCounts) {
-                this.workflowSummary = resp.summaryCounts;
-            } else {
-                await this.loadWorkflowSummary();
-            }
-            await this.runRanker();
-            const refreshed = this.results.find(r => r.listingId === listingId);
-            if (refreshed && this.selectedProperty && this.selectedProperty.listingId === listingId) {
-                refreshed.rawDescription = this.selectedProperty.rawDescription;
-                refreshed.llmResponseLog = this.selectedProperty.llmResponseLog;
-                this.selectedProperty = refreshed;
-            } else if (this.selectedProperty && resp.workflow) {
-                this.selectedProperty.workflow = resp.workflow;
-            }
-            this.hrStatusMsg = '✓ Home Report extracted & applied to Scottish Cash/LBTT & Score!';
         },
 
         async fetchEmbeddingStats() {
-            try {
-                this.embeddingStats = await Api.getEmbeddingStats();
-                if (typeof this.embeddingStats.embeddingInProgress === 'boolean') {
-                    this.embeddingInProgress = this.embeddingStats.embeddingInProgress;
+            this.embeddingStats = await Api.getEmbeddingStats();
+            if (typeof this.embeddingStats.embeddingInProgress === 'boolean') {
+                this.embeddingInProgress = this.embeddingStats.embeddingInProgress;
+            }
+        },
+
+        startEmbeddingPoll() {
+            if (this.embedPollTimer) {
+                clearTimeout(this.embedPollTimer);
+                this.embedPollTimer = null;
+            }
+            this.embedPollErrors = 0;
+            const pollEmbeddings = async () => {
+                try {
+                    await this.fetchEmbeddingStats();
+                    this.embedPollErrors = 0;
+                    if (this.embeddingStats && this.embeddingStats.embeddingInProgress) {
+                        this.embedPollTimer = setTimeout(pollEmbeddings, 1500);
+                    } else {
+                        this.embedPollTimer = null;
+                        this.embeddingInProgress = false;
+                        if (this.filters.dynamicCriteria.length > 0) {
+                            this.runRanker();
+                        }
+                    }
+                } catch (e) {
+                    this.embedPollErrors += 1;
+                    if (this.embedPollErrors >= 5) {
+                        this.embedPollTimer = null;
+                        this.embeddingInProgress = false;
+                        this.scrapeStatus = 'Embedding stats polling paused: ' + (e.message || 'network error');
+                    } else {
+                        this.embedPollTimer = setTimeout(pollEmbeddings, 2500);
+                    }
                 }
-            } catch (e) {}
+            };
+            this.embedPollTimer = setTimeout(pollEmbeddings, 1000);
         },
 
         async triggerEmbedAll() {
@@ -360,32 +392,42 @@ window.propertyAgentApp = function propertyAgentApp() {
             try {
                 const res = await Api.triggerEmbedAll();
                 if (!res.ok) {
-                    await this.fetchEmbeddingStats();
+                    try { await this.fetchEmbeddingStats(); } catch (ignored) {}
                     if (!this.embeddingStats.embeddingInProgress) {
                         this.embeddingInProgress = false;
+                    } else {
+                        this.startEmbeddingPoll();
+                    }
+                    if (res.data && res.data.message) {
+                        this.scrapeStatus = res.data.message;
                     }
                     return;
                 }
-                const pollEmbeddings = async () => {
-                    await this.fetchEmbeddingStats();
-                    if (this.embeddingStats && this.embeddingStats.embeddingInProgress) {
-                        setTimeout(pollEmbeddings, 1500);
-                    } else {
-                        this.embeddingInProgress = false;
-                        if (this.filters.dynamicCriteria.length > 0) {
-                            this.runRanker();
-                        }
-                    }
-                };
-                setTimeout(pollEmbeddings, 1000);
+                this.startEmbeddingPoll();
             } catch (e) {
                 this.embeddingInProgress = false;
+                this.scrapeStatus = 'Failed to start vector embedding sync: ' + (e.message || 'error');
             }
         },
 
         async runSemanticSearch() {
             const q = this.semanticQuery.trim();
             if (!q) return;
+
+            if (this.semanticAbortController) {
+                try { this.semanticAbortController.abort(); } catch (e) {}
+            }
+            this.semanticAbortController = new AbortController();
+            const seq = ++this.semanticSequenceId;
+
+            const prevQ = (this.semanticQueryActive || '').trim();
+            if (prevQ && prevQ.toLowerCase() !== q.toLowerCase()) {
+                const prevIdx = this.filters.dynamicCriteria.findIndex(c => c.rule.toLowerCase() === prevQ.toLowerCase());
+                if (prevIdx !== -1) {
+                    this.filters.dynamicCriteria.splice(prevIdx, 1);
+                }
+            }
+
             this.searchingSemantic = true;
             this.semanticQueryActive = q;
 
@@ -396,16 +438,29 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.runRanker();
 
             try {
-                const data = await Api.semanticSearch(q);
-                this.semanticResults = data.results || [];
+                const data = await Api.semanticSearch(q, this.semanticAbortController.signal);
+                if (seq === this.semanticSequenceId) {
+                    this.semanticResults = data.results || [];
+                }
             } catch (e) {
-                this.semanticResults = [];
+                if (e && e.name === 'AbortError') return;
+                if (seq === this.semanticSequenceId) {
+                    this.semanticResults = [];
+                    this.rankStatus = 'Semantic search error: ' + (e.message || 'error');
+                }
             } finally {
-                this.searchingSemantic = false;
+                if (seq === this.semanticSequenceId) {
+                    this.searchingSemantic = false;
+                }
             }
         },
 
         clearSemanticSearch() {
+            if (this.semanticAbortController) {
+                try { this.semanticAbortController.abort(); } catch (e) {}
+            }
+            this.semanticSequenceId++;
+            this.searchingSemantic = false;
             const q = (this.semanticQueryActive || '').toLowerCase();
             this.semanticResults = null;
             this.semanticQuery = '';
@@ -484,6 +539,10 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         initSse() {
+            if (this.sseReconnectTimer) {
+                clearTimeout(this.sseReconnectTimer);
+                this.sseReconnectTimer = null;
+            }
             if (!window.EventSource || this.scrapeEventSource) {
                 if (!window.EventSource) this.startFallbackPollingIfNeeded();
                 return;
@@ -511,7 +570,7 @@ window.propertyAgentApp = function propertyAgentApp() {
 
                         if ((data.newlyIndexedCount || 0) > prevNewly || data.totalIndexedCount !== prevTotal) {
                             await this.loadSuggestions();
-                            await this.triggerRanker(150);
+                            this.triggerRanker(150);
                         }
                         if (wasRunning && !data.running) {
                             this.scrapeStatus = data.statusMessage || '';
@@ -526,6 +585,18 @@ window.propertyAgentApp = function propertyAgentApp() {
                     this.sseConnected = false;
                     if (this.scrapeJob && this.scrapeJob.running) {
                         this.startFallbackPollingIfNeeded();
+                    }
+                    if (es.readyState === EventSource.CLOSED) {
+                        try { es.close(); } catch (err) {}
+                        if (this.scrapeEventSource === es) {
+                            this.scrapeEventSource = null;
+                        }
+                        if (!this.sseReconnectTimer) {
+                            this.sseReconnectTimer = setTimeout(() => {
+                                this.sseReconnectTimer = null;
+                                this.initSse();
+                            }, 5000);
+                        }
                     }
                 };
                 this.scrapeEventSource = es;
@@ -594,6 +665,8 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async openPropertyModal(prop) {
+            if (!prop) return;
+            const listingId = prop.listingId;
             this.selectedProperty = prop;
             this.modalViewingStatus = (prop.workflow && prop.workflow.viewingStatus) ? prop.workflow.viewingStatus : 'NONE';
             this.modalViewingNotes = (prop.workflow && prop.workflow.viewingNotes) ? prop.workflow.viewingNotes : '';
@@ -601,20 +674,33 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.hrStatusMsg = '';
             this.hrErrorMsg = '';
             this.hrRawText = '';
-            this.activeModalPhoto = (prop.allImageUrls && prop.allImageUrls.length > 0)
-                ? prop.allImageUrls[0]
-                : prop.thumbnailUrl;
+            this.modalDetailLoading = false;
+            this.modalDetailError = '';
+            const validPhotos = Array.isArray(prop.allImageUrls)
+                ? prop.allImageUrls.filter(u => this.isRealMediaUrl(u))
+                : [];
+            this.activeModalPhoto = validPhotos.length > 0
+                ? validPhotos[0]
+                : (this.isRealMediaUrl(prop.thumbnailUrl) ? prop.thumbnailUrl : this.placeholderImageUrl);
             if (!prop.rawDescription || !prop.llmResponseLog) {
+                this.modalDetailLoading = true;
                 try {
-                    const detail = await Api.getPropertyDetail(prop.listingId);
-                    prop.rawDescription = detail.rawDescription;
-                    prop.llmResponseLog = detail.llmResponseLog;
-                    if (this.selectedProperty && this.selectedProperty.listingId === prop.listingId) {
-                        this.selectedProperty.rawDescription = detail.rawDescription;
-                        this.selectedProperty.llmResponseLog = detail.llmResponseLog;
+                    const detail = await Api.getPropertyDetail(listingId);
+                    prop.rawDescription = detail.rawDescription || '';
+                    prop.llmResponseLog = detail.llmResponseLog || '';
+                    if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                        this.selectedProperty.rawDescription = prop.rawDescription;
+                        this.selectedProperty.llmResponseLog = prop.llmResponseLog;
                     }
                 } catch (e) {
+                    if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                        this.modalDetailError = 'Could not load full description: ' + (e.message || 'request failed');
+                    }
                     console.warn('Could not fetch full property detail', e);
+                } finally {
+                    if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                        this.modalDetailLoading = false;
+                    }
                 }
             }
         },
@@ -644,11 +730,21 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async runCommuteResearch(prop) {
+            if (!prop) return;
+            const listingId = prop.listingId;
+            if (this.commuteAbortControllers[listingId]) {
+                try { this.commuteAbortControllers[listingId].abort(); } catch (e) {}
+            }
+            const controller = new AbortController();
+            this.commuteAbortControllers[listingId] = controller;
+            const seq = (this.commuteSeqByListing[listingId] || 0) + 1;
+            this.commuteSeqByListing[listingId] = seq;
+
             this.commuteReports = {
                 ...this.commuteReports,
-                [prop.listingId]: {
+                [listingId]: {
                     loading: true,
-                    report: this.commuteReports[prop.listingId] ? this.commuteReports[prop.listingId].report : null,
+                    report: this.commuteReports[listingId] ? this.commuteReports[listingId].report : null,
                     showThinking: false,
                     showDossier: false,
                     hidden: false
@@ -656,13 +752,15 @@ window.propertyAgentApp = function propertyAgentApp() {
             };
             try {
                 const data = await Api.researchCommute(
-                    prop.listingId,
+                    listingId,
                     this.filters.centerLocation,
-                    this.filters.transportModes
+                    this.filters.transportModes,
+                    controller.signal
                 );
+                if (this.commuteSeqByListing[listingId] !== seq) return;
                 this.commuteReports = {
                     ...this.commuteReports,
-                    [prop.listingId]: {
+                    [listingId]: {
                         loading: false,
                         report: data,
                         showThinking: false,
@@ -674,9 +772,11 @@ window.propertyAgentApp = function propertyAgentApp() {
                     await this.loadLogs();
                 }
             } catch (e) {
+                if (e && e.name === 'AbortError') return;
+                if (this.commuteSeqByListing[listingId] !== seq) return;
                 this.commuteReports = {
                     ...this.commuteReports,
-                    [prop.listingId]: {
+                    [listingId]: {
                         loading: false,
                         report: {
                             modelUsed: 'Error',
@@ -690,6 +790,10 @@ window.propertyAgentApp = function propertyAgentApp() {
                         hidden: false
                     }
                 };
+            } finally {
+                if (this.commuteAbortControllers[listingId] === controller) {
+                    delete this.commuteAbortControllers[listingId];
+                }
             }
         },
 
@@ -751,6 +855,9 @@ window.propertyAgentApp = function propertyAgentApp() {
                 if (data.running) {
                     this.startFallbackPollingIfNeeded();
                 }
+            } catch (e) {
+                this.scraping = false;
+                this.scrapeStatus = 'Failed to start LLM re-analysis: ' + (e.message || 'error');
             } finally {
                 this.reanalyzing = false;
             }
@@ -834,7 +941,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.filters.maxDoorToCentralCommuteMins = 60;
             this.filters.maxSecondCommuteMins = 60;
             this.filters.minServicesPerHour = 1;
-            this.filters.maxPrice = Math.max(this.filters.maxPrice, 500000);
+            this.filters.maxPrice = Math.max(Number(this.filters.maxPrice) || 0, 500000);
             this.filters.maxUpfrontCashGbp = 0;
             this.filters.minBedrooms = 1;
             this.filters.requireFreeStationParking = false;
@@ -848,205 +955,8 @@ window.propertyAgentApp = function propertyAgentApp() {
             if (this.chatOpen) this.scrollChat();
         },
 
-        toggleChatDetails() {
-            this.chatShowDetails = !this.chatShowDetails;
-            State.savePersistedChatShowDetails(this.chatShowDetails);
-        },
-
-        persistChatState() {
-            State.savePersistedChatMessages(this.chatMessages);
-            State.savePersistedChatShowDetails(this.chatShowDetails);
-        },
-
-        clearChat() {
-            this.chatMessages = [];
-            this.chatInput = '';
-            this.chatBusy = false;
-            this.chatLiveStatus = '';
-            this.chatLiveTools = [];
-            this.chatLiveThinking = '';
-            this.persistChatState();
-        },
-
-        scrollChat() {
-            this.$nextTick(() => {
-                const el = this.$refs.chatBody;
-                if (el) el.scrollTop = el.scrollHeight;
-            });
-        },
-
-        buildChatContext() {
-            const f = JSON.parse(JSON.stringify(this.filters));
-            f.resultsShown = (this.results || []).length;
-            f.totalIndexedProperties = this.totalIndexedCount;
-            const top = (this.results || []).slice(0, 50).map((r, idx) => ({
-                rank: idx + 1,
-                displayRank: '#' + (idx + 1),
-                listingId: r.listingId,
-                address: r.address,
-                type: r.propertyType,
-                priceGbp: r.priceGbp,
-                bedrooms: r.bedrooms,
-                score: r.overallScore,
-                doorToTargetMins: r.doorToTargetMins,
-                station: r.nearestStationName,
-                stationFreeParking: !!(r.stationProfile && r.stationProfile.freeParkAndRide),
-                stationParkingSpaces: r.stationProfile ? (r.stationProfile.parkAndRideSpaces || 0) : 0,
-                stationParkingFee: r.stationProfile ? (r.stationProfile.parkingFeeSummary || '') : '',
-                stationAccessibilityCategory: r.stationProfile ? (r.stationProfile.accessibilityCategory || '') : '',
-                stationParkingLocation: r.stationProfile ? (r.stationProfile.parkingLocation || '') : '',
-                stationFacilities: r.stationProfile ? (r.stationProfile.stationFacilities || '') : '',
-                stationNearestPaidParking: r.stationProfile ? (r.stationProfile.nearestPaidParking || '') : ''
-            }));
-            return { filters: f, topResults: top };
-        },
-
-        async sendChat() {
-            const text = (this.chatInput || '').trim();
-            if (!text || this.chatBusy) return;
-            const lower = text.toLowerCase();
-            if (text === '/clear' || lower === 'clear' || lower === 'clear chat' || lower === 'clear session' || lower === 'reset chat' || lower === 'reset session') {
-                this.clearChat();
-                return;
-            }
-            if (text === '/thinking' || text === '/actions' || lower === 'show thinking' || lower === 'show actions' || lower === 'view actions' || lower === 'toggle actions') {
-                this.chatShowDetails = !this.chatShowDetails;
-                this.chatMessages.push({
-                    role: 'assistant',
-                    content: this.chatShowDetails ? '⚡ Enabled detailed thinking and tool actions display.' : '👁️ Hidden detailed thinking and tool actions.'
-                });
-                this.persistChatState();
-                this.scrollChat();
-                return;
-            }
-            if (lower === 'hide thinking' || lower === 'hide actions') {
-                this.chatShowDetails = false;
-                this.chatMessages.push({ role: 'assistant', content: '👁️ Hidden detailed thinking and tool actions.' });
-                this.persistChatState();
-                this.scrollChat();
-                return;
-            }
-            this.chatMessages.push({ role: 'user', content: text });
-            this.persistChatState();
-            this.chatInput = '';
-            this.chatBusy = true;
-            this.chatLiveStatus = 'AI is thinking…';
-            this.chatLiveTools = [];
-            this.chatLiveThinking = '';
-            this.scrollChat();
-            try {
-                const ctx = this.buildChatContext();
-                const data = await Api.chatStream({
-                    messages: this.chatMessages.map(m => ({ role: m.role, content: m.content })),
-                    filters: ctx.filters,
-                    topResults: ctx.topResults
-                }, {
-                    onStatus: (msg) => {
-                        this.chatLiveStatus = msg || 'AI is thinking…';
-                        this.scrollChat();
-                    },
-                    onThinking: (th) => {
-                        if (th) {
-                            this.chatLiveThinking = this.chatLiveThinking
-                                ? (this.chatLiveThinking + '\n---\n' + th)
-                                : th;
-                            this.scrollChat();
-                        }
-                    },
-                    onTool: (toolStr) => {
-                        if (toolStr) {
-                            this.chatLiveTools = [...this.chatLiveTools, toolStr];
-                            this.scrollChat();
-                        }
-                    }
-                });
-                const hasClear = (data.actions || []).some(a => a.type === 'clear_session');
-                if (hasClear) {
-                    this.clearChat();
-                    this.chatMessages.push({
-                        role: 'assistant',
-                        content: data.reply || 'AI session cleared. How can I help you afresh?',
-                        tools: data.toolTrace || [],
-                        actions: data.actions || [],
-                        thinking: data.thinking || '',
-                        showDetails: false
-                    });
-                } else {
-                    this.chatMessages.push({
-                        role: 'assistant',
-                        content: data.reply,
-                        tools: data.toolTrace || [],
-                        actions: data.actions || [],
-                        thinking: data.thinking || '',
-                        showDetails: false
-                    });
-                }
-                this.persistChatState();
-                for (const action of (data.actions || [])) {
-                    if (action.type !== 'clear_session') {
-                        await this.applyChatAction(action);
-                    }
-                }
-            } catch (e) {
-                this.chatMessages.push({ role: 'assistant', content: 'Sorry, the assistant request failed: ' + e.message });
-                this.persistChatState();
-            } finally {
-                this.chatBusy = false;
-                this.chatLiveStatus = '';
-                this.chatLiveTools = [];
-                this.chatLiveThinking = '';
-                this.scrollChat();
-            }
-        },
-
-        async applyChatAction(action) {
-            if (!action || !action.type) return;
-            if (action.type === 'apply_filters') {
-                const allowed = ['maxPrice', 'minBedrooms', 'radiusMiles', 'centerLocation', 'maxDoorToCentralCommuteMins',
-                    'minServicesPerHour', 'requireFreeStationParking', 'requireStepFreeCategoryA', 'propertyTypes', 'transportModes',
-                    'secondCenterLocation', 'maxSecondCommuteMins', 'firstTimeBuyer', 'additionalDwelling', 'depositPct',
-                    'maxUpfrontCashGbp', 'workflowFilter'];
-                for (const key of allowed) {
-                    if (action.filters && action.filters[key] !== undefined) {
-                        this.filters[key] = action.filters[key];
-                    }
-                }
-                if (action.filters && action.filters.secondCenterLocation) {
-                    this.showSecondCommuter = true;
-                }
-                if (action.clearCriteria) {
-                    this.filters.dynamicCriteria = [];
-                }
-                for (const c of (action.addCriteria || [])) {
-                    const exists = this.filters.dynamicCriteria.some(x => x.rule.toLowerCase() === c.rule.toLowerCase());
-                    if (!exists) this.filters.dynamicCriteria.unshift({ rule: c.rule, priority: c.priority || 'HIGH' });
-                }
-                this.filters.bypassHardFilters = false;
-                await this.runRanker();
-            } else if (action.type === 'open_property') {
-                const id = action.listingId;
-                let prop = (this.results || []).find(p => String(p.listingId) === String(id));
-                if (!prop) {
-                    try {
-                        prop = await Api.getPropertyDetail(id);
-                    } catch (e) {
-                        console.warn('Could not load property for modal', e);
-                    }
-                }
-                if (prop) {
-                    await this.openPropertyModal(prop);
-                }
-            } else if (action.type === 'refresh_workflow') {
-                await this.loadWorkflowSummary();
-                await this.runRanker();
-            } else if (action.type === 'fetch_started') {
-                this.scrapeBannerDismissed = false;
-                await this.loadScrapeStatus(true);
-                this.startFallbackPollingIfNeeded();
-            } else if (action.type === 'clear_session') {
-                this.clearChat();
-            }
-        },
+        ...(window.PropertyAgentWorkflowMethods || {}),
+        ...(window.PropertyAgentChatMethods || {}),
 
         resetDefaultCriteria() {
             this.filters.bypassHardFilters = false;
@@ -1077,11 +987,10 @@ window.propertyAgentApp = function propertyAgentApp() {
             const seq = ++this.rankSequenceId;
 
             this.ranking = true;
+            void this.loadTransitMapData();
             try {
-                const [data] = await Promise.all([
-                    Api.rankProperties(this.filters, signal),
-                    this.loadTransitMapData()
-                ]);
+                const payload = this.buildSanitizedFilters();
+                const data = await Api.rankProperties(payload, signal);
                 if (seq === this.rankSequenceId) {
                     this.results = data;
                     for (const p of data) {
@@ -1104,7 +1013,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                     await this.loadLogs();
                 }
             } catch (e) {
-                if (e.name === 'AbortError') {
+                if (e && e.name === 'AbortError') {
                     return;
                 }
                 if (seq === this.rankSequenceId) {
@@ -1126,7 +1035,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.scrapeBannerDismissed = false;
             this.scrapeStatus = '';
             try {
-                const data = await Api.triggerScrape(this.filters);
+                const data = await Api.triggerScrape(this.buildSanitizedFilters());
                 this.scrapeJob = State.createDefaultScrapeJob(data);
                 this.scraping = !!data.running;
                 if (typeof data.totalIndexedCount === 'number') {
@@ -1158,10 +1067,18 @@ window.propertyAgentApp = function propertyAgentApp() {
             try {
                 const { ok, data } = await Api.clearDatabase();
                 if (!ok) {
-                    this.scrapeStatus = data.status || 'Cannot clear database right now.';
+                    this.scrapeStatus = (data && data.status) || 'Cannot clear database right now.';
                     await this.loadScrapeStatus();
                     return;
                 }
+                if (this.embedPollTimer) {
+                    clearTimeout(this.embedPollTimer);
+                    this.embedPollTimer = null;
+                }
+                for (const k of Object.keys(this.commuteAbortControllers || {})) {
+                    try { this.commuteAbortControllers[k].abort(); } catch (err) {}
+                }
+                this.commuteAbortControllers = {};
                 this.totalIndexedCount = 0;
                 this.results = [];
                 this.mapPreviewProperty = null;
@@ -1170,6 +1087,9 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.semanticQuery = '';
                 this.semanticQueryActive = '';
                 this.selectedProperty = null;
+                this.compareIds = [];
+                this.compareCache = {};
+                this.showCompareModal = false;
                 this.embeddingInProgress = false;
                 this.embeddingStats = {
                     ...this.embeddingStats,
@@ -1184,13 +1104,15 @@ window.propertyAgentApp = function propertyAgentApp() {
                     targetCenter: this.filters.centerLocation,
                     targetRadiusMiles: this.filters.radiusMiles,
                     currentStep: 'Idle — database cleared',
-                    statusMessage: data.status
+                    statusMessage: (data && data.status) || 'Database cleared.'
                 });
-                this.scrapeStatus = data.status;
+                this.scrapeStatus = (data && data.status) || 'Database cleared.';
                 this.rankStatus = 'Database cleared — 0 properties indexed';
                 this.refreshMap(false);
                 await this.loadSuggestions();
                 await this.loadLogs();
+            } catch (e) {
+                this.scrapeStatus = 'Failed to clear database: ' + (e.message || 'error');
             } finally {
                 this.clearingDb = false;
             }
@@ -1205,6 +1127,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.scrapeStatus = 'Stopping background job...';
             } catch (e) {
                 console.warn('Failed to stop job', e);
+                this.scrapeStatus = 'Failed to stop job: ' + (e.message || 'error');
             }
         }
     };
