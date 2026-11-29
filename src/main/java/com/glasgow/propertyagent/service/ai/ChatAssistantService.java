@@ -218,6 +218,7 @@ public class ChatAssistantService {
                 ));
                 long roundStartMs = System.currentTimeMillis();
                 final boolean[] thinkingStreamedThisRound = new boolean[]{false};
+                pruneConversationToBudget(convo, chatNumCtx);
                 JsonNode resp;
                 try {
                     resp = invokeChatRound(
@@ -240,6 +241,10 @@ public class ChatAssistantService {
                     }
                 }
                 long roundMs = System.currentTimeMillis() - roundStartMs;
+                if (cancelledCheck.getAsBoolean()) {
+                    log.info("Chat stream cancelled by client during round {}", round + 1);
+                    return new ChatResponse("Request cancelled.", actions, trace, accumulatedThinking.toString(), chatModel);
+                }
                 int promptTokens = resp.path("prompt_eval_count").asInt(-1);
                 int evalTokens = resp.path("eval_count").asInt(-1);
                 String doneReason = resp.path("done_reason").asString("");
@@ -264,17 +269,14 @@ public class ChatAssistantService {
                 if (!allowToolsThisRound || !toolCalls.isArray() || toolCalls.size() == 0) {
                     String reply = msg.path("content").asString("").trim();
                     String thinking = accumulatedThinking.toString();
-                    if (reply.contains("<think>") && reply.contains("</think>")) {
+                    if (thinking.isBlank() && reply.contains("<think>") && reply.contains("</think>")) {
                         int start = reply.indexOf("<think>");
                         int end = reply.indexOf("</think>");
                         if (end > start) {
-                            String extracted = reply.substring(start + 7, end).trim();
-                            if (thinking.isBlank()) thinking = extracted;
-                            reply = (reply.substring(0, start) + reply.substring(end + 8)).trim();
+                            thinking = reply.substring(start + 7, end).trim();
                         }
-                    } else if (reply.contains("<think>")) {
-                        reply = reply.replaceAll("(?s)<think>.*$", "").trim();
                     }
+                    reply = OllamaPromptTemplates.stripThinkTags(reply);
                     if (reply.isEmpty()) {
                         log.warn("Chat produced empty content after {} round(s) (tools={})", round + 1, trace);
                         reply = "I couldn't produce an answer — please try rephrasing.";
@@ -460,6 +462,73 @@ public class ChatAssistantService {
         return -1;
     }
 
+    public static int pruneConversationToBudget(List<Map<String, Object>> convo, int numCtx) {
+        if (convo == null || convo.size() <= 2) {
+            return convo == null ? 0 : totalConvoChars(convo);
+        }
+        int maxPromptChars = Math.max(8_000, (numCtx - 3_800) * 3);
+        int totalChars = totalConvoChars(convo);
+        if (totalChars <= maxPromptChars) {
+            return totalChars;
+        }
+
+        int latestUserIdx = -1;
+        for (int i = convo.size() - 1; i >= 1; i--) {
+            if ("user".equalsIgnoreCase(String.valueOf(convo.get(i).get("role")))) {
+                latestUserIdx = i;
+                break;
+            }
+        }
+        int protectedStart = latestUserIdx > 0 ? latestUserIdx : Math.max(1, convo.size() - 2);
+
+        // Phase 1: Drop oldest complete turn units (user + following assistant/tool messages) before the active user turn
+        while (totalChars > maxPromptChars && protectedStart > 1) {
+            Map<String, Object> removed = convo.remove(1);
+            protectedStart--;
+            totalChars -= msgCharLen(removed);
+            while (protectedStart > 1 && !"user".equalsIgnoreCase(String.valueOf(convo.get(1).get("role")))) {
+                Map<String, Object> follow = convo.remove(1);
+                protectedStart--;
+                totalChars -= msgCharLen(follow);
+            }
+        }
+
+        // Phase 2: Trim bulky earlier tool responses in the active round if still over budget
+        if (totalChars > maxPromptChars) {
+            for (int i = protectedStart + 1; i < convo.size() - 1 && totalChars > maxPromptChars; i++) {
+                Map<String, Object> msg = convo.get(i);
+                if ("tool".equalsIgnoreCase(String.valueOf(msg.get("role")))) {
+                    String content = String.valueOf(msg.getOrDefault("content", ""));
+                    if (content.length() > 1200) {
+                        String shortened = truncate(content, 1200);
+                        totalChars -= (content.length() - shortened.length());
+                        Map<String, Object> updated = new LinkedHashMap<>(msg);
+                        updated.put("content", shortened);
+                        convo.set(i, updated);
+                    }
+                }
+            }
+        }
+        return totalChars;
+    }
+
+    private static int totalConvoChars(List<Map<String, Object>> convo) {
+        int sum = 0;
+        for (Map<String, Object> m : convo) {
+            sum += msgCharLen(m);
+        }
+        return sum;
+    }
+
+    private static int msgCharLen(Map<String, Object> m) {
+        if (m == null) return 0;
+        Object c = m.get("content");
+        int len = c == null ? 0 : String.valueOf(c).length();
+        Object tc = m.get("tool_calls");
+        if (tc != null) len += String.valueOf(tc).length();
+        return len + 24;
+    }
+
     private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools) {
         return buildOllamaBody(convo, withTools, false);
     }
@@ -542,13 +611,30 @@ public class ChatAssistantService {
             int n = 1;
             for (Map<String, Object> r : top) {
                 if (n > 10) break;
+                Object targetObj = r.get("targetDestination");
+                String targetLabel = !str(targetObj).isBlank()
+                    ? str(targetObj)
+                    : (request.filters() != null && !str(request.filters().get("centerLocation")).isBlank()
+                        ? str(request.filters().get("centerLocation"))
+                        : "Glasgow Central");
+                String mode = str(r.get("bestTransitMode"));
+                String stop = !str(r.get("transitStopName")).isBlank() ? str(r.get("transitStopName")) : str(r.get("station"));
                 sb.append("Property #").append(n)
                   .append(" -> listing_id: \"").append(r.get("listingId")).append("\"")
                   .append(", Address: \"").append(r.get("address")).append("\"")
                   .append(", Price: £").append(r.get("priceGbp"))
                   .append(", Type: ").append(r.get("type"))
                   .append(", Score: ").append(r.get("score"))
-                  .append(", Commute: ").append(r.get("doorToTargetMins")).append(" mins to Central via ").append(r.get("station"));
+                  .append(", Commute: ").append(r.get("doorToTargetMins")).append(" mins to ").append(targetLabel);
+                if (!mode.isBlank() || !stop.isBlank()) {
+                    sb.append(" via ");
+                    if (!mode.isBlank()) {
+                        sb.append(mode);
+                        if (!stop.isBlank()) sb.append(" (").append(stop).append(")");
+                    } else {
+                        sb.append(stop);
+                    }
+                }
                 Object catObj = r.get("stationAccessibilityCategory");
                 Object spacesObj = r.get("stationParkingSpaces");
                 Object freeObj = r.get("stationFreeParking");
@@ -610,7 +696,7 @@ public class ChatAssistantService {
                 case "clear_session" -> toolClearSession(args, actions);
                 case "web_search" -> toolWebSearch(args);
                 case "fetch_webpage" -> toolFetchWebpage(args);
-                default -> "{\"error\":\"Unknown tool: " + name + "\"}";
+                default -> safeJson(Map.of("error", "Unknown tool: " + name));
             };
         } catch (Exception e) {
             log.warn("Chat tool '{}' failed: {}", name, e.getMessage());
@@ -736,8 +822,23 @@ public class ChatAssistantService {
                         m.put("stationProfile", stationDetails);
                     }
                 }
-                m.put("description", truncate(String.valueOf(rs.getString("raw_description")), 1500));
-                m.put("extractedMetadata", truncate(String.valueOf(rs.getString("metadata_json")), 1200));
+                String rawDesc = rs.getString("raw_description");
+                m.put("description", truncate(rawDesc == null ? "" : rawDesc, 1500));
+                String metaRaw = rs.getString("metadata_json");
+                if (metaRaw != null && !metaRaw.isBlank()) {
+                    try {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> parsedMeta = objectMapper.readValue(metaRaw, Map.class);
+                        Object hl = parsedMeta.get("extractedHighlights");
+                        if (hl instanceof List<?> hlList && hlList.size() > 10) {
+                            parsedMeta = new LinkedHashMap<>(parsedMeta);
+                            parsedMeta.put("extractedHighlights", hlList.subList(0, 10));
+                        }
+                        m.put("extractedMetadata", parsedMeta);
+                    } catch (Exception ex) {
+                        m.put("extractedMetadataRaw", truncate(metaRaw, 1200));
+                    }
+                }
                 m.put("url", rs.getString("rightmove_url"));
                 return m;
             }).list();
@@ -795,11 +896,12 @@ public class ChatAssistantService {
                     m.put("extractedFeaturesRaw", metaRaw);
                 }
                 String llmLog = rs.getString("llm_response_log");
-                m.put("visionAndReasoningTranscript", extractFocusedTranscript(llmLog, effectiveFocus, 6000));
-                m.put("descriptionExcerpt", truncate(String.valueOf(rs.getString("raw_description")), 1000));
+                m.put("visionAndReasoningTranscript", extractFocusedTranscript(llmLog, effectiveFocus, 3500));
+                String rawDesc = rs.getString("raw_description");
+                m.put("descriptionExcerpt", truncate(rawDesc == null ? "" : rawDesc, 1000));
                 return m;
             }).list();
-        return rows.isEmpty() ? "{\"error\":\"No property with listing_id " + id + "\"}" : safeJson(rows.get(0));
+        return rows.isEmpty() ? safeJson(Map.of("error", "No property with listing_id " + id)) : safeJson(rows.get(0));
     }
 
     private String toolGetStationInfo(Map<String, Object> args) {
@@ -1079,14 +1181,14 @@ public class ChatAssistantService {
                 log.debug("Workflow listing existence check fallback ({}): {}", listingId, dbEx.getMessage());
             }
         }
-        Boolean shortlisted = args.get("shortlisted") instanceof Boolean b ? b : null;
-        Boolean hidden = args.get("hidden") instanceof Boolean b ? b : null;
+        Boolean shortlisted = parseOptionalBoolean(args.get("shortlisted"));
+        Boolean hidden = parseOptionalBoolean(args.get("hidden"));
         String rawVs = str(args.get("viewing_status")).toUpperCase(Locale.ROOT);
         String viewingStatus = VALID_VIEWING_STATUSES.contains(rawVs) ? rawVs : null;
         String notes = str(args.get("notes"));
         if (notes.isBlank()) notes = str(args.get("buyer_notes"));
-        Integer hrValuation = args.get("home_report_valuation_gbp") instanceof Number n ? n.intValue() : null;
-        Double floorArea = args.get("floor_area_sqm") instanceof Number n ? n.doubleValue() : null;
+        Integer hrValuation = parseOptionalInt(args.get("home_report_valuation_gbp"));
+        Double floorArea = parseOptionalDouble(args.get("floor_area_sqm"));
 
         BuyerWorkflowService.WorkflowUpdateRequest req = new BuyerWorkflowService.WorkflowUpdateRequest(
             shortlisted,
@@ -1114,7 +1216,7 @@ public class ChatAssistantService {
         String listingId = resolveListingId(rawId, topResults, jdbcClient);
         if (listingId.isBlank()) return "{\"error\":\"listing_id is required\"}";
         actions.add(Map.of("type", "open_property", "listingId", listingId));
-        return "{\"status\":\"queued\",\"note\":\"UI will open modal for listing " + listingId + "\"}";
+        return safeJson(Map.of("status", "queued", "note", "UI will open modal for listing " + listingId));
     }
 
     private String resolveListingId(String rawId, List<Map<String, Object>> topResults, JdbcClient client) {
@@ -1196,14 +1298,31 @@ public class ChatAssistantService {
         putInt(filters, args, "minBedrooms", 0, 15);
         putInt(filters, args, "maxDoorToCentralCommuteMins", 5, 240);
         putInt(filters, args, "minServicesPerHour", 0, 60);
-        if (args.get("radiusMiles") instanceof Number n) {
-            double r = n.doubleValue();
-            if (r >= 0.5 && r <= 50.0) filters.put("radiusMiles", r);
+        Double radius = parseOptionalDouble(args.get("radiusMiles"));
+        if (radius != null && radius >= 0.5 && radius <= 50.0) {
+            filters.put("radiusMiles", radius);
         }
         String center = str(args.get("centerLocation"));
         if (!center.isBlank()) filters.put("centerLocation", center);
-        if (args.get("requireFreeStationParking") instanceof Boolean b) filters.put("requireFreeStationParking", b);
-        if (args.get("requireStepFreeCategoryA") instanceof Boolean b) filters.put("requireStepFreeCategoryA", b);
+        Boolean reqPr = parseOptionalBoolean(args.get("requireFreeStationParking"));
+        if (reqPr != null) filters.put("requireFreeStationParking", reqPr);
+        Boolean reqCatA = parseOptionalBoolean(args.get("requireStepFreeCategoryA"));
+        if (reqCatA != null) filters.put("requireStepFreeCategoryA", reqCatA);
+        if (args.containsKey("secondCenterLocation")) {
+            filters.put("secondCenterLocation", str(args.get("secondCenterLocation")));
+        }
+        putInt(filters, args, "maxSecondCommuteMins", 5, 240);
+        putInt(filters, args, "depositPct", 0, 100);
+        Boolean ftb = parseOptionalBoolean(args.get("firstTimeBuyer"));
+        if (ftb != null) filters.put("firstTimeBuyer", ftb);
+        Boolean ads = parseOptionalBoolean(args.get("additionalDwelling"));
+        if (ads != null) filters.put("additionalDwelling", ads);
+        putInt(filters, args, "maxUpfrontCashGbp", 0, 10_000_000);
+        putInt(filters, args, "offersOverPremiumPct", -20, 50);
+        String workflowFilter = str(args.get("workflowFilter")).toUpperCase(Locale.ROOT);
+        if (Set.of("ALL", "SHORTLISTED", "HIDDEN").contains(workflowFilter)) {
+            filters.put("workflowFilter", workflowFilter);
+        }
         List<String> types = stringList(args.get("propertyTypes")).stream().filter(VALID_PROPERTY_TYPES::contains).toList();
         if (!types.isEmpty()) filters.put("propertyTypes", types);
         List<String> modes = stringList(args.get("transportModes")).stream().filter(VALID_TRANSPORT_MODES::contains).toList();
@@ -1219,7 +1338,7 @@ public class ChatAssistantService {
                 }
             }
         }
-        boolean clear = Boolean.TRUE.equals(args.get("clearCriteria"));
+        boolean clear = Boolean.TRUE.equals(parseOptionalBoolean(args.get("clearCriteria")));
 
         if (filters.isEmpty() && add.isEmpty() && !clear) return "{\"error\":\"No valid filter changes supplied\"}";
 
@@ -1293,14 +1412,45 @@ public class ChatAssistantService {
 
     // ------------------------------------------------------------------ helpers
 
+    private static Boolean parseOptionalBoolean(Object v) {
+        if (v instanceof Boolean b) return b;
+        if (v instanceof String s) {
+            String t = s.trim().toLowerCase(Locale.ROOT);
+            if ("true".equals(t) || "yes".equals(t) || "1".equals(t)) return Boolean.TRUE;
+            if ("false".equals(t) || "no".equals(t) || "0".equals(t)) return Boolean.FALSE;
+        }
+        return null;
+    }
+
+    private static Integer parseOptionalInt(Object v) {
+        if (v instanceof Number n) return n.intValue();
+        if (v instanceof String s) {
+            String t = s.trim().replace(",", "").replace("£", "");
+            if (t.matches("-?\\d{1,9}")) {
+                try { return Integer.parseInt(t); } catch (NumberFormatException ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static Double parseOptionalDouble(Object v) {
+        if (v instanceof Number n) return n.doubleValue();
+        if (v instanceof String s) {
+            String t = s.trim().replace(",", "");
+            if (!t.isEmpty()) {
+                try {
+                    double d = Double.parseDouble(t);
+                    if (Double.isFinite(d)) return d;
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return null;
+    }
+
     private static void putInt(Map<String, Object> out, Map<String, Object> args, String key, int min, int max) {
-        Object v = args.get(key);
-        if (v instanceof Number n) {
-            int i = n.intValue();
-            if (i >= min && i <= max) out.put(key, i);
-        } else if (v instanceof String s && s.matches("\\d{1,9}")) {
-            int i = Integer.parseInt(s);
-            if (i >= min && i <= max) out.put(key, i);
+        Integer i = parseOptionalInt(args.get(key));
+        if (i != null && i >= min && i <= max) {
+            out.put(key, i);
         }
     }
 

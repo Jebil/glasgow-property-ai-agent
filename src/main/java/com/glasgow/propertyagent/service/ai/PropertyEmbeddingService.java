@@ -11,7 +11,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
@@ -19,6 +18,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,6 +45,10 @@ public class PropertyEmbeddingService {
     private final Cache<String, Map<String, PropertyEmbeddingMatch>> criteriaBatchCache = Caffeine.newBuilder()
             .maximumSize(250)
             .expireAfterWrite(Duration.ofMinutes(30))
+            .build();
+    private final Cache<String, Boolean> negativeCriteriaCache = Caffeine.newBuilder()
+            .maximumSize(250)
+            .expireAfterWrite(Duration.ofSeconds(30))
             .build();
 
     public record SemanticSearchResult(
@@ -142,9 +146,13 @@ public class PropertyEmbeddingService {
         if (cached != null) {
             return cached;
         }
+        if (Boolean.TRUE.equals(negativeCriteriaCache.getIfPresent(canonicalKey))) {
+            return Map.of();
+        }
 
         float[] queryVec = generateQueryEmbedding(rule.trim());
         if (queryVec == null || queryVec.length != EXPECTED_EMBEDDING_DIMS) {
+            negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
             return Map.of();
         }
         String vecStr = vectorToString(queryVec);
@@ -158,7 +166,7 @@ public class PropertyEmbeddingService {
                 FROM property_embeddings pe
                 WHERE pe.embedding IS NOT NULL
                 ORDER BY pe.embedding <=> ?::vector
-                LIMIT 250
+                LIMIT 1000
             ),
             fts_hits AS (
                 SELECT pe.listing_id, pe.chunk_type, pe.chunk_text, pe.image_ref,
@@ -168,7 +176,7 @@ public class PropertyEmbeddingService {
                 WHERE pe.embedding IS NOT NULL
                   AND pe.chunk_tsv @@ websearch_to_tsquery('english', ?)
                 ORDER BY fts_rank DESC
-                LIMIT 250
+                LIMIT 1000
             ),
             merged AS (
                 SELECT * FROM vec_hits
@@ -184,28 +192,36 @@ public class PropertyEmbeddingService {
 
         try {
             Map<String, PropertyEmbeddingMatch> map = new HashMap<>();
-            jdbcTemplate.query(sql, rs -> {
-                String lid = rs.getString("listing_id");
-                map.put(lid, new PropertyEmbeddingMatch(
-                    rs.getDouble("similarity"),
-                    rs.getString("chunk_type"),
-                    rs.getString("chunk_text"),
-                    rs.getString("image_ref")
-                ));
-            }, vecStr, lexicalQuery, vecStr, vecStr, lexicalQuery, lexicalQuery);
+            executeWithHnswScan(() -> {
+                jdbcTemplate.query(sql, rs -> {
+                    String lid = rs.getString("listing_id");
+                    map.put(lid, new PropertyEmbeddingMatch(
+                        rs.getDouble("similarity"),
+                        rs.getString("chunk_type"),
+                        rs.getString("chunk_text"),
+                        rs.getString("image_ref")
+                    ));
+                }, vecStr, lexicalQuery, vecStr, vecStr, lexicalQuery, lexicalQuery);
+                return null;
+            });
 
             if (!map.isEmpty()) {
                 criteriaBatchCache.put(canonicalKey, map);
+                negativeCriteriaCache.invalidate(canonicalKey);
+            } else {
+                negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
             }
             return map;
         } catch (Exception e) {
             log.warn("Batch criteria query failed for '{}': {}", lexicalQuery, e.getMessage());
+            negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
             return Map.of();
         }
     }
 
     public void clearCriteriaBatchCache() {
         criteriaBatchCache.invalidateAll();
+        negativeCriteriaCache.invalidateAll();
     }
 
     /**
@@ -281,7 +297,20 @@ public class PropertyEmbeddingService {
         return combined;
     }
 
-    @Transactional
+    private <T> T executeWithHnswScan(Supplier<T> queryAction) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> {
+                try {
+                    jdbcTemplate.execute("SET LOCAL hnsw.iterative_scan = relaxed_order");
+                    jdbcTemplate.execute("SET LOCAL hnsw.ef_search = 200");
+                } catch (Exception ignored) {
+                }
+                return queryAction.get();
+            });
+        }
+        return queryAction.get();
+    }
+
     public int embedProperty(IndexedPropertyEntity entity) {
         if (entity == null || entity.getListingId() == null || jdbcTemplate == null) return 0;
         String listingId = entity.getListingId();
@@ -369,9 +398,10 @@ public class PropertyEmbeddingService {
         String rawDesc = entity.getRawDescription();
         if (rawDesc != null && !rawDesc.isBlank()) {
             String[] paragraphs = rawDesc.split("(\\r?\\n){2,}");
+            StringBuilder shortBuf = new StringBuilder();
             for (String p : paragraphs) {
                 String cleaned = p.replaceAll("[\\r\\n]+", " ").trim();
-                if (cleaned.length() <= 40) {
+                if (cleaned.isEmpty()) {
                     continue;
                 }
                 String lower = cleaned.toLowerCase(Locale.ROOT);
@@ -379,9 +409,27 @@ public class PropertyEmbeddingService {
                 if (cleaned.length() < 90 && (lower.startsWith("epc") || lower.startsWith("council tax"))) {
                     continue;
                 }
+                if (cleaned.length() <= 40) {
+                    if (shortBuf.length() > 0) {
+                        shortBuf.append("; ");
+                    }
+                    shortBuf.append(cleaned);
+                    if (shortBuf.length() >= 350) {
+                        list.add(new ChunkRecord("DESCRIPTION", "Key Features: " + shortBuf, null));
+                        shortBuf.setLength(0);
+                    }
+                    continue;
+                }
+                if (shortBuf.length() >= 15) {
+                    list.add(new ChunkRecord("DESCRIPTION", "Key Features: " + shortBuf, null));
+                    shortBuf.setLength(0);
+                }
                 for (String subChunk : splitParagraphIntoSentenceChunks(cleaned, 600)) {
                     list.add(new ChunkRecord("DESCRIPTION", subChunk, null));
                 }
+            }
+            if (shortBuf.length() >= 15) {
+                list.add(new ChunkRecord("DESCRIPTION", "Key Features: " + shortBuf, null));
             }
         }
 
@@ -530,7 +578,7 @@ public class PropertyEmbeddingService {
         """;
 
         try {
-            return jdbcTemplate.query(sql, (rs, rowNum) -> new SemanticSearchResult(
+            return executeWithHnswScan(() -> jdbcTemplate.query(sql, (rs, rowNum) -> new SemanticSearchResult(
                     rs.getString("listing_id"),
                     rs.getString("title"),
                     rs.getString("address"),
@@ -544,7 +592,7 @@ public class PropertyEmbeddingService {
                     rs.getDouble("similarity"),
                     rs.getString("nearest_station_name"),
                     rs.getInt("estimated_door_to_central_mins")
-            ), vecStr, lexicalQuery, vecStr, vecStr, lexicalQuery, lexicalQuery, minSimilarity, maxResults);
+            ), vecStr, lexicalQuery, vecStr, vecStr, lexicalQuery, lexicalQuery, minSimilarity, maxResults));
         } catch (Exception e) {
             log.error("Semantic search failed: {}", e.getMessage(), e);
             return List.of();
@@ -561,7 +609,7 @@ public class PropertyEmbeddingService {
             Set<String> freshEmbedded = forceReembed
                 ? Set.of()
                 : new HashSet<>(jdbcTemplate.queryForList(
-                    "SELECT DISTINCT listing_id FROM property_embeddings WHERE embedding_stale = FALSE", String.class));
+                    "SELECT listing_id FROM property_embeddings GROUP BY listing_id HAVING BOOL_AND(embedding_stale = FALSE)", String.class));
 
             List<String> allIds = propertyRepository.findAllListingIds();
             List<String> targetIds = forceReembed

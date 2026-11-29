@@ -157,8 +157,9 @@ public final class VisionImagePreprocessor {
             int width = oriented.getWidth();
             int height = oriented.getHeight();
 
-            // Zero-copy fast path: already upright standard JPEG or PNG within dimension cap and under 600KB
-            if (!isWebp && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
+            // Zero-copy fast path: already upright opaque standard JPEG or PNG within dimension cap and under 600KB
+            if (!isWebp && format != DetectedFormat.GIF && !oriented.getColorModel().hasAlpha()
+                    && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
                     && Files.size(imageFile) < 600_000) {
                 return Files.readAllBytes(imageFile);
             }
@@ -221,8 +222,9 @@ public final class VisionImagePreprocessor {
             int width = oriented.getWidth();
             int height = oriented.getHeight();
 
-            // Zero-copy fast path for small upright JPEGs/PNGs/GIFs
-            if (!isWebp && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
+            // Zero-copy fast path for small upright opaque JPEGs/PNGs
+            if (!isWebp && format != DetectedFormat.GIF && !oriented.getColorModel().hasAlpha()
+                    && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
                     && Files.size(imageFile) < 300_000) {
                 return Files.readAllBytes(imageFile);
             }

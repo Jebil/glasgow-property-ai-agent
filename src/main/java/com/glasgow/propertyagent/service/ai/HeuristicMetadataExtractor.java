@@ -45,6 +45,11 @@ public class HeuristicMetadataExtractor {
         Pattern.CASE_INSENSITIVE
     );
 
+    private static final Pattern STUDY_RECONCILE_PATTERN = Pattern.compile(
+        "\\b(?:study\\s+room|home\\s+office|dedicated\\s+office|study/bedroom|bedroom/study|study|office\\s+(?:room|space|area|is\\b|\\d))\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
     private static final Pattern NON_RESIDENTIAL_OFFICE_PATTERN = Pattern.compile(
         "\\b(?:post|sorting|estate|ticket|booking|council|solicitors?|branch|head|box|sales|letting)\\s+office\\b",
         Pattern.CASE_INSENSITIVE
@@ -121,16 +126,60 @@ public class HeuristicMetadataExtractor {
     );
 
     private static final Pattern EPC_EXTRACT_GROUP = Pattern.compile(
-        "(?i)\\bepc\\b(?:\\s*(?:rating|band|grade|score|certificate))?(?:\\s*(?:is|of|:|-|–)\\s*|\\s+(?:band|rating|grade)\\s+)((?-i:[A-G]))\\b"
+        "(?i)\\bepc\\b(?:\\s*(?:rating|band|grade|score|certificate))?(?:\\s*(?:is|of|:|-|–)\\s*|\\s+(?:band|rating|grade)\\s+)((?-i:[A-G]))\\b(?!\\s+[a-z])"
     );
 
     private static final Pattern DIRECT_NEGATION_PATTERN = Pattern.compile(
-        "\\b(?:no|not|without|lacks?|lacking|neither|nor|absent|none|non[-\\s]+)\\s*(?:a|an|any|the)?\\s*$",
+        "(?:\\b(?:no|not|without|lacks?|lacking|neither|nor|absent|none|non[-\\s]+)\\s*(?:a|an|any|the)?\\s*$"
+        + "|\\b(?:does\\s+not|doesn't|do\\s+not|don't)\\s+(?:have|include|feature|contain|offer|benefit\\s+from)\\s*(?:a|an|any|the)?\\s*$"
+        + "|\\bno\\s+(?:sign|evidence|mention)\\s+of\\s*(?:a|an|any|the)?\\s*$)",
         Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern OR_LIST_NEGATION_PATTERN = Pattern.compile(
         "\\b(?:no|neither|without|lacks?|lacking)\\s+[^.;,\\n\\r]{1,28}\\b(?:or|nor)\\s+(?:a|an|any|the)?\\s*$",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern TRAILING_ABSENCE_PATTERN = Pattern.compile(
+        "(?:is|are|:|-)?\\s*(?:not\\s+(?:shown|marked|present|mentioned|confirmed|indicated|featured|detailed|visible|feasible|discernible|provided|included|available)|absent|missing|none\\b|unavailable|(?:feasibility\\s+)?depends\\s+on\\s+external\\s+planning)",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern ENSUITE_EVIDENCE_PATTERN = Pattern.compile(
+        "\\b(?:en-?suite|en\\s+suite|master\\s+en|jack\\s*(?:&|and)\\s*jill)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern DOWNSTAIRS_WC_HALL_PATTERN = Pattern.compile(
+        "(?:(?:entrance\\s+hall(?:way)?|reception\\s+hall(?:way)?|hallway|hall|vestibule|ground\\s+floor|lower\\s+level)\\b[^.;\\n]{0,90}\\b(?:w\\.?c\\.?|toilet|cloakroom)\\b|\\bw\\.?c\\.?\\s*(?:is\\s*)?\\(?\\s*\\d+(?:\\.\\d+)?\\s*(?:m\\b|'|ft\\b))",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern GARDEN_DOOR_EVIDENCE_PATTERN = Pattern.compile(
+        "\\b(?:french\\s+doors|patio\\s+doors|bi-?fold(?:\\s+doors)?|sliding\\s+(?:glass\\s+)?doors|doors\\s+opening\\s+directly\\s+onto|direct\\s+(?:rear\\s+)?garden\\s+access|direct\\s+access\\s+to\\s+(?:the\\s+)?(?:rear\\s+)?garden)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern LIVING_GARDEN_DOORS_PATTERN = Pattern.compile(
+        "(?:\\b(?:lounge|living\\s+room|living\\s+area|family\\s+room|sitting\\s+room|sun\\s+room)\\b[^.;\\n]{0,80}\\b(?:french\\s+doors|patio\\s+doors|bi-?fold(?:\\s+doors)?|sliding\\s+(?:glass\\s+)?doors|doors\\s+(?:leading|opening)\\s+(?:to|onto)|direct\\s+(?:rear\\s+)?garden\\s+access|direct\\s+access\\s+to\\s+(?:the\\s+)?(?:rear\\s+)?garden)\\b"
+        + "|\\b(?:french\\s+doors|patio\\s+doors|bi-?fold(?:\\s+doors)?|sliding\\s+(?:glass\\s+)?doors)\\b[^.;\\n]{0,60}\\b(?:lounge|living\\s+room|living\\s+area|family\\s+room|sitting\\s+room|sun\\s+room)\\b)",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern KITCHEN_GARDEN_DOORS_PATTERN = Pattern.compile(
+        "(?:\\b(?:kitchen|dining|diner)\\b[^.;\\n]{0,70}\\b(?:french\\s+doors|patio\\s+doors|bi-?fold(?:\\s+doors)?|sliding\\s+(?:glass\\s+)?doors|doors\\s+(?:leading|opening)\\s+(?:to|onto)|access\\s+to\\s+(?:the\\s+)?(?:rear\\s+)?garden)\\b"
+        + "|\\b(?:french\\s+doors|patio\\s+doors|bi-?fold(?:\\s+doors)?|sliding\\s+(?:glass\\s+)?doors)\\b[^.;\\n]{0,50}\\b(?:kitchen|dining|diner)\\b)",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern EXTENSION_EVIDENCE_PATTERN = Pattern.compile(
+        "\\b(?:extension|extend\\s+outward|scope\\s+to\\s+extend|potential\\s+to\\s+extend|generous\\s+plot|corner\\s+plot|substantial\\s+plot|large\\s+rear\\s+garden|spacious\\s+rear\\s+garden|rear\\s+outward\\s+extension\\s+is\\s+feasible)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern DRIVEWAY_OR_PARKING_EVIDENCE_PATTERN = Pattern.compile(
+        "\\b(?:driveway|monoblock(?:\\s+drive)?|tarmac\\s+drive|paved\\s+drive(?:way)?|gravel\\s+drive(?:way)?|block[-\\s]+paved(?:\\s+drive(?:way)?)?|hardstanding|private\\s+drive|off[-\\s]+street\\s+parking|off[-\\s]+road\\s+parking|allocated\\s+parking|dedicated\\s+parking|private\\s+parking|residents?\\s+parking|allocated\\s+space|parking\\s+space|parking\\s+bay|parking\\s+for\\s+\\d+\\s+cars?|car\\s*port|garage)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -191,16 +240,23 @@ public class HeuristicMetadataExtractor {
         // Parse EPC safely against original-cased text (while accepting explicit "Band b" / ": c" with separator)
         Matcher epcMatcher = EPC_EXTRACT_GROUP.matcher(rawText);
         String epcRating = null;
-        if (epcMatcher.find() && !isNegatedMatch(rawText, epcMatcher.start())) {
-            epcRating = epcMatcher.group(1).toUpperCase(Locale.ROOT);
-        } else {
+        while (epcMatcher.find()) {
+            if (!isNegatedMatch(rawText, epcMatcher.start())) {
+                epcRating = epcMatcher.group(1).toUpperCase(Locale.ROOT);
+                break;
+            }
+        }
+        if (epcRating == null) {
             // Also accept explicit lowercase band after explicit "epc rating:" / "epc band "
             Matcher lowerExplicit = Pattern.compile(
                 "\\bepc\\s+(?:rating|band|grade)\\s*(?:is|of|:|-|–)\\s*([a-g])\\b",
                 Pattern.CASE_INSENSITIVE
             ).matcher(rawText);
-            if (lowerExplicit.find() && !isNegatedMatch(rawText, lowerExplicit.start())) {
-                epcRating = lowerExplicit.group(1).toUpperCase(Locale.ROOT);
+            while (lowerExplicit.find()) {
+                if (!isNegatedMatch(rawText, lowerExplicit.start())) {
+                    epcRating = lowerExplicit.group(1).toUpperCase(Locale.ROOT);
+                    break;
+                }
             }
         }
 
@@ -344,5 +400,196 @@ public class HeuristicMetadataExtractor {
         return DIRECT_NEGATION_PATTERN.matcher(prefix).find()
             || OR_LIST_NEGATION_PATTERN.matcher(prefix).find()
             || prefix.trim().toLowerCase(Locale.ROOT).matches("^(?:.*\\s+)?(?:no|not|without|lacks|lacking|none|neither)$");
+    }
+
+    /**
+     * Extracts only the raw floorplan and per-photo vision notes from a stored {@code llm_response_log},
+     * stripping the synthesized JSON section so reconciliation checks never self-match JSON keys.
+     */
+    public static String extractPreJsonVisionNotes(String llmResponseLog) {
+        if (llmResponseLog == null || llmResponseLog.isBlank()) {
+            return "";
+        }
+        int cutIdx = llmResponseLog.length();
+        for (String marker : new String[]{
+            "=== FINAL SYNTHESIZED LLM JSON",
+            "=== FINAL JSON",
+            "=== ARCHITECTURAL REASONING",
+            "=== JSON SYNTHESIS FALLBACK"
+        }) {
+            int idx = llmResponseLog.indexOf(marker);
+            if (idx >= 0 && idx < cutIdx) {
+                cutIdx = idx;
+            }
+        }
+        return llmResponseLog.substring(0, cutIdx).trim();
+    }
+
+    /**
+     * Deterministically verifies LLM-synthesized boolean/count flags against listing text and pre-JSON vision notes,
+     * curbing small-model boolean hallucinations (e.g. marking hasMasterEnsuite=true from a family bathroom).
+     */
+    public ExtractedPropertyMetadata reconcileLlmMetadata(
+            ExtractedPropertyMetadata llmMeta,
+            String rawDescription,
+            String visionNotesText) {
+        if (llmMeta == null) {
+            return null;
+        }
+        String combined = (rawDescription != null ? rawDescription : "")
+            + "\n"
+            + (visionNotesText != null ? visionNotesText : "");
+        if (combined.isBlank()) {
+            return llmMeta;
+        }
+
+        boolean wc = Boolean.TRUE.equals(llmMeta.hasDownstairsWc())
+            && (hasPositiveEvidence(combined, WC_PATTERN) || hasPositiveDownstairsHallWc(combined));
+
+        boolean ensuite = Boolean.TRUE.equals(llmMeta.hasMasterEnsuite())
+            && hasPositiveEvidence(combined, ENSUITE_EVIDENCE_PATTERN);
+
+        boolean directLivingGarden = Boolean.TRUE.equals(llmMeta.directGardenAccessFromLiving())
+            && hasDirectLivingGardenEvidence(combined);
+
+        String sightline = llmMeta.gardenSightlineFromSofa();
+        if (!directLivingGarden && (Boolean.TRUE.equals(llmMeta.directGardenAccessFromLiving())
+                || sightline == null
+                || sightline.toLowerCase(Locale.ROOT).startsWith("direct"))) {
+            boolean hasKitchenGardenDoors = hasPositiveEvidence(combined, KITCHEN_GARDEN_DOORS_PATTERN);
+            sightline = hasKitchenGardenDoors ? "Partial via Kitchen/Diner" : "None";
+        }
+
+        String kitchenLayoutLower = llmMeta.kitchenLayout() != null
+            ? llmMeta.kitchenLayout().toLowerCase(Locale.ROOT)
+            : "";
+        boolean kitchenAtFrontOnly = kitchenLayoutLower.contains("front") && !kitchenLayoutLower.contains("rear");
+        boolean extensionPotential = Boolean.TRUE.equals(llmMeta.kitchenExtensionPotentialToRear())
+            && !kitchenAtFrontOnly
+            && hasPositiveEvidence(combined, EXTENSION_EVIDENCE_PATTERN);
+
+        Integer drivewayCapacity = llmMeta.drivewayCarCapacity();
+        String parkingEvidenceText = GARAGE_CONVERSION_PATTERN.matcher(combined).replaceAll(" ");
+        if (drivewayCapacity != null && drivewayCapacity > 0
+                && !hasPositiveEvidence(parkingEvidenceText, DRIVEWAY_OR_PARKING_EVIDENCE_PATTERN)) {
+            drivewayCapacity = 0;
+        }
+
+        boolean utility = Boolean.TRUE.equals(llmMeta.hasUtilityRoom())
+            && hasPositiveEvidence(combined, UTILITY_PATTERN);
+
+        String studySanitized = NON_RESIDENTIAL_OFFICE_PATTERN.matcher(combined).replaceAll(" ");
+        boolean study = Boolean.TRUE.equals(llmMeta.hasDedicatedStudyOrOffice())
+            && hasPositiveEvidence(studySanitized, STUDY_RECONCILE_PATTERN);
+
+        int downgradedBathFlags = (Boolean.TRUE.equals(llmMeta.hasDownstairsWc()) && !wc ? 1 : 0)
+            + (Boolean.TRUE.equals(llmMeta.hasMasterEnsuite()) && !ensuite ? 1 : 0);
+        int totalBathrooms = llmMeta.totalBathrooms() > 0
+            ? Math.max(1, llmMeta.totalBathrooms() - downgradedBathFlags)
+            : llmMeta.totalBathrooms();
+
+        return new ExtractedPropertyMetadata(
+            wc,
+            ensuite,
+            totalBathrooms,
+            llmMeta.livingRoomLocation(),
+            directLivingGarden,
+            sightline,
+            llmMeta.kitchenLayout(),
+            extensionPotential,
+            utility,
+            study,
+            llmMeta.garageType(),
+            llmMeta.gardenEnclosedForKids(),
+            llmMeta.gardenOrientation(),
+            drivewayCapacity,
+            llmMeta.interiorCondition(),
+            normalizeEpcRating(llmMeta.epcRating(), combined),
+            llmMeta.heatingType(),
+            llmMeta.extractedHighlights()
+        );
+    }
+
+    public static String normalizeEpcRating(String rawEpc, String fallbackEvidenceText) {
+        if (rawEpc != null && !rawEpc.isBlank()) {
+            String cleaned = rawEpc.trim().toUpperCase(Locale.ROOT)
+                .replaceAll("^(?:(?:EPC|ENERGY\\s+RATING|ENERGY\\s+BAND|ENERGY\\s+PERFORMANCE|RATING|BAND|GRADE)\\s*[:\\-–]?\\s*)+", "")
+                .trim();
+            if (cleaned.matches("^[A-G]$")) {
+                return cleaned;
+            }
+        }
+        if (fallbackEvidenceText != null && !fallbackEvidenceText.isBlank()) {
+            Matcher epcMatcher = EPC_EXTRACT_GROUP.matcher(fallbackEvidenceText);
+            while (epcMatcher.find()) {
+                if (!isNegatedMatch(fallbackEvidenceText, epcMatcher.start())) {
+                    return epcMatcher.group(1).toUpperCase(Locale.ROOT);
+                }
+            }
+            Matcher lowerExplicit = Pattern.compile(
+                "\\bepc\\s+(?:rating|band|grade)\\s*(?:is|of|:|-|–)\\s*([a-g])\\b",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(fallbackEvidenceText);
+            while (lowerExplicit.find()) {
+                if (!isNegatedMatch(fallbackEvidenceText, lowerExplicit.start())) {
+                    return lowerExplicit.group(1).toUpperCase(Locale.ROOT);
+                }
+            }
+        }
+        return "Unknown";
+    }
+
+    private static boolean hasPositiveDownstairsHallWc(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        Matcher m = DOWNSTAIRS_WC_HALL_PATTERN.matcher(text);
+        while (m.find()) {
+            String snippet = m.group().toLowerCase(Locale.ROOT);
+            if (!snippet.contains("bathroom") && !snippet.contains("shower room")
+                    && !isNegatedMatch(text, m.start()) && !hasTrailingAbsence(text, m.end())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasDirectLivingGardenEvidence(String text) {
+        if (hasPositiveEvidence(text, LIVING_GARDEN_DOORS_PATTERN)) {
+            return true;
+        }
+        if (!hasPositiveEvidence(text, GARDEN_DOOR_EVIDENCE_PATTERN)) {
+            return false;
+        }
+        // Generic French/patio/bi-fold doors exist; treat as direct from living unless text assigns garden access exclusively to kitchen/hall
+        return !hasPositiveEvidence(text, KITCHEN_GARDEN_DOORS_PATTERN)
+            && !text.toLowerCase(Locale.ROOT).contains("hall allows for access to the private rear garden");
+    }
+
+    private static boolean hasPositiveEvidence(String text, Pattern pattern) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        Matcher m = pattern.matcher(text);
+        while (m.find()) {
+            if (!isNegatedMatch(text, m.start()) && !hasTrailingAbsence(text, m.end())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasTrailingAbsence(String text, int matchEnd) {
+        int lookaheadEnd = Math.min(text.length(), matchEnd + 55);
+        String suffix = text.substring(matchEnd, lookaheadEnd);
+        int stopIdx = suffix.length();
+        for (char c : new char[]{'.', ';', '\n', '\r'}) {
+            int idx = suffix.indexOf(c);
+            if (idx >= 0 && idx < stopIdx) {
+                stopIdx = idx;
+            }
+        }
+        suffix = suffix.substring(0, stopIdx);
+        return TRAILING_ABSENCE_PATTERN.matcher(suffix).find();
     }
 }

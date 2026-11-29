@@ -60,7 +60,7 @@
         <div x-cloak x-show="scrapeJob.running || (scrapeJob.state && scrapeJob.state !== 'IDLE' && !scrapeBannerDismissed)"
              x-transition
              class="border-t px-6 py-2.5 text-xs"
-             :class="scrapeJob.running ? 'bg-indigo-950/95 border-indigo-700/60 text-indigo-100' : (scrapeJob.state === 'FAILED' ? 'bg-rose-950/90 border-rose-700/60 text-rose-200' : 'bg-emerald-950/90 border-emerald-700/60 text-emerald-200')">
+             :class="scrapeBannerClasses()">
             <div class="max-w-7xl mx-auto space-y-1.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
@@ -75,6 +75,9 @@
                         </template>
                         <template x-if="!scrapeJob.running && scrapeJob.state === 'FAILED'">
                             <span class="font-bold text-rose-300">⚠ Background Job Failed</span>
+                        </template>
+                        <template x-if="!scrapeJob.running && scrapeJob.state === 'CANCELLED'">
+                            <span class="font-bold text-amber-300">⏹ Background Job Cancelled</span>
                         </template>
 
                         <span class="px-2 py-0.5 rounded bg-black/40 border border-white/10 font-mono text-[11px]"
@@ -102,11 +105,12 @@
                             🔒 Survives refresh • Parallel fetches &amp; queueing disabled
                         </span>
                         <button x-show="scrapeJob.running"
+                                :disabled="cancellingJob"
                                 @click="cancelScrapeJob()"
-                                class="px-2.5 py-0.5 rounded bg-rose-800 hover:bg-rose-700 text-rose-100 font-semibold text-[11px] transition shadow-sm flex items-center gap-1"
+                                class="px-2.5 py-0.5 rounded bg-rose-800 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-rose-100 font-semibold text-[11px] transition shadow-sm flex items-center gap-1"
                                 title="Safely stop the running background scrape or re-scan job">
                             <span>⏹</span>
-                            <span>Stop Job</span>
+                            <span x-text="cancellingJob ? 'Stopping...' : 'Stop Job'"></span>
                         </button>
                         <button x-show="!scrapeJob.running"
                                 aria-label="Dismiss status banner"
@@ -121,7 +125,7 @@
                             <span>
                                 <span x-show="scrapeJob.currentListingId" class="text-cyan-300 font-bold"
                                       x-text="'[' + scrapeJob.currentListingId + '] ' + (scrapeJob.currentListingAddress ? scrapeJob.currentListingAddress + ' — ' : '')"></span>
-                                <span x-text="scrapeJob.currentStep || scrapeJob.statusMessage"></span>
+                                <span x-text="activeScrapeStepText()"></span>
                             </span>
                         </template>
                         <template x-if="!scrapeJob.running">
@@ -261,7 +265,7 @@
                 <div class="grid grid-cols-2 gap-3 pt-1">
                     <div>
                         <label class="block text-xs font-semibold uppercase text-slate-500">Max Asking (£)</label>
-                        <input type="number" min="0" max="10000000" step="5000" x-model.number="filters.maxPrice" @input="triggerRanker(300)" @change="triggerRanker(50)"
+                        <input type="number" min="0" max="10000000" step="5000" x-model.number="filters.maxPrice" @input="triggerRanker(650)" @change="triggerRanker(50)"
                                class="w-full mt-1 px-3 py-2 border border-slate-200 rounded-lg text-sm font-semibold">
                     </div>
                     <div>
@@ -296,6 +300,9 @@
                                     <option value="12">+12% Over Asking</option>
                                     <option value="15">+15% Over (Prime)</option>
                                     <option value="20">+20% Over (Hot)</option>
+                                    <template x-if="isCustomOffersOver()">
+                                        <option :value="offersOverSelectValue" x-text="(Number(offersOverSelectValue) >= 0 ? '+' : '') + offersOverSelectValue + '% (Custom)'"></option>
+                                    </template>
                                 </select>
                             </div>
                             <div>
@@ -308,6 +315,9 @@
                                     <option :value="20">20% (80% LTV)</option>
                                     <option :value="25">25% (75% LTV)</option>
                                     <option :value="35">35% (65% LTV)</option>
+                                    <template x-if="isCustomDepositPct()">
+                                        <option :value="filters.depositPct" x-text="filters.depositPct + '% (' + (100 - Number(filters.depositPct)) + '% LTV)'"></option>
+                                    </template>
                                 </select>
                             </div>
                         </div>
@@ -316,7 +326,7 @@
                             <label class="block text-[10px] font-semibold uppercase text-slate-500">Max Upfront Cash Available (£, 0 = No Cap)</label>
                             <input type="number" step="5000" min="0" placeholder="0 = Any upfront cash"
                                    x-model.number="filters.maxUpfrontCashGbp"
-                                   @input="triggerRanker(300)" @change="triggerRanker(80)"
+                                   @input="triggerRanker(650)" @change="triggerRanker(80)"
                                    class="w-full mt-1 px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs font-semibold bg-white">
                         </div>
 
@@ -454,9 +464,9 @@
                 <!-- Live Local Refetch & Indexing Status Card -->
                 <div x-show="scrapeJob.running || (scrapeJob.state && scrapeJob.state !== 'IDLE')"
                      class="rounded-xl p-3 border text-[11px] space-y-1.5"
-                     :class="scrapeJob.running ? 'bg-indigo-50 border-indigo-200 text-indigo-900' : (scrapeJob.state === 'FAILED' ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-emerald-50 border-emerald-200 text-emerald-800')">
+                     :class="scrapeSidebarClasses()">
                     <div class="flex items-center justify-between font-bold">
-                        <span x-text="scrapeJob.running ? '🔄 Local Refetch & Indexing Status (Live)' : (scrapeJob.state === 'FAILED' ? '⚠ Last Local Refetch Failed' : '✓ Last Local Refetch Completed')"></span>
+                        <span x-text="scrapeSidebarTitle()"></span>
                         <span class="font-mono text-[10px]" x-text="(scrapeJob.elapsedSeconds || 0) + 's'"></span>
                     </div>
                     <div class="text-[11px] font-medium"
@@ -482,7 +492,7 @@
                     <div x-show="scrapeJob.running" class="font-mono text-[10px] text-indigo-800 bg-white/70 rounded px-2 py-1 border border-indigo-200/70 break-words">
                         <span x-show="scrapeJob.currentListingId" class="font-bold"
                               x-text="'[' + scrapeJob.currentListingId + '] '"></span>
-                        <span x-text="scrapeJob.currentStep || scrapeJob.statusMessage"></span>
+                        <span x-text="activeScrapeStepText()"></span>
                     </div>
                     <div x-show="!scrapeJob.running" class="text-[11px] font-medium"
                          x-text="scrapeJob.statusMessage || scrapeStatus"></div>
@@ -778,7 +788,8 @@
                             <img :src="mapPreviewProperty.thumbnailUrl || placeholderImageUrl" alt="Selected property preview" onerror="this.onerror=null;this.src='/img/placeholder.svg'" class="w-16 h-12 object-cover rounded-lg border border-slate-700 shrink-0">
                             <div class="min-w-0">
                                 <div class="flex items-center gap-2">
-                                    <span class="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[11px]"
+                                    <span class="px-2 py-0.5 rounded text-white font-bold text-[11px]"
+                                          :class="scoreBadgeClass(mapPreviewProperty.overallScore)"
                                           x-text="mapPreviewProperty.overallScore + '/100'"></span>
                                     <span class="font-bold text-white truncate" x-text="mapPreviewProperty.address"></span>
                                 </div>
@@ -940,6 +951,15 @@
 
                             <!-- Multi-Modal Public Transport, Partner B, School Catchment, Home Report & Layout Quick Badges -->
                             <div class="flex flex-wrap gap-2 text-xs">
+                                <template x-if="missedMustHavesCount(prop) > 0">
+                                    <span class="px-2.5 py-1 rounded-md bg-rose-100 text-rose-800 border border-rose-300 font-bold"
+                                          x-text="'⚠ Missing ' + missedMustHavesCount(prop) + ' Must-Have • Score Capped'"></span>
+                                </template>
+                                <template x-if="hasMustHaveRules() && missedMustHavesCount(prop) === 0">
+                                    <span class="px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold">
+                                        ✓ Must-Haves Met
+                                    </span>
+                                </template>
                                 <span class="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-900 border border-indigo-200 font-bold"
                                       x-text="prop.transitRouteSummary + ' • ' + prop.doorToTargetMins + 'm door-to-' + prop.targetDestination"></span>
 
@@ -1051,7 +1071,8 @@
                                 <div class="space-y-1" x-show="prop.compromisedCriteria.length > 0">
                                     <p class="font-bold text-rose-600 uppercase text-[10px]">⚠️ Compromises / Notes</p>
                                     <template x-for="(c, cIdx) in prop.compromisedCriteria" :key="cIdx + '-' + c">
-                                        <div class="text-slate-600 flex items-start gap-1.5">
+                                        <div class="flex items-start gap-1.5"
+                                             :class="isMustHaveMissingLine(c) ? 'text-rose-700 font-semibold' : 'text-slate-600'">
                                             <span class="text-rose-500 font-bold">•</span>
                                             <span x-text="c"></span>
                                         </div>
@@ -1204,9 +1225,10 @@
                             <div class="flex gap-2">
                                 <select x-model="modalViewingStatus"
                                         class="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-800">
-                                    <template x-for="opt in viewingStatusOptions" :key="opt.id">
-                                        <option :value="opt.id" x-text="opt.label"></option>
-                                    </template>
+                                    <option value="NONE">No Viewing Yet</option>
+                                    <option value="BOOKED">📅 Viewing Booked</option>
+                                    <option value="VISITED">✅ Visited</option>
+                                    <option value="OFFER_PLACED">📝 Offer Placed</option>
                                 </select>
                                 <button @click="saveModalWorkflow()" :disabled="savingWorkflow"
                                         class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold transition">
@@ -1228,12 +1250,13 @@
                                 </label>
                             </div>
 
-                            <div class="flex gap-2">
-                                <input type="text" x-model="hrRawText"
-                                       :disabled="hrAnalyzing"
-                                       @keydown.enter="analyzePastedHomeReport()"
-                                       placeholder="Or paste Single Survey text (Valuation £..., m², Repair Category 2/3)..."
-                                       class="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs">
+                            <div class="flex items-start gap-2">
+                                <textarea rows="2" x-model="hrRawText"
+                                          :disabled="hrAnalyzing"
+                                          @keydown.ctrl.enter="analyzePastedHomeReport()"
+                                          @keydown.meta.enter="analyzePastedHomeReport()"
+                                          placeholder="Or paste multi-line Single Survey text (Valuation £..., m², Repair Category 2/3)..."
+                                          class="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs focus:outline-none"></textarea>
                                 <button @click="analyzePastedHomeReport()" :disabled="hrAnalyzing || !hrRawText.trim()"
                                         class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold">
                                     Analyze
@@ -1284,7 +1307,7 @@
                             <div class="bg-slate-800/80 border border-slate-700/80 rounded-lg px-3 py-2 text-[11px] text-slate-200 space-y-1">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <span class="font-semibold text-emerald-300"
-                                          x-text="'🚆 Nearest Station: ' + (selectedProperty.stationProfile.stationName || selectedProperty.nearestStationName) + ' (' + Number(selectedProperty.distanceToStationMiles || 0).toFixed(1) + ' mi)' + (selectedProperty.stationProfile.corridor ? ' • ' + selectedProperty.stationProfile.corridor : '') + (selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins ? ' • ' + selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins + 'm fastest (' + (selectedProperty.stationProfile.trainsPerHourPeak || 0) + '/hr peak)' : '')"></span>
+                                          x-text="'🚆 Nearest Station: ' + (selectedProperty.stationProfile.stationName || selectedProperty.nearestStationName) + ' (' + Number(selectedProperty.distanceToStationMiles || 0).toFixed(1) + ' mi)' + (selectedProperty.stationProfile.corridor ? ' • ' + selectedProperty.stationProfile.corridor : '') + ((selectedProperty.stationProfile.averageTrainToGlasgowCentralMins || selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins) ? ' • ' + ((selectedProperty.stationProfile.averageTrainToGlasgowCentralMins || selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins) + 'm avg' + (selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins && selectedProperty.stationProfile.averageTrainToGlasgowCentralMins && selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins < selectedProperty.stationProfile.averageTrainToGlasgowCentralMins ? ' (' + selectedProperty.stationProfile.fastestTrainToGlasgowCentralMins + 'm fastest, ' : ' (') + (selectedProperty.stationProfile.trainsPerHourPeak || 0) + '/hr peak)') : '')"></span>
                                     <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-medium"
                                           x-text="'ORR Cat ' + (selectedProperty.stationProfile.accessibilityCategory || 'B') + (selectedProperty.stationProfile.accessibilityNotes ? ' — ' + selectedProperty.stationProfile.accessibilityNotes : '')"></span>
                                 </div>
@@ -1545,13 +1568,13 @@
                     <!-- Collapsible Thinking & Actions block -->
                     <template x-if="m.role === 'assistant' && ((m.tools && m.tools.length) || (m.actions && m.actions.length) || m.thinking)">
                         <div style="margin: -4px 0 10px 4px;">
-                            <button @click="m.showDetails = !m.showDetails"
+                            <button @click="toggleMessageDetails(m)"
                                     style="background: #eef2ff; border: 1px solid #c7d2fe; color: #4338ca; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
-                                <span x-text="(m.showDetails || chatShowDetails) ? '▼' : '▶'"></span>
-                                <span x-text="(m.showDetails || chatShowDetails) ? 'Hide Thinking & Actions' : ('⚡ View Actions & Thinking (' + ((m.tools?.length || 0) + (m.actions?.length || 0)) + ')')"></span>
+                                <span x-text="isMessageDetailsVisible(m) ? '▼' : '▶'"></span>
+                                <span x-text="isMessageDetailsVisible(m) ? 'Hide Thinking & Actions' : ('⚡ View Actions & Thinking (' + ((m.tools?.length || 0) + (m.actions?.length || 0)) + ')')"></span>
                             </button>
 
-                            <div x-show="m.showDetails || chatShowDetails" style="margin-top: 6px; padding: 8px 10px; background: #0f172a; color: #e2e8f0; border-radius: 8px; font-size: 11px; font-family: monospace; border: 1px solid #334155;">
+                            <div x-show="isMessageDetailsVisible(m)" style="margin-top: 6px; padding: 8px 10px; background: #0f172a; color: #e2e8f0; border-radius: 8px; font-size: 11px; font-family: monospace; border: 1px solid #334155;">
                                 <!-- Model Reasoning / Thinking -->
                                 <template x-if="m.thinking">
                                     <div style="margin-bottom: 8px;">

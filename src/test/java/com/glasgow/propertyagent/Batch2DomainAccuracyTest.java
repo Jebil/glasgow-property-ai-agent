@@ -501,4 +501,90 @@ class Batch2DomainAccuracyTest {
         );
         assertEquals(1, zeroMaxRes.size());
     }
+
+    @Test
+    void realisticScotRailAvgTimingAndDriveAccess() {
+        StationProfile motherwell = stationService.resolveStation("Motherwell");
+        assertNotNull(motherwell);
+        assertEquals(16, motherwell.fastestTrainToGlasgowCentralMins());
+        assertEquals(25, motherwell.averageTrainToGlasgowCentralMins());
+        assertEquals(25, motherwell.typicalTrainToGlasgowCentralMins());
+        assertEquals(4, motherwell.trainsPerHourPeak());
+
+        double[] centralCoords = stationService.resolveCenterCoordinates("Glasgow Central");
+        StationCommuteService.ModeOption opt = stationService.evaluateSingleStationTrainOption(
+            motherwell, 0.70, "Glasgow Central", "glasgow central", centralCoords
+        );
+        assertEquals(25, opt.inVehicleMins());
+        assertEquals(33, opt.doorToTargetMins(), "0.70 mi drive (8m) + 25m avg ScotRail = 33m");
+        assertEquals(4, opt.servicesPerHourPeak());
+        assertTrue(opt.routeSummary().contains("25m train (16m fastest)"), opt.routeSummary());
+        assertTrue(opt.routeSummary().contains("8m drive"), opt.routeSummary());
+
+        assertEquals(33, stationService.calculateDoorToCentralMins(0.70, motherwell));
+
+        assertEquals(2, stationService.resolveStation("Wishaw").trainsPerHourPeak());
+        assertEquals(2, stationService.resolveStation("Shieldmuir").trainsPerHourPeak());
+        assertEquals(4, stationService.resolveStation("Dumbarton Central").trainsPerHourPeak());
+        assertEquals(4, stationService.resolveStation("Dumbarton East").trainsPerHourPeak());
+        assertEquals(4, stationService.resolveStation("Dalreoch").trainsPerHourPeak());
+        assertEquals(3, stationService.resolveStation("Gourock").trainsPerHourPeak());
+    }
+
+    @Test
+    void mustHaveDealbreakerCapsScoreAndSortsMatchingPropertiesFirst() {
+        OllamaAgentService ollamaAgent = new OllamaAgentService(objectMapper, null, "http://127.0.0.1:1", "gemma4:e2b", "gemma4:e2b");
+        PropertyAgentController controller = new PropertyAgentController(
+            null, stationService, ollamaAgent, null, null, new PropertyMetadataCache(),
+            new BuyerWorkflowService(), new HomeReportAnalyzerService(objectMapper, null, "gemma4:e2b"),
+            schoolService, objectMapper, null
+        );
+
+        IndexedPropertyEntity fastMissingEnsuite = baseDetached("MH-MISS", "10 Fast St, Cambuslang, G72", 55.819, -4.1643, "Cambuslang");
+        fastMissingEnsuite.setPriceGbp(280_000);
+        fastMissingEnsuite.setMetadataSource("VISION_LLM");
+        fastMissingEnsuite.setMetadataJson(
+            "{\"hasDownstairsWc\":true,\"hasMasterEnsuite\":false,\"totalBathrooms\":1,"
+            + "\"livingRoomLocation\":\"Rear\",\"directGardenAccessFromLiving\":true,"
+            + "\"gardenSightlineFromSofa\":\"Direct (Watch kids from sofa)\",\"kitchenLayout\":\"Rear\","
+            + "\"kitchenExtensionPotentialToRear\":true,\"hasUtilityRoom\":true,\"hasDedicatedStudyOrOffice\":true,"
+            + "\"garageType\":\"Integral\",\"gardenEnclosedForKids\":true,\"gardenOrientation\":\"South\","
+            + "\"drivewayCarCapacity\":2,\"interiorCondition\":\"Walk-in / Modern\","
+            + "\"extractedHighlights\":[\"Verified by Ollama Vision\"]}"
+        );
+
+        IndexedPropertyEntity matchBoth = baseDetached("MH-MATCH", "12 Match Ave, Uddingston, G71", 55.8228, -4.0792, "Uddingston");
+        matchBoth.setPriceGbp(340_000);
+        matchBoth.setMetadataSource("VISION_LLM");
+        matchBoth.setMetadataJson(
+            "{\"hasDownstairsWc\":true,\"hasMasterEnsuite\":true,\"totalBathrooms\":2,"
+            + "\"livingRoomLocation\":\"Rear\",\"directGardenAccessFromLiving\":true,"
+            + "\"gardenSightlineFromSofa\":\"Direct (Watch kids from sofa)\",\"kitchenLayout\":\"Rear\","
+            + "\"kitchenExtensionPotentialToRear\":true,\"hasUtilityRoom\":true,\"hasDedicatedStudyOrOffice\":true,"
+            + "\"garageType\":\"Integral\",\"gardenEnclosedForKids\":true,\"gardenOrientation\":\"South\","
+            + "\"drivewayCarCapacity\":2,\"interiorCondition\":\"Walk-in / Modern\","
+            + "\"extractedHighlights\":[\"Verified by Ollama Vision\"]}"
+        );
+
+        SearchFilterRequest req = new SearchFilterRequest(
+            "Glasgow Central", 15.0, List.of("Detached"), List.of("Train"), 2, 500_000, 3, 45,
+            false, false,
+            List.of(
+                new SearchFilterRequest.CriterionWeight("Downstairs WC present on ground floor", "MUST_HAVE"),
+                new SearchFilterRequest.CriterionWeight("Master bedroom has attached en-suite", "MUST_HAVE")
+            ),
+            "rightmove", false
+        );
+
+        List<RankedPropertyResponse> ranked = controller.filterAndRankCandidates(
+            req, List.of(fastMissingEnsuite, matchBoth), Map.of(), 2L
+        );
+        assertEquals(2, ranked.size());
+        assertEquals("MH-MATCH", ranked.get(0).listingId(), "Property satisfying all MUST_HAVE criteria must rank #1");
+        assertEquals("MH-MISS", ranked.get(1).listingId());
+        assertTrue(ranked.get(0).overallScore() > ranked.get(1).overallScore());
+        assertTrue(ranked.get(1).overallScore() <= 65,
+            "Missing a MUST_HAVE criterion should cap overallScore <= 65, got " + ranked.get(1).overallScore());
+        assertTrue(ranked.get(1).compromisedCriteria().stream().anyMatch(c -> c.contains("[MUST_HAVE Missing]")));
+    }
 }

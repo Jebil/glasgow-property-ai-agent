@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 public class ScottishOfferAndLbttService {
 
     private static final Pattern EXPLICIT_HR_VALUE_PATTERN = Pattern.compile(
-        "(?i)(?:home\\s*report(?:\\s*(?:\\d{4}\\s*)?(?:valuation|value|val|figure|price|survey))?|\\bhr\\s*(?:valuation|value|val))\\s*(?:of|is|at|:|-|–|\\s)*[^£0-9\\n]{0,20}£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{5,7}|[0-9]{2,3}(?:\\.[0-9]+)?\\s*k\\b)"
+        "(?i)(?:home\\s*report(?:\\s*(?:\\d{4}\\s*)?(?:valuation|value|val|figure|price|survey))?|\\bhr\\s*(?:valuation|value|val))\\s*(?:of|is|at|:|-|–|\\s)*(?!(?:[^.!?;£\\n]{0,40}\\b(?:offers\\s+over|asking\\s+price|fixed\\s+price|guide\\s+price)))[^£0-9.!?;\\n]{0,20}£\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{5,7}|[0-9]{2,3}(?:\\.[0-9]+)?\\s*k\\b)"
     );
 
     private static final Pattern BELOW_HR_PATTERN = Pattern.compile(
@@ -50,7 +50,7 @@ public class ScottishOfferAndLbttService {
     );
 
     private static final Pattern FLOOR_AREA_SQFT_PATTERN = Pattern.compile(
-        "\\b([0-9]{3,5}(?:,[0-9]{3})?(?:\\.[0-9]+)?)\\s*(?:sq\\.?\\s*ft\\b|ft2\\b|ft²|square\\s+feet)",
+        "\\b((?:[0-9]{1,2},[0-9]{3}|[0-9]{3,5})(?:\\.[0-9]+)?)\\s*(?:sq\\.?\\s*ft\\b|ft2\\b|ft²|square\\s+feet)",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -191,14 +191,6 @@ public class ScottishOfferAndLbttService {
     public Integer extractExplicitHrFromDescription(String rawDescription, int askingPrice) {
         if (rawDescription == null || rawDescription.isBlank()) return null;
 
-        Matcher m1 = EXPLICIT_HR_VALUE_PATTERN.matcher(rawDescription);
-        if (m1.find()) {
-            Integer val = parseGbpToken(m1.group(1));
-            if (val != null && val >= 50_000 && val <= 5_000_000) {
-                return val;
-            }
-        }
-
         Matcher m2 = BELOW_HR_PATTERN.matcher(rawDescription);
         if (m2.find() && askingPrice > 0) {
             Integer discount = parseGbpToken(m2.group(1));
@@ -206,21 +198,34 @@ public class ScottishOfferAndLbttService {
                 return askingPrice + discount;
             }
         }
+
+        Matcher m1 = EXPLICIT_HR_VALUE_PATTERN.matcher(rawDescription);
+        while (m1.find()) {
+            Integer val = parseGbpToken(m1.group(1));
+            if (val != null && val >= 50_000 && val <= 5_000_000) {
+                return val;
+            }
+        }
         return null;
     }
+
+    private record FloorAreaCandidate(Double internalMatch, Double firstNeutral) {}
 
     public Double extractFloorAreaSqmFromDescription(String rawDescription) {
         if (rawDescription == null || rawDescription.isBlank()) return null;
 
-        Double sqmCandidate = selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQM_PATTERN, 1.0);
-        if (sqmCandidate != null) {
-            return sqmCandidate;
+        FloorAreaCandidate sqm = selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQM_PATTERN, 1.0);
+        if (sqm.internalMatch() != null) {
+            return sqm.internalMatch();
         }
-
-        return selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQFT_PATTERN, 0.092903);
+        FloorAreaCandidate sqft = selectBestFloorAreaCandidate(rawDescription, FLOOR_AREA_SQFT_PATTERN, 0.092903);
+        if (sqft.internalMatch() != null) {
+            return sqft.internalMatch();
+        }
+        return sqm.firstNeutral() != null ? sqm.firstNeutral() : sqft.firstNeutral();
     }
 
-    private static Double selectBestFloorAreaCandidate(String text, Pattern pattern, double factorToSqm) {
+    private static FloorAreaCandidate selectBestFloorAreaCandidate(String text, Pattern pattern, double factorToSqm) {
         Matcher matcher = pattern.matcher(text);
         Double firstNeutral = null;
         while (matcher.find()) {
@@ -230,14 +235,18 @@ public class ScottishOfferAndLbttService {
                 if (sqm < 25.0 || sqm > 800.0) {
                     continue;
                 }
-                int winStart = Math.max(0, matcher.start() - 55);
-                int winEnd = Math.min(text.length(), matcher.end() + 35);
-                String window = text.substring(winStart, winEnd);
-                boolean hasInternalContext = INTERNAL_AREA_CONTEXT_PATTERN.matcher(window).find();
-                boolean hasExteriorContext = EXTERIOR_AREA_CONTEXT_PATTERN.matcher(window).find();
+                String beforeWindow = sliceBeforeClause(text, Math.max(0, matcher.start() - 55), matcher.start());
+                String afterWindow = sliceAfterClause(text, matcher.end(), Math.min(text.length(), matcher.end() + 24));
+                boolean internalBefore = INTERNAL_AREA_CONTEXT_PATTERN.matcher(beforeWindow).find();
+                boolean exteriorBefore = EXTERIOR_AREA_CONTEXT_PATTERN.matcher(beforeWindow).find();
+                if (exteriorBefore && !internalBefore) {
+                    continue;
+                }
+                boolean hasInternalContext = internalBefore || INTERNAL_AREA_CONTEXT_PATTERN.matcher(afterWindow).find();
+                boolean hasExteriorContext = EXTERIOR_AREA_CONTEXT_PATTERN.matcher(afterWindow).find();
 
                 if (hasInternalContext) {
-                    return Math.round(sqm * 10.0) / 10.0;
+                    return new FloorAreaCandidate(Math.round(sqm * 10.0) / 10.0, firstNeutral);
                 }
                 if (hasExteriorContext) {
                     continue;
@@ -247,7 +256,25 @@ public class ScottishOfferAndLbttService {
                 }
             } catch (NumberFormatException ignored) {}
         }
-        return firstNeutral;
+        return new FloorAreaCandidate(null, firstNeutral);
+    }
+
+    private static String sliceBeforeClause(String text, int start, int matchStart) {
+        String sub = text.substring(start, matchStart);
+        int cut = Math.max(sub.lastIndexOf('.'), Math.max(sub.lastIndexOf(';'), sub.lastIndexOf('\n')));
+        return cut >= 0 ? sub.substring(cut + 1) : sub;
+    }
+
+    private static String sliceAfterClause(String text, int matchEnd, int maxEnd) {
+        int end = maxEnd;
+        for (int i = matchEnd; i < maxEnd; i++) {
+            char c = text.charAt(i);
+            if (c == '.' || c == ';' || c == '\n' || c == '\r' || Character.isDigit(c)) {
+                end = i;
+                break;
+            }
+        }
+        return text.substring(matchEnd, end);
     }
 
     private static Integer parseGbpToken(String token) {

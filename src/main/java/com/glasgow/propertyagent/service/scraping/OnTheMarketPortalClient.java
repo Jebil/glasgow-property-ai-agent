@@ -152,6 +152,9 @@ public class OnTheMarketPortalClient {
             .build();
 
         HttpResponse<String> response = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() == 429 || response.statusCode() >= 500) {
+            throw new java.io.IOException("OnTheMarket returned HTTP " + response.statusCode() + " for " + url);
+        }
         if (response.statusCode() != 200) {
             log.warn("Received HTTP {} from {} — stopping pagination for corridor '{}'", response.statusCode(), url, corridorSlug);
             return null;
@@ -192,9 +195,13 @@ public class OnTheMarketPortalClient {
             return new PortalListingCandidate.PageCards(0, 20, List.of());
         }
 
-        int totalResults = resultsNode.path("totalResults").asInt(
-            resultsNode.path("propertyCount").asInt(0)
-        );
+        String rawTotalDigits = resultsNode.path("totalResults")
+            .asString(resultsNode.path("propertyCount").asString("0"))
+            .replaceAll("[^0-9]", "");
+        int totalResults = 0;
+        if (!rawTotalDigits.isEmpty()) {
+            try { totalResults = Integer.parseInt(rawTotalDigits); } catch (NumberFormatException ignored) {}
+        }
         int rawPageSize = resultsNode.path("pageSize").asInt(
             resultsNode.path("perPage").asInt(0)
         );
@@ -205,13 +212,12 @@ public class OnTheMarketPortalClient {
             if (rawId.isBlank()) continue;
 
             int priceGbp = parseSafePriceGbp(item);
-            String qualifier = item.path("price-qualifier").asString("Offers Over");
-            if (qualifier.isBlank()) qualifier = "Offers Over";
+            String qualifier = item.path("price-qualifier").asString("").trim();
 
             String address = item.path("address").asString("Greater Glasgow");
             String propTitleRaw = item.path("property-title").asString("");
-            String rawType = item.path("humanised-property-type").asString(propTitleRaw);
-            String normalizedType = PortalListingCandidate.normalizePropertyType(rawType);
+            String rawType = item.path("humanised-property-type").asString("");
+            String normalizedType = PortalListingCandidate.normalizePropertyType(rawType, propTitleRaw, "");
 
             int bedrooms = item.path("bedrooms").asInt(0);
             if (bedrooms <= 0 && !propTitleRaw.isBlank()) {
@@ -291,7 +297,7 @@ public class OnTheMarketPortalClient {
                     .GET()
                     .build();
                 HttpResponse<String> res = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
-                if (res.statusCode() == 429 || res.statusCode() == 503) {
+                if (res.statusCode() == 429 || res.statusCode() >= 500) {
                     log.warn("OnTheMarket detail returned HTTP {} for {} (attempt {})", res.statusCode(), detailUrl, attempt + 1);
                     if (attempt == 0) {
                         Thread.sleep(600);

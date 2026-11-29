@@ -9,6 +9,8 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -48,7 +50,7 @@ public class GlobalApiExceptionHandler {
 
     @ExceptionHandler({IllegalArgumentException.class, HttpMessageNotReadableException.class})
     public ResponseEntity<Map<String, Object>> handleBadRequest(Exception ex) {
-        String msg = ex.getMessage() != null && !ex.getMessage().isBlank()
+        String msg = (ex instanceof IllegalArgumentException && ex.getMessage() != null && !ex.getMessage().isBlank())
             ? ex.getMessage()
             : "Malformed request payload";
         return ResponseEntity.badRequest().body(Map.of("error", msg));
@@ -67,8 +69,25 @@ public class GlobalApiExceptionHandler {
         return ResponseEntity.status(ex.getStatusCode()).body(Map.of("error", msg));
     }
 
+    @ExceptionHandler({AsyncRequestNotUsableException.class, AsyncRequestTimeoutException.class})
+    public ResponseEntity<Void> handleAsyncClientDisconnect(Exception ex) {
+        log.debug("Async/SSE request closed or timed out: {}", ex.getMessage());
+        return null;
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleUnexpected(Exception ex) {
+        // Standard Spring MVC exceptions (404 no resource, 405, 415, missing params, type mismatch) implement
+        // ErrorResponse and carry their own status; never report them as 500 / ERROR stack traces.
+        if (ex instanceof org.springframework.web.ErrorResponse er) {
+            int code = er.getStatusCode().value();
+            log.debug("REST request rejected with HTTP {}: {}", code, ex.getMessage());
+            String msg = code == 404 ? "Not found" : (code == 405 ? "Method not allowed" : "Bad request");
+            return ResponseEntity.status(er.getStatusCode()).body(Map.of("error", msg));
+        }
+        if (ex instanceof org.springframework.web.method.annotation.MethodArgumentTypeMismatchException) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Invalid request parameter"));
+        }
         log.error("Unhandled REST controller exception: {}", ex.getMessage(), ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
             "error", "Internal server error"

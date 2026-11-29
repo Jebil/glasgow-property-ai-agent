@@ -8,8 +8,27 @@
     const Api = global.PropertyAgentApi;
 
     global.PropertyAgentChatMethods = {
+        isMessageDetailsVisible(m) {
+            if (!m) return false;
+            return typeof m.showDetails === 'boolean' ? m.showDetails : !!this.chatShowDetails;
+        },
+
+        toggleMessageDetails(m) {
+            if (!m) return;
+            m.showDetails = !this.isMessageDetailsVisible(m);
+        },
+
+        clearMessageDetailsOverrides() {
+            for (const msg of (this.chatMessages || [])) {
+                if (msg && msg.role === 'assistant') {
+                    msg.showDetails = null;
+                }
+            }
+        },
+
         toggleChatDetails() {
             this.chatShowDetails = !this.chatShowDetails;
+            this.clearMessageDetailsOverrides();
             State.savePersistedChatShowDetails(this.chatShowDetails);
         },
 
@@ -54,6 +73,9 @@
                 priceGbp: r.priceGbp,
                 bedrooms: r.bedrooms,
                 score: r.overallScore,
+                targetDestination: r.targetDestination,
+                bestTransitMode: r.bestTransitMode,
+                transitStopName: r.transitStopName,
                 doorToTargetMins: r.doorToTargetMins,
                 station: r.nearestStationName,
                 stationFreeParking: !!(r.stationProfile && r.stationProfile.freeParkAndRide),
@@ -78,6 +100,7 @@
             if (lower === 'show thinking' || lower === 'show actions' || lower === 'view actions') {
                 this.chatInput = '';
                 this.chatShowDetails = true;
+                this.clearMessageDetailsOverrides();
                 this.chatMessages.push({
                     role: 'assistant',
                     content: '⚡ Enabled detailed thinking and tool actions display.'
@@ -89,6 +112,7 @@
             if (text === '/thinking' || text === '/actions' || lower === 'toggle actions') {
                 this.chatInput = '';
                 this.chatShowDetails = !this.chatShowDetails;
+                this.clearMessageDetailsOverrides();
                 this.chatMessages.push({
                     role: 'assistant',
                     content: this.chatShowDetails ? '⚡ Enabled detailed thinking and tool actions display.' : '👁️ Hidden detailed thinking and tool actions.'
@@ -100,6 +124,7 @@
             if (lower === 'hide thinking' || lower === 'hide actions') {
                 this.chatInput = '';
                 this.chatShowDetails = false;
+                this.clearMessageDetailsOverrides();
                 this.chatMessages.push({ role: 'assistant', content: '👁️ Hidden detailed thinking and tool actions.' });
                 this.persistChatState();
                 this.scrollChat();
@@ -124,7 +149,7 @@
             try {
                 const ctx = this.buildChatContext();
                 const data = await Api.chatStream({
-                    messages: this.chatMessages.map(m => ({ role: m.role, content: m.content })),
+                    messages: this.chatMessages.slice(-20).map(m => ({ role: m.role, content: m.content })),
                     filters: ctx.filters,
                     topResults: ctx.topResults
                 }, {
@@ -136,14 +161,13 @@
                     onThinking: (th) => {
                         if (seq !== this.chatSequenceId) return;
                         if (th) {
-                            this.chatLiveThinking = this.chatLiveThinking
-                                ? (this.chatLiveThinking + '\n---\n' + th)
-                                : th;
+                            this.chatLiveThinking = th;
                             this.scrollChat();
                         }
                     },
                     onTool: (toolStr) => {
                         if (seq !== this.chatSequenceId) return;
+                        this.chatLiveReply = '';
                         if (toolStr) {
                             this.chatLiveTools = [...this.chatLiveTools, toolStr];
                             this.scrollChat();
@@ -166,7 +190,7 @@
                         tools: data.toolTrace || [],
                         actions: data.actions || [],
                         thinking: data.thinking || '',
-                        showDetails: false
+                        showDetails: null
                     });
                 } else {
                     this.chatMessages.push({
@@ -175,7 +199,7 @@
                         tools: data.toolTrace || [],
                         actions: data.actions || [],
                         thinking: data.thinking || '',
-                        showDetails: false
+                        showDetails: null
                     });
                 }
                 this.persistChatState();
@@ -208,13 +232,27 @@
                 const allowed = ['maxPrice', 'minBedrooms', 'radiusMiles', 'centerLocation', 'maxDoorToCentralCommuteMins',
                     'minServicesPerHour', 'requireFreeStationParking', 'requireStepFreeCategoryA', 'propertyTypes', 'transportModes',
                     'secondCenterLocation', 'maxSecondCommuteMins', 'firstTimeBuyer', 'additionalDwelling', 'depositPct',
-                    'maxUpfrontCashGbp', 'workflowFilter'];
+                    'maxUpfrontCashGbp', 'offersOverPremiumPct', 'workflowFilter'];
                 for (const key of allowed) {
                     if (action.filters && action.filters[key] !== undefined) {
                         if (jobRunning && (key === 'centerLocation' || key === 'radiusMiles')) {
                             continue;
                         }
                         this.filters[key] = action.filters[key];
+                    }
+                }
+                if (action.filters && Object.prototype.hasOwnProperty.call(action.filters, 'offersOverPremiumPct')) {
+                    const pct = action.filters.offersOverPremiumPct;
+                    const nextVal = (pct === null || pct === undefined || pct === '') ? 'AUTO' : String(pct);
+                    this.offersOverSelectValue = nextVal;
+                    if (typeof this.isCustomOffersOver === 'function' && this.isCustomOffersOver()) {
+                        this.$nextTick(() => { this.offersOverSelectValue = nextVal; });
+                    }
+                }
+                if (action.filters && Object.prototype.hasOwnProperty.call(action.filters, 'depositPct')) {
+                    const dep = action.filters.depositPct;
+                    if (typeof this.isCustomDepositPct === 'function' && this.isCustomDepositPct()) {
+                        this.$nextTick(() => { this.filters.depositPct = dep; });
                     }
                 }
                 if (action.filters && Object.prototype.hasOwnProperty.call(action.filters, 'secondCenterLocation')) {

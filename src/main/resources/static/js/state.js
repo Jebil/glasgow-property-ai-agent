@@ -124,7 +124,7 @@ window.PropertyAgentState = (function () {
                     tools: Array.isArray(m.tools) ? m.tools : [],
                     actions: Array.isArray(m.actions) ? m.actions : [],
                     thinking: typeof m.thinking === 'string' ? m.thinking : '',
-                    showDetails: false
+                    showDetails: null
                 }));
         } catch (e) {
             return [];

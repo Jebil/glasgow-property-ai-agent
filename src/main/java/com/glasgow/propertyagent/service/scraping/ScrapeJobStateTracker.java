@@ -114,9 +114,14 @@ public class ScrapeJobStateTracker {
         }
     }
 
+    private record SequencedSnapshot(long seq, RightmoveScraperService.ScrapeJobStatus status) {}
+
     private final AtomicReference<JobState> stateRef;
     private final CopyOnWriteArrayList<Consumer<RightmoveScraperService.ScrapeJobStatus>> listeners = new CopyOnWriteArrayList<>();
     private final AtomicLong lastBroadcastEpochMs = new AtomicLong(0L);
+    private final AtomicLong broadcastSeq = new AtomicLong(0L);
+    private final Object dispatchLock = new Object();
+    private long lastDispatchedSeq = 0L;
     private final AtomicBoolean pendingTrailingBroadcast = new AtomicBoolean(false);
     private final ScheduledExecutorService coalesceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sse-progress-coalescer");
@@ -152,12 +157,19 @@ public class ScrapeJobStateTracker {
         return () -> listeners.remove(listener);
     }
 
+    private SequencedSnapshot captureSequencedSnapshot() {
+        synchronized (dispatchLock) {
+            return new SequencedSnapshot(broadcastSeq.incrementAndGet(), getSnapshot());
+        }
+    }
+
     private void notifyListeners(boolean forceImmediate) {
         if (listeners.isEmpty()) return;
         if (forceImmediate) {
             pendingTrailingBroadcast.set(false);
             lastBroadcastEpochMs.set(System.currentTimeMillis());
-            dispatchSnapshotToListeners(getSnapshot());
+            SequencedSnapshot sequenced = captureSequencedSnapshot();
+            dispatchSnapshotToListeners(sequenced.seq(), sequenced.status());
             return;
         }
         long now = System.currentTimeMillis();
@@ -165,15 +177,16 @@ public class ScrapeJobStateTracker {
         long elapsed = now - prev;
         if (elapsed >= PROGRESS_THROTTLE_MS && lastBroadcastEpochMs.compareAndSet(prev, now)) {
             pendingTrailingBroadcast.set(false);
-            RightmoveScraperService.ScrapeJobStatus snapshot = getSnapshot();
-            Thread.ofVirtual().name("sse-progress-push").start(() -> dispatchSnapshotToListeners(snapshot));
+            SequencedSnapshot sequenced = captureSequencedSnapshot();
+            Thread.ofVirtual().name("sse-progress-push").start(() -> dispatchSnapshotToListeners(sequenced.seq(), sequenced.status()));
         } else if (pendingTrailingBroadcast.compareAndSet(false, true)) {
             long delay = Math.max(25L, PROGRESS_THROTTLE_MS - Math.max(0L, elapsed));
             try {
                 coalesceScheduler.schedule(() -> {
                     if (pendingTrailingBroadcast.compareAndSet(true, false)) {
                         lastBroadcastEpochMs.set(System.currentTimeMillis());
-                        dispatchSnapshotToListeners(getSnapshot());
+                        SequencedSnapshot sequenced = captureSequencedSnapshot();
+                        dispatchSnapshotToListeners(sequenced.seq(), sequenced.status());
                     }
                 }, delay, TimeUnit.MILLISECONDS);
             } catch (Exception e) {
@@ -183,12 +196,18 @@ public class ScrapeJobStateTracker {
         }
     }
 
-    private void dispatchSnapshotToListeners(RightmoveScraperService.ScrapeJobStatus snapshot) {
-        for (Consumer<RightmoveScraperService.ScrapeJobStatus> listener : listeners) {
-            try {
-                listener.accept(snapshot);
-            } catch (Exception ex) {
-                log.debug("SSE listener callback exception: {}", ex.getMessage());
+    private void dispatchSnapshotToListeners(long seq, RightmoveScraperService.ScrapeJobStatus snapshot) {
+        synchronized (dispatchLock) {
+            if (seq < lastDispatchedSeq) {
+                return;
+            }
+            lastDispatchedSeq = seq;
+            for (Consumer<RightmoveScraperService.ScrapeJobStatus> listener : listeners) {
+                try {
+                    listener.accept(snapshot);
+                } catch (Exception ex) {
+                    log.debug("SSE listener callback exception: {}", ex.getMessage());
+                }
             }
         }
     }
@@ -411,17 +430,23 @@ public class ScrapeJobStateTracker {
                 ? humanPage + "/" + cur.currentCorridorMaxPages()
                 : String.valueOf(humanPage);
             String corr = corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + pageBadge + ")";
-            String step = "Fetching " + portalLabel + " search results for '" + corridorName + "' — page " + pageBadge + "...";
-            String msg = String.format(Locale.ROOT,
-                "Scanning %s %s • +%d newly indexed%s • %d pages read",
-                portalLabel, corr, cur.newlyIndexedLive(),
-                cur.skippedExistingLive() > 0 ? " (" + cur.skippedExistingLive() + " existing skipped)" : "",
-                cur.totalPagesFetched());
+            boolean hasActiveListing = cur.currentListingId() != null && !cur.currentListingId().isBlank();
+            String step = hasActiveListing
+                ? cur.currentStep()
+                : "Fetching " + portalLabel + " search results for '" + corridorName + "' — page " + pageBadge + "...";
+            String msg = hasActiveListing
+                ? cur.statusMessage()
+                : String.format(Locale.ROOT,
+                    "Scanning %s %s • +%d newly indexed%s • %d pages read",
+                    portalLabel, corr, cur.newlyIndexedLive(),
+                    cur.skippedExistingLive() > 0 ? " (" + cur.skippedExistingLive() + " existing skipped)" : "",
+                    cur.totalPagesFetched());
             return new JobState(
                 cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
                 corr, cur.corridorsCompleted(), totalCorridors,
                 humanPage, cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
-                "", "", step, 0, 0, cur.newlyIndexedLive(),
+                cur.currentListingId(), cur.currentListingAddress(), step,
+                cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
                 cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
                 cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
                 cur.jobStartEpochMs(), cur.jobFinishEpochMs(), msg,

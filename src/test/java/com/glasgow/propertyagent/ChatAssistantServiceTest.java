@@ -1087,4 +1087,71 @@ class ChatAssistantServiceTest {
             assertFalse(fac.isBlank(), "Missing stationFacilities for subway " + name);
         }
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void chatPromptDynamicTargetContextBudgetAndPhase3ApplyFilters() {
+        ChatAssistantService svc = new ChatAssistantService(
+            new FakeOllama(om), om, (JdbcTemplate) null, null, null, new WebSearchClient(false, 5000), "gemma4:e2b"
+        );
+
+        // 1. System prompt reflects dynamic targetDestination & bestTransitMode (never hardcoded "to Central")
+        ChatAssistantService.ChatRequest req = new ChatAssistantService.ChatRequest(
+            List.of(new ChatAssistantService.ChatMessage("user", "Compare top properties")),
+            Map.of("centerLocation", "Glasgow Queen Street"),
+            List.of(Map.of(
+                "listingId", "RM-DYN-1",
+                "address", "10 Hill St, Bearsden",
+                "priceGbp", 310000,
+                "type", "Detached",
+                "score", 89,
+                "targetDestination", "Glasgow Queen Street",
+                "bestTransitMode", "Bus",
+                "transitStopName", "Hillfoot Cross",
+                "doorToTargetMins", 22,
+                "station", "Bearsden"
+            ))
+        );
+        String prompt = svc.buildSystemPrompt(req);
+        assertTrue(prompt.contains("22 mins to Glasgow Queen Street via Bus (Hillfoot Cross)"), prompt);
+        assertFalse(prompt.contains("mins to Central via Bearsden"));
+
+        // 2. Context budget pruner keeps system prompt + latest user turn + trims oldest turns cleanly
+        List<Map<String, Object>> convo = new ArrayList<>();
+        convo.add(Map.of("role", "system", "content", "SYS_PROMPT"));
+        convo.add(Map.of("role", "user", "content", "OLD_USER_1 " + "A".repeat(6000)));
+        convo.add(Map.of("role", "assistant", "content", "OLD_ASST_1 " + "B".repeat(6000)));
+        convo.add(Map.of("role", "user", "content", "LATEST_USER_QUESTION"));
+        convo.add(Map.of("role", "tool", "tool_name", "get_property_evidence", "content", "EVIDENCE " + "C".repeat(4000)));
+
+        int prunedChars = ChatAssistantService.pruneConversationToBudget(convo, 8192);
+        assertTrue(prunedChars <= Math.max(8_000, (8192 - 3_800) * 3));
+        assertEquals("SYS_PROMPT", convo.get(0).get("content"));
+        assertTrue(convo.stream().anyMatch(m -> "LATEST_USER_QUESTION".equals(m.get("content"))));
+        assertFalse(convo.stream().anyMatch(m -> String.valueOf(m.get("content")).startsWith("OLD_USER_1")));
+
+        // 3. apply_filters accepts all Phase 3 filters including negative offersOverPremiumPct
+        List<Map<String, Object>> actions = new ArrayList<>();
+        String applyResult = svc.executeTool("apply_filters", Map.of(
+            "secondCenterLocation", "Edinburgh Waverley",
+            "maxSecondCommuteMins", 50,
+            "depositPct", 20,
+            "firstTimeBuyer", false,
+            "additionalDwelling", true,
+            "maxUpfrontCashGbp", 95000,
+            "offersOverPremiumPct", -5,
+            "workflowFilter", "shortlisted"
+        ), actions);
+        assertFalse(applyResult.contains("\"error\""), applyResult);
+        assertEquals(1, actions.size());
+        Map<String, Object> applied = (Map<String, Object>) actions.get(0).get("filters");
+        assertEquals("Edinburgh Waverley", applied.get("secondCenterLocation"));
+        assertEquals(50, applied.get("maxSecondCommuteMins"));
+        assertEquals(20, applied.get("depositPct"));
+        assertEquals(false, applied.get("firstTimeBuyer"));
+        assertEquals(true, applied.get("additionalDwelling"));
+        assertEquals(95000, applied.get("maxUpfrontCashGbp"));
+        assertEquals(-5, applied.get("offersOverPremiumPct"));
+        assertEquals("SHORTLISTED", applied.get("workflowFilter"));
+    }
 }

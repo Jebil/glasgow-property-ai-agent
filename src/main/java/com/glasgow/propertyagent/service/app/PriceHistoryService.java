@@ -53,6 +53,9 @@ public class PriceHistoryService {
         if (listingId == null || listingId.isBlank() || newPriceGbp <= 0) {
             return;
         }
+        if (previousPriceGbp > 0 && newPriceGbp == previousPriceGbp) {
+            return;
+        }
         String eventType = (previousPriceGbp > 0 && newPriceGbp < previousPriceGbp) ? "PRICE_DROP" : "PRICE_INCREASE";
         persistEvent(listingId, newPriceGbp, previousPriceGbp > 0 ? previousPriceGbp : null,
             qualifier, eventType, recordedAt != null ? recordedAt : Instant.now());

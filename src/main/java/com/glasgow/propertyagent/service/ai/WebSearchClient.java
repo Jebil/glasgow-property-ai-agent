@@ -135,7 +135,11 @@ public class WebSearchClient {
             String enc = h.substring(idx + 5);
             int amp = enc.indexOf('&');
             if (amp >= 0) enc = enc.substring(0, amp);
-            return URLDecoder.decode(enc, StandardCharsets.UTF_8);
+            try {
+                return URLDecoder.decode(enc, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                return enc;
+            }
         }
         if (h.startsWith("//")) return "https:" + h;
         return h;
@@ -215,6 +219,10 @@ public class WebSearchClient {
         }
         String host = uri.getHost();
         if (host == null || host.isBlank()) throw new IllegalArgumentException("Invalid URL host");
+        int port = uri.getPort();
+        if (port != -1 && port != 80 && port != 443) {
+            throw new IllegalArgumentException("Only default web ports (80/443) are allowed");
+        }
         for (InetAddress addr : InetAddress.getAllByName(host)) {
             if (isNonPublicAddress(addr)) {
                 throw new IllegalArgumentException("Refusing to fetch non-public address: " + host);
@@ -242,6 +250,41 @@ public class WebSearchClient {
             if (isV4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
                 return isNonPublicIpv4(Arrays.copyOfRange(raw, 12, 16));
             }
+            int b0 = raw[0] & 0xFF, b1 = raw[1] & 0xFF, b2 = raw[2] & 0xFF, b3 = raw[3] & 0xFF;
+            boolean first12Zero = true;
+            for (int i = 0; i < 12; i++) {
+                if (raw[i] != 0) { first12Zero = false; break; }
+            }
+            // IPv4-compatible ::/96 (also covers :: and ::1)
+            if (first12Zero) {
+                return true;
+            }
+            // NAT64 64:ff9b::/96 embeds an IPv4 address in the last 4 bytes
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                boolean midZero = true;
+                for (int i = 4; i < 12; i++) {
+                    if (raw[i] != 0) { midZero = false; break; }
+                }
+                if (midZero) {
+                    return isNonPublicIpv4(Arrays.copyOfRange(raw, 12, 16));
+                }
+            }
+            // NAT64 local-use 64:ff9b:1::/48
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && raw[4] == 0x00 && raw[5] == 0x01) {
+                return true;
+            }
+            // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5
+            if (b0 == 0x20 && b1 == 0x02) {
+                return isNonPublicIpv4(Arrays.copyOfRange(raw, 2, 6));
+            }
+            // Teredo 2001:0000::/32, benchmarking 2001:2::/48, documentation 2001:db8::/32, discard 100::/64
+            if (b0 == 0x20 && b1 == 0x01 && ((b2 == 0x00 && b3 == 0x00) || (b2 == 0x0D && b3 == 0xB8)
+                    || (b2 == 0x00 && b3 == 0x02 && raw[4] == 0x00 && raw[5] == 0x00))) {
+                return true;
+            }
+            if (b0 == 0x01 && b1 == 0x00 && b2 == 0 && b3 == 0 && raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 0) {
+                return true;
+            }
             return false;
         }
         if (addr instanceof Inet4Address || raw.length == 4) {
@@ -254,11 +297,18 @@ public class WebSearchClient {
         if (b == null || b.length != 4) return true;
         int o0 = b[0] & 0xFF;
         int o1 = b[1] & 0xFF;
+        int o2 = b[2] & 0xFF;
         // 0.0.0.0/8 ("this network"), 127.0.0.0/8, 10.0.0.0/8, 169.254.0.0/16
         if (o0 == 0 || o0 == 10 || o0 == 127) return true;
+        // Reserved 240.0.0.0/4 (including 255.255.255.255 broadcast)
+        if (o0 >= 240) return true;
         if (o0 == 169 && o1 == 254) return true;
         if (o0 == 192 && o1 == 168) return true;
         if (o0 == 172 && (o1 >= 16 && o1 <= 31)) return true;
+        // IETF protocol assignments 192.0.0.0/24 and documentation ranges
+        if (o0 == 192 && o1 == 0 && (o2 == 0 || o2 == 2)) return true;
+        if (o0 == 198 && o1 == 51 && o2 == 100) return true;
+        if (o0 == 203 && o1 == 0 && o2 == 113) return true;
         // CGNAT 100.64.0.0/10
         if (o0 == 100 && (o1 >= 64 && o1 <= 127)) return true;
         // Benchmarking 198.18.0.0/15

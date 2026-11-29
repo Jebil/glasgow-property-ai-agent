@@ -152,7 +152,7 @@ public class GlasgowSchoolAndAreaService {
         if (geocoder != null && geocoder.isEnabled() && address != null && !address.isBlank()) {
             var fullPc = geocoder.extractFullPostcode(address);
             if (fullPc.isPresent()) {
-                var pcRes = geocoder.lookupPostcode(fullPc.get());
+                var pcRes = geocoder.lookupCachedPostcode(fullPc.get());
                 if (pcRes.isPresent()) {
                     resolvedAdminDistrict = pcRes.get().adminDistrict();
                     if (!hasCoords && StationCommuteService.isValidCoordinates(pcRes.get().latitude(), pcRes.get().longitude())) {
@@ -265,7 +265,14 @@ public class GlasgowSchoolAndAreaService {
             String combinedLower) {
         if (base == null) return null;
         String nonDenom = base.nonDenomSecondary();
-        boolean mentionsThornliebank = combinedLower != null && combinedLower.contains("thornliebank");
+        boolean rawThornliebank = combinedLower != null && combinedLower.contains("thornliebank");
+        boolean isEastRenContext = base.councilArea() == null
+            || base.councilArea().equalsIgnoreCase("East Renfrewshire")
+            || base.neighbourhoodName().toLowerCase(Locale.ROOT).contains("giffnock")
+            || base.neighbourhoodName().toLowerCase(Locale.ROOT).contains("thornliebank");
+        boolean mentionsThornliebank = rawThornliebank
+            && (postcodeSector == null || postcodeSector.startsWith("G46 "))
+            && isEastRenContext;
         if (postcodeSector != null) {
             if ("G61 4".equals(postcodeSector)) {
                 nonDenom = "Boclair Academy (G61 4) / Bearsden Academy";
@@ -332,6 +339,10 @@ public class GlasgowSchoolAndAreaService {
         Matcher m = POSTCODE_SECTOR_PATTERN.matcher(upperText);
         String found = null;
         while (m.find()) {
+            String before = upperText.substring(Math.max(0, m.start() - 16), m.start());
+            if (FLAT_PREFIX_BEFORE_DISTRICT.matcher(before).find()) {
+                continue;
+            }
             String sectorDigit = m.group(2) != null ? m.group(2) : m.group(3);
             if (sectorDigit != null) {
                 found = m.group(1) + " " + sectorDigit;

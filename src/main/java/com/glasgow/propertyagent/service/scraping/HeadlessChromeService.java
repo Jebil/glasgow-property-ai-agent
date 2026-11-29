@@ -20,6 +20,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -31,8 +33,12 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
@@ -46,6 +52,8 @@ public class HeadlessChromeService {
 
     private static final Logger log = LoggerFactory.getLogger(HeadlessChromeService.class);
     private static final int MAX_DUMP_DOM_BYTES = 15 * 1024 * 1024;
+    private static final int MAX_CDP_PAGES_BEFORE_RECYCLE = 120;
+    private static final long IDLE_SHUTDOWN_MINUTES = 5L;
 
     private final ObjectMapper objectMapper;
 
@@ -62,6 +70,13 @@ public class HeadlessChromeService {
     private boolean chromeAvailable;
 
     private final ReentrantReadWriteLock cdpRwLock = new ReentrantReadWriteLock();
+    private final AtomicInteger cdpPagesServed = new AtomicInteger(0);
+    private final ScheduledExecutorService idleShutdownExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "chrome-cdp-idle-reaper");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile ScheduledFuture<?> idleShutdownTask;
     private volatile Process warmChromeProcess;
     private volatile int warmDebugPort = -1;
     private volatile Path warmProfileDir;
@@ -84,6 +99,11 @@ public class HeadlessChromeService {
 
     @PreDestroy
     public void shutdown() {
+        ScheduledFuture<?> task = idleShutdownTask;
+        if (task != null) {
+            task.cancel(false);
+        }
+        idleShutdownExecutor.shutdownNow();
         stopWarmChrome();
         if (cdpHttpClient != null) {
             try {
@@ -123,6 +143,9 @@ public class HeadlessChromeService {
         cmd.add("--disable-sync");
         cmd.add("--no-first-run");
         cmd.add("--mute-audio");
+        cmd.add("--disk-cache-size=1");
+        cmd.add("--media-cache-size=1");
+        cmd.add("--disable-crash-reporter");
         cmd.add("--window-size=1920,1080");
         cmd.add("about:blank");
         return cmd;
@@ -143,6 +166,13 @@ public class HeadlessChromeService {
     public String fetchRenderedDom(String url, int timeoutSeconds) throws IOException, InterruptedException, TimeoutException {
         if (!chromeAvailable) {
             throw new IllegalStateException("Google Chrome executable not found. Install Google Chrome to scrape Rightmove.");
+        }
+        try {
+            com.glasgow.propertyagent.service.ai.WebSearchClient.assertPublicHttpUri(URI.create(url == null ? "" : url.trim()));
+        } catch (IllegalArgumentException bad) {
+            throw bad;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Refusing to render unsafe or unresolvable URL: " + e.getMessage(), e);
         }
 
         if (persistentCdpEnabled) {
@@ -201,6 +231,15 @@ public class HeadlessChromeService {
 
                     @Override
                     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                        if (buffer.length() + data.length() > MAX_DUMP_DOM_BYTES) {
+                            IOException overflow = new IOException("CDP message exceeded " + MAX_DUMP_DOM_BYTES + " bytes limit");
+                            buffer.setLength(0);
+                            loadFired.completeExceptionally(overflow);
+                            pendingResponses.forEach((k, f) -> f.completeExceptionally(overflow));
+                            pendingResponses.clear();
+                            webSocket.abort();
+                            return null;
+                        }
                         buffer.append(data);
                         if (last) {
                             String jsonText = buffer.toString();
@@ -275,9 +314,17 @@ public class HeadlessChromeService {
                 return dom;
             } finally {
                 if (ws != null) {
+                    final WebSocket wsRef = ws;
                     try {
-                        ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+                        wsRef.sendClose(WebSocket.NORMAL_CLOSURE, "done")
+                            .orTimeout(2, TimeUnit.SECONDS)
+                            .exceptionally(ex -> {
+                                wsRef.abort();
+                                return null;
+                            })
+                            .join();
                     } catch (Exception e) {
+                        try { wsRef.abort(); } catch (Exception ignored) {}
                         log.debug("CDP WebSocket close note: {}", e.getMessage());
                     }
                 }
@@ -293,6 +340,11 @@ public class HeadlessChromeService {
             }
         } finally {
             cdpRwLock.readLock().unlock();
+            rescheduleIdleShutdown();
+            if (cdpPagesServed.incrementAndGet() >= MAX_CDP_PAGES_BEFORE_RECYCLE) {
+                log.info("Recycling warm Headless Chrome CDP daemon after {} served pages.", MAX_CDP_PAGES_BEFORE_RECYCLE);
+                stopWarmChrome();
+            }
         }
     }
 
@@ -311,7 +363,29 @@ public class HeadlessChromeService {
             "params", params
         ));
         ws.sendText(payload, true).get(5, TimeUnit.SECONDS);
-        return fut.get(timeoutSec, TimeUnit.SECONDS);
+        JsonNode res = fut.get(timeoutSec, TimeUnit.SECONDS);
+        if (res != null && res.has("error") && !res.path("error").isNull()) {
+            throw new IOException("CDP " + method + " failed: " + res.path("error"));
+        }
+        return res;
+    }
+
+    private void rescheduleIdleShutdown() {
+        ScheduledFuture<?> prev = this.idleShutdownTask;
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        if (idleShutdownExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            this.idleShutdownTask = idleShutdownExecutor.schedule(() -> {
+                log.debug("Shutting down idle warm Headless Chrome CDP daemon after {}m inactivity.", IDLE_SHUTDOWN_MINUTES);
+                stopWarmChrome();
+            }, IDLE_SHUTDOWN_MINUTES, TimeUnit.MINUTES);
+        } catch (Exception e) {
+            log.debug("Idle Chrome reaper schedule skipped: {}", e.getMessage());
+        }
     }
 
     private int ensureWarmChromeRunning() throws Exception {
@@ -375,6 +449,8 @@ public class HeadlessChromeService {
             this.warmChromeProcess = started;
             this.warmDebugPort = freePort;
             this.warmProfileDir = profileDir;
+            this.cdpPagesServed.set(0);
+            rescheduleIdleShutdown();
             log.info("Started warm persistent Headless Chrome CDP daemon on 127.0.0.1:{}", freePort);
             return freePort;
         } finally {
@@ -484,8 +560,12 @@ public class HeadlessChromeService {
             command.add("--disable-background-networking");
             command.add("--no-first-run");
             command.add("--mute-audio");
+            command.add("--disk-cache-size=1");
+            command.add("--media-cache-size=1");
+            command.add("--disable-crash-reporter");
             command.add("--window-size=1920,1080");
             command.add("--dump-dom");
+            command.add("--");
             command.add(url);
 
             long startMs = System.currentTimeMillis();
@@ -502,7 +582,9 @@ public class HeadlessChromeService {
                         int remaining = MAX_DUMP_DOM_BYTES - total;
                         if (remaining > 0) {
                             int writeLen = Math.min(r, remaining);
-                            stdout.write(buf, 0, writeLen);
+                            synchronized (stdout) {
+                                stdout.write(buf, 0, writeLen);
+                            }
                             total += writeLen;
                         }
                     }
@@ -540,7 +622,10 @@ public class HeadlessChromeService {
             }
 
             int exitCode = process.exitValue();
-            String dom = stdout.toString(StandardCharsets.UTF_8);
+            String dom;
+            synchronized (stdout) {
+                dom = stdout.toString(StandardCharsets.UTF_8);
+            }
             long elapsedMs = System.currentTimeMillis() - startMs;
             log.debug("Headless Chrome (--dump-dom) fetched {} ({} chars, exitCode={}) in {} ms", url, dom.length(), exitCode, elapsedMs);
 
@@ -555,14 +640,16 @@ public class HeadlessChromeService {
 
     private void killProcessAndWait(Process process) {
         if (process == null) return;
+        List<ProcessHandle> descendants = List.of();
         try {
-            process.descendants().forEach(ph -> {
+            descendants = process.descendants().toList();
+            for (ProcessHandle ph : descendants) {
                 try {
                     ph.destroyForcibly();
                 } catch (Exception e) {
                     log.debug("Failed destroying Chrome child process: {}", e.getMessage());
                 }
-            });
+            }
         } catch (Exception e) {
             log.debug("Error listing Chrome process descendants: {}", e.getMessage());
         }
@@ -573,6 +660,12 @@ public class HeadlessChromeService {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             log.debug("Error waiting for Chrome process termination: {}", e.getMessage());
+        }
+        for (ProcessHandle ph : descendants) {
+            try {
+                ph.onExit().orTimeout(2, TimeUnit.SECONDS).join();
+            } catch (Exception ignored) {
+            }
         }
     }
 

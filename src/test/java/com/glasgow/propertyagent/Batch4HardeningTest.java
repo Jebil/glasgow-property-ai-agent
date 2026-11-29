@@ -645,7 +645,7 @@ class Batch4HardeningTest {
                     "RM-VISION-PIPE", List.of(), pngPhotos, List.of(), List.of(), pngPhotos.size()
                 );
                 OllamaAgentService.LlmExtractionResult result = agent.extractMetadataWithTranscript(
-                    "RM-VISION-PIPE", "Detached family home", bundle, pngPhotos, (cur, tot, msg) -> {}
+                    "RM-VISION-PIPE", "Detached family home with downstairs WC", bundle, pngPhotos, (cur, tot, msg) -> {}
                 );
                 assertEquals("VISION_LLM", result.metadataSource());
                 assertEquals(3, batchRequests.size(), "5 photos with batchSize=2 should issue 2+2+1=3 Ollama passes");
@@ -661,5 +661,86 @@ class Batch4HardeningTest {
                 });
             }
         }
+    }
+
+    @Test
+    void batch5SqlLexerHardeningAndRightmovePhotoDedupeAndBusCalibration() throws Exception {
+        // 1. ReadOnlySqlExecutor blocks quoted functions, E'...', U&'...', and nested block comments while allowing safe quoted columns
+        assertThrows(IllegalArgumentException.class,
+            () -> ReadOnlySqlExecutor.validate("SELECT \"pg_read_file\"('/etc/passwd')"));
+        assertThrows(IllegalArgumentException.class,
+            () -> ReadOnlySqlExecutor.validate("SELECT E'a\\' ', pg_read_file('/etc/passwd') -- '"));
+        assertThrows(IllegalArgumentException.class,
+            () -> ReadOnlySqlExecutor.validate("SELECT U&'test' FROM indexed_properties"));
+        assertThrows(IllegalArgumentException.class,
+            () -> ReadOnlySqlExecutor.validate("SELECT 1 /* /* */ ' */ , pg_sleep(5) -- '"));
+        assertDoesNotThrow(
+            () -> ReadOnlySqlExecutor.validate("SELECT \"price_gbp\" FROM indexed_properties LIMIT 1"));
+
+        // 2. Rightmove canonicalizeRightmoveImageKey + flat PAGE_MODEL media extraction deduplicates resolutions
+        String fullRes = "https://media.rightmove.co.uk/12k/11223/95001122/11223_ABC_IMG_00_0000.jpeg";
+        String thumb476 = "https://media.rightmove.co.uk/dir/crop/10:9-16:9/12k/11223/95001122/11223_ABC_IMG_00_0000_max_476x317.jpeg";
+        String thumb656 = "https://media.rightmove.co.uk/12k/11223/95001122/11223_ABC_IMG_00_0000_max_656x437.jpeg";
+        String expectedKey = RightmovePortalClient.canonicalizeRightmoveImageKey(fullRes);
+        assertEquals(expectedKey, RightmovePortalClient.canonicalizeRightmoveImageKey(thumb476));
+        assertEquals(expectedKey, RightmovePortalClient.canonicalizeRightmoveImageKey(thumb656));
+
+        JsonNode pageModelArr = om.readTree("""
+            [
+              {"propertyData": 1},
+              {"images": 2, "floorplans": 5},
+              [3, 4],
+              {"url": "https://media.rightmove.co.uk/12k/1/IMG_00.jpeg"},
+              {"url": 6},
+              [7],
+              "https://media.rightmove.co.uk/12k/1/IMG_01.jpeg",
+              {"url": "https://media.rightmove.co.uk/property-floorplan/12k/1/FLP_00.jpeg"}
+            ]
+            """);
+        JsonNode propData = pageModelArr.get(1);
+        assertEquals(
+            List.of("https://media.rightmove.co.uk/12k/1/IMG_00.jpeg", "https://media.rightmove.co.uk/12k/1/IMG_01.jpeg"),
+            RightmovePortalClient.extractPageModelMediaUrls(pageModelArr, propData, "images")
+        );
+        assertEquals(
+            List.of("https://media.rightmove.co.uk/property-floorplan/12k/1/FLP_00.jpeg"),
+            RightmovePortalClient.extractPageModelMediaUrls(pageModelArr, propData, "floorplans")
+        );
+
+        // 3. Realistic Glasgow peak bus timing beats neither Cambuslang nor Bearsden ScotRail, and ignores unverified DB bus fallback
+        OsmOverpassTransitClient osm = new OsmOverpassTransitClient(om);
+        StationCommuteService commuteSvc = new StationCommuteService(osm);
+
+        IndexedPropertyEntity cambuslang = new IndexedPropertyEntity();
+        cambuslang.setListingId("RM-CAMB-BUS");
+        cambuslang.setAddress("10 Burleigh Gardens, Cambuslang, G72");
+        cambuslang.setLatitude(55.8170);
+        cambuslang.setLongitude(-4.1600);
+        cambuslang.setNearestStationName("Cambuslang");
+        cambuslang.setDistanceToStationMiles(0.3);
+        cambuslang.setNearestBusStopName("Fabricated Fake Stop");
+        cambuslang.setWalkToBusStopMins(1);
+        cambuslang.setBusFrequencyPeakPerHour(20);
+        cambuslang.setBusOsmVerified(false);
+
+        StationCommuteService.TransitEvaluation cambEval = commuteSvc.evaluateBestPublicTransport(
+            cambuslang, commuteSvc.resolveStation("Cambuslang"), "Glasgow Central", List.of("Train", "Bus")
+        );
+        assertEquals("Train", cambEval.bestTransitMode(),
+            "Cambuslang ScotRail must beat realistic peak Bus (options: " + cambEval.alternativeTransitSummary() + ")");
+        StationCommuteService.ModeOption cambBus = cambEval.allOptions().stream()
+            .filter(o -> "Bus".equals(o.mode())).findFirst().orElseThrow();
+        assertTrue(cambBus.doorToTargetMins() >= 30, "Cambuslang Bus door-to-Central should be >= 30m, got " + cambBus.doorToTargetMins());
+        assertFalse(cambBus.stopName().contains("Fabricated Fake Stop"), "Unverified DB bus stop must not be reused");
+
+        // 4. PropertyIngestionPipeline post-shutdown submitAsyncEmbedding never queues uncompleted future / hangs
+        PropertyEmbeddingService embSvc = new PropertyEmbeddingService(null, null, om, "http://127.0.0.1:1", "nomic-embed-text");
+        PropertyIngestionPipeline pipeline = new PropertyIngestionPipeline(
+            null, commuteSvc, null, null, embSvc, null, null, null, null, om
+        );
+        pipeline.shutdown();
+        java.util.concurrent.CompletableFuture<Void> postShutdown = pipeline.submitAsyncEmbedding(cambuslang);
+        assertTrue(postShutdown.isDone(), "Post-shutdown submitAsyncEmbedding must return an already-completed future");
+        assertDoesNotThrow(pipeline::awaitPendingEmbeddings);
     }
 }

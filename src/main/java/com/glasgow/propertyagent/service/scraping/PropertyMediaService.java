@@ -253,6 +253,7 @@ public class PropertyMediaService {
                 }
                 break;
             } catch (Exception e) {
+                futures.get(i).cancel(true);
                 log.debug("Media download future skipped: {}", e.getMessage());
             }
         }
@@ -423,6 +424,7 @@ public class PropertyMediaService {
                 concurrencyLimiter.release();
             }
         } catch (InterruptedException ie) {
+            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup on interrupt failed: {}", cleanupEx.getMessage()); }
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup failed: {}", cleanupEx.getMessage()); }

@@ -21,10 +21,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -32,6 +34,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,6 +65,7 @@ public class OllamaApiClient {
     private final int modelNumGpu;
     private final AtomicLong lastOllamaAutoStartEpochMs = new AtomicLong(0);
     private final AtomicReference<CachedModels> installedModelsCache = new AtomicReference<>();
+    private final Set<String> noThinkModels = ConcurrentHashMap.newKeySet();
 
     private volatile HttpClient httpClient;
     private volatile ExecutorService httpExecutor;
@@ -95,7 +100,7 @@ public class OllamaApiClient {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.ollamaBaseUrl = (ollamaBaseUrl == null || ollamaBaseUrl.isBlank())
             ? "http://127.0.0.1:11434"
-            : ollamaBaseUrl;
+            : ollamaBaseUrl.trim().replaceAll("/+$", "");
         this.timeoutSeconds = Math.max(30, timeoutSeconds);
         this.defaultNumCtx = Math.max(2048, defaultNumCtx);
         this.embeddingNumGpu = Math.max(-1, embeddingNumGpu);
@@ -254,13 +259,52 @@ public class OllamaApiClient {
         return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).contains(lower));
     }
 
+    private Map<String, Object> sanitizeThinkOption(Map<String, Object> requestBody) {
+        if (requestBody == null || !requestBody.containsKey("think")) {
+            return requestBody;
+        }
+        String model = String.valueOf(requestBody.getOrDefault("model", "")).trim();
+        if (!model.isEmpty() && noThinkModels.contains(model)) {
+            Map<String, Object> copy = new LinkedHashMap<>(requestBody);
+            copy.remove("think");
+            return copy;
+        }
+        return requestBody;
+    }
+
+    private static boolean isThinkUnsupportedError(int statusCode, String text) {
+        if (statusCode != 400 || text == null) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        // Must mention "think" explicitly: "does not support tools/images" are unrelated capability errors.
+        return lower.contains("think");
+    }
+
     public String postChatRaw(Map<String, Object> requestBody) {
-        return withTransientRetry(() -> getRestClient().post()
-            .uri("/api/chat")
-            .contentType(MediaType.APPLICATION_JSON)
-            .body(requestBody)
-            .retrieve()
-            .body(String.class));
+        Map<String, Object> effectiveBody = sanitizeThinkOption(requestBody);
+        try {
+            return withTransientRetry(() -> getRestClient().post()
+                .uri("/api/chat")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(effectiveBody)
+                .retrieve()
+                .body(String.class));
+        } catch (HttpStatusCodeException ex) {
+            String errText = ex.getResponseBodyAsString() + " " + ex.getMessage();
+            if (effectiveBody != null && effectiveBody.containsKey("think")
+                    && isThinkUnsupportedError(ex.getStatusCode().value(), errText)) {
+                String model = String.valueOf(effectiveBody.getOrDefault("model", "")).trim();
+                if (!model.isEmpty()) noThinkModels.add(model);
+                Map<String, Object> retryBody = new LinkedHashMap<>(effectiveBody);
+                retryBody.remove("think");
+                return withTransientRetry(() -> getRestClient().post()
+                    .uri("/api/chat")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(retryBody)
+                    .retrieve()
+                    .body(String.class));
+            }
+            throw ex;
+        }
     }
 
     @FunctionalInterface
@@ -289,24 +333,34 @@ public class OllamaApiClient {
             StreamTokenConsumer consumer,
             BooleanSupplier cancelledCheck) {
         ensureClientsInitialized();
-        Map<String, Object> streamingBody = new LinkedHashMap<>(requestBody != null ? requestBody : Map.of());
+        Map<String, Object> streamingBody = new LinkedHashMap<>(sanitizeThinkOption(requestBody != null ? requestBody : Map.of()));
         streamingBody.put("stream", true);
         try {
-            String jsonBody = objectMapper.writeValueAsString(streamingBody);
-            HttpRequest req = HttpRequest.newBuilder(URI.create(ollamaBaseUrl + "/api/chat"))
-                .header("Content-Type", "application/json")
-                .timeout(Duration.ofSeconds(timeoutSeconds))
-                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-                .build();
-            HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
-            try (InputStream bodyStream = resp.body()) {
-                if (resp.statusCode() >= 400) {
-                    byte[] errBytes = bodyStream != null ? bodyStream.readNBytes(2048) : new byte[0];
-                    String errText = new String(errBytes, StandardCharsets.UTF_8).trim();
-                    throw new IllegalStateException("Ollama /api/chat stream failed (HTTP " + resp.statusCode() + "): " + errText);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String jsonBody = objectMapper.writeValueAsString(streamingBody);
+                HttpRequest req = HttpRequest.newBuilder(URI.create(ollamaBaseUrl + "/api/chat"))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(timeoutSeconds))
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                    .build();
+                HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                try (InputStream bodyStream = resp.body()) {
+                    if (resp.statusCode() >= 400) {
+                        byte[] errBytes = bodyStream != null ? bodyStream.readNBytes(2048) : new byte[0];
+                        String errText = new String(errBytes, StandardCharsets.UTF_8).trim();
+                        if (attempt == 0 && streamingBody.containsKey("think")
+                                && isThinkUnsupportedError(resp.statusCode(), errText)) {
+                            String model = String.valueOf(streamingBody.getOrDefault("model", "")).trim();
+                            if (!model.isEmpty()) noThinkModels.add(model);
+                            streamingBody.remove("think");
+                            continue;
+                        }
+                        throw new IllegalStateException("Ollama /api/chat stream failed (HTTP " + resp.statusCode() + "): " + errText);
+                    }
+                    return aggregateNdjsonStream(bodyStream, consumer, cancelledCheck);
                 }
-                return aggregateNdjsonStream(bodyStream, consumer, cancelledCheck);
             }
+            throw new IllegalStateException("Ollama /api/chat stream exhausted attempts");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Ollama chat stream interrupted", ie);
@@ -342,6 +396,9 @@ public class OllamaApiClient {
                         if (trimmed.isEmpty() || "[DONE]".equals(trimmed)) continue;
                     }
                     JsonNode chunk = objectMapper.readTree(trimmed);
+                    if (chunk.has("error") && !chunk.path("error").isNull() && !chunk.path("error").asString("").isBlank()) {
+                        throw new IllegalStateException("Ollama stream error: " + chunk.path("error").asString(""));
+                    }
                     JsonNode msg = chunk.path("message");
                     String contentDelta = msg.path("content").isString() ? msg.path("content").asString("") : "";
                     String thinkingDelta = msg.path("thinking").isString()
@@ -458,6 +515,13 @@ public class OllamaApiClient {
 
     private static boolean isRetryable(RuntimeException ex) {
         if (ex instanceof ResourceAccessException) {
+            Throwable cause = ex.getCause();
+            while (cause != null) {
+                if (cause instanceof HttpTimeoutException || cause instanceof SocketTimeoutException) {
+                    return false;
+                }
+                cause = cause.getCause();
+            }
             return true;
         }
         if (ex instanceof HttpStatusCodeException statusEx) {

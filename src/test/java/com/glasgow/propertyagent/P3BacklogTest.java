@@ -134,8 +134,8 @@ class P3BacklogTest {
         StationCommuteService.ModeOption junctionOpt = scs.evaluateSingleStationTrainOption(
             bearsden, 0.3, null, "Dalmuir", "dalmuir", dalmuirCoords
         );
-        assertTrue(junctionOpt.inVehicleMins() < bearsden.fastestTrainToGlasgowCentralMins()
-            + scs.resolveStation("Dalmuir").fastestTrainToGlasgowCentralMins(),
+        assertTrue(junctionOpt.inVehicleMins() < bearsden.typicalTrainToGlasgowCentralMins()
+            + scs.resolveStation("Dalmuir").typicalTrainToGlasgowCentralMins(),
             "Bearsden -> Dalmuir junction interchange should beat via-Central sum (" + junctionOpt.inVehicleMins() + "m)");
         assertFalse(RailBranchGraph.isOppositeSideOfCityCentre(
             scs.resolveStationCoordinates("Bearsden"),

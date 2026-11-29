@@ -61,6 +61,9 @@
             const idx = this.compareIds.indexOf(prop.listingId);
             if (idx !== -1) {
                 this.compareIds.splice(idx, 1);
+                if (this.compareIds.length === 0) {
+                    this.showCompareModal = false;
+                }
             } else {
                 if (this.compareIds.length >= 4) {
                     this.compareIds.shift();
@@ -170,10 +173,30 @@
                 refreshed.rawDescription = this.selectedProperty.rawDescription;
                 refreshed.llmResponseLog = this.selectedProperty.llmResponseLog;
                 this.selectedProperty = refreshed;
+                if (this.compareIds.includes(listingId)) {
+                    this.compareCache[listingId] = refreshed;
+                }
                 this.hrStatusMsg = '✓ Home Report extracted & applied to Scottish Cash/LBTT & Score!';
-            } else if (this.selectedProperty && this.selectedProperty.listingId === listingId && resp.workflow) {
-                this.selectedProperty.workflow = resp.workflow;
-                this.hrStatusMsg = '✓ Home Report extracted & applied to Scottish Cash/LBTT & Score!';
+            } else if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                try {
+                    const inspected = await Api.inspectProperty(listingId, this.buildSanitizedFilters());
+                    if (inspected && this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                        if (!inspected.rawDescription) inspected.rawDescription = this.selectedProperty.rawDescription;
+                        if (!inspected.llmResponseLog) inspected.llmResponseLog = this.selectedProperty.llmResponseLog;
+                        this.selectedProperty = inspected;
+                        if (this.compareIds.includes(listingId)) {
+                            this.compareCache[listingId] = inspected;
+                        }
+                        this.hrStatusMsg = '✓ Home Report extracted & applied to Scottish Cash/LBTT & Score!';
+                        return;
+                    }
+                } catch (e) {
+                    console.warn('Could not re-inspect property after Home Report update', e);
+                }
+                if (resp.workflow && this.selectedProperty && this.selectedProperty.listingId === listingId) {
+                    this.selectedProperty.workflow = resp.workflow;
+                    this.hrStatusMsg = '✓ Home Report extracted & applied to Scottish Cash/LBTT & Score!';
+                }
             }
         }
     };

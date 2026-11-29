@@ -201,62 +201,88 @@ public class PropertyAgentController {
         try {
             Thread.ofVirtual().name("startup-station-bus-upgrade").start(() -> {
                 try {
+                    double[] centralCoords = stationService.resolveCenterCoordinates("Glasgow Central");
+                    List<String> stationUpdatedIds = new ArrayList<>();
                     List<IndexedPropertyRepository.StationUpgradeProjection> projections = repository.findAllStationUpgradeProjections();
-                int upgraded = 0;
-                for (IndexedPropertyRepository.StationUpgradeProjection p : projections) {
-                    if (p.getLatitude() == null || p.getLongitude() == null || p.getLatitude() == 0.0 || p.getLongitude() == 0.0) {
-                        continue;
-                    }
-                    boolean changed = false;
-                    StationCommuteService.NearestStationMatch match =
-                        stationService.resolveNearestStation(p.getLatitude(), p.getLongitude(), p.getAddress());
-                    StationProfile st = match.station();
-                    if (!Objects.equals(p.getNearestStationName(), st.stationName())
-                            || Math.abs(p.getDistanceToStationMiles() - match.distanceToStationMiles()) > 0.05
-                            || p.isStationFreeParking() != st.freeParkAndRide()
-                            || !Objects.equals(p.getStationAccessibilityCategory(), st.accessibilityCategory())) {
-                        int doorToCentral = stationService.calculateDoorToCentralMins(match.distanceToStationMiles(), st);
-                        repository.updateStationFields(
-                            p.getListingId(),
-                            st.stationName(),
+                    int upgraded = 0;
+                    for (IndexedPropertyRepository.StationUpgradeProjection p : projections) {
+                        if (p.getLatitude() == null || p.getLongitude() == null || p.getLatitude() == 0.0 || p.getLongitude() == 0.0) {
+                            continue;
+                        }
+                        boolean changed = false;
+                        StationCommuteService.NearestStationMatch match =
+                            stationService.resolveNearestStation(p.getLatitude(), p.getLongitude(), p.getAddress());
+                        StationProfile st = match.station();
+                        int doorToCentral = stationService.evaluateSingleStationTrainOption(
+                            st,
                             match.distanceToStationMiles(),
-                            st.fastestTrainToGlasgowCentralMins(),
-                            doorToCentral,
-                            st.freeParkAndRide(),
-                            st.accessibilityCategory()
-                        );
-                        changed = true;
-                    }
-                    if (p.getNearestBusStopName() == null || p.getNearestBusStopName().isBlank()) {
-                        IndexedPropertyEntity stub = new IndexedPropertyEntity();
-                        stub.setListingId(p.getListingId());
-                        stub.setAddress(p.getAddress());
-                        stub.setLatitude(p.getLatitude());
-                        stub.setLongitude(p.getLongitude());
-                        stub.setDistanceFromGlasgowCentralMiles(p.getDistanceFromGlasgowCentralMiles());
-                        stub.setNearestStationName(st.stationName());
-                        stationService.resolveAndPopulateBusInfo(stub);
-                        if (stub.getNearestBusStopName() != null && !stub.getNearestBusStopName().isBlank()) {
-                            repository.updateBusFields(
+                            new double[]{p.getLatitude(), p.getLongitude()},
+                            "Glasgow Central",
+                            "glasgow central",
+                            centralCoords
+                        ).doorToTargetMins();
+                        if (!Objects.equals(p.getNearestStationName(), st.stationName())
+                                || Math.abs(p.getDistanceToStationMiles() - match.distanceToStationMiles()) > 0.05
+                                || p.isStationFreeParking() != st.freeParkAndRide()
+                                || !Objects.equals(p.getStationAccessibilityCategory(), st.accessibilityCategory())
+                                || p.getFastestTrainMins() != st.fastestTrainToGlasgowCentralMins()
+                                || p.getEstimatedDoorToCentralMins() != doorToCentral) {
+                            repository.updateStationFields(
                                 p.getListingId(),
-                                stub.getNearestBusStopName(),
-                                stub.getDistanceToBusStopMiles(),
-                                stub.getWalkToBusStopMins(),
-                                stub.getBusFrequencyPeakPerHour(),
-                                stub.getBusRouteRefs(),
-                                stub.getBusPrimaryOperator(),
-                                stub.getBusOsmVerified()
+                                st.stationName(),
+                                match.distanceToStationMiles(),
+                                st.fastestTrainToGlasgowCentralMins(),
+                                doorToCentral,
+                                st.freeParkAndRide(),
+                                st.accessibilityCategory()
                             );
+                            stationUpdatedIds.add(p.getListingId());
                             changed = true;
                         }
+                        if (p.getNearestBusStopName() == null || p.getNearestBusStopName().isBlank()) {
+                            IndexedPropertyEntity stub = new IndexedPropertyEntity();
+                            stub.setListingId(p.getListingId());
+                            stub.setAddress(p.getAddress());
+                            stub.setLatitude(p.getLatitude());
+                            stub.setLongitude(p.getLongitude());
+                            stub.setDistanceFromGlasgowCentralMiles(p.getDistanceFromGlasgowCentralMiles());
+                            stub.setNearestStationName(st.stationName());
+                            stationService.resolveAndPopulateBusInfo(stub);
+                            if (stub.getNearestBusStopName() != null && !stub.getNearestBusStopName().isBlank()) {
+                                repository.updateBusFields(
+                                    p.getListingId(),
+                                    stub.getNearestBusStopName(),
+                                    stub.getDistanceToBusStopMiles(),
+                                    stub.getWalkToBusStopMins(),
+                                    stub.getBusFrequencyPeakPerHour(),
+                                    stub.getBusRouteRefs(),
+                                    stub.getBusPrimaryOperator(),
+                                    stub.getBusOsmVerified()
+                                );
+                                changed = true;
+                            }
+                        }
+                        if (changed) {
+                            upgraded++;
+                        }
                     }
-                    if (changed) {
-                        upgraded++;
+                    if (!stationUpdatedIds.isEmpty() && jdbcTemplate != null) {
+                        try {
+                            List<Object[]> batchIds = stationUpdatedIds.stream()
+                                .map(id -> new Object[]{id})
+                                .toList();
+                            jdbcTemplate.batchUpdate(
+                                "UPDATE property_embeddings SET embedding_stale = TRUE WHERE chunk_type = 'OVERVIEW' AND listing_id = ?",
+                                batchIds
+                            );
+                        } catch (Exception staleEx) {
+                            log.debug("Could not mark updated OVERVIEW chunks stale: {}", staleEx.getMessage());
+                        }
                     }
-                }
                     if (upgraded > 0) {
                         log.info("One-off startup station & bus upgrade completed for {} existing DB entities.", upgraded);
                     }
+                    reconcileStoredLlmMetadata();
                 } catch (Exception ex) {
                     log.warn("Startup station/bus upgrade encountered non-fatal error: {}", ex.getMessage());
                 } finally {
@@ -271,6 +297,123 @@ public class PropertyAgentController {
             }
             throw t;
         }
+    }
+
+    @PostMapping("/reconcile-metadata")
+    public ResponseEntity<Map<String, Object>> reconcileMetadataEndpoint() {
+        if (embeddingService != null && embeddingService.isEmbeddingInProgress()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "reconciledCount", 0,
+                "message", "Cannot reconcile metadata while vector embedding batch is running. Wait for it to finish."
+            ));
+        }
+        boolean hasLock = scraperService != null;
+        if (hasLock && !scraperService.tryAcquireMaintenanceLock()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "reconciledCount", 0,
+                "message", "Cannot reconcile metadata while another background scrape/maintenance job is running."
+            ));
+        }
+        try {
+            int updatedCount = reconcileStoredLlmMetadata();
+            return ResponseEntity.ok(Map.of(
+                "reconciledCount", updatedCount,
+                "message", "Reconciled hallucinated LLM boolean/parking flags across stored listings (" + updatedCount + " updated)."
+            ));
+        } finally {
+            if (hasLock) {
+                scraperService.releaseMaintenanceLock();
+            }
+        }
+    }
+
+    public int reconcileStoredLlmMetadata() {
+        if (jdbcTemplate == null || ollamaAgent == null) {
+            return 0;
+        }
+        final int[] scanned = {0};
+        final int[] updated = {0};
+        String sql = "SELECT listing_id, raw_description, llm_response_log, metadata_json, "
+            + "has_downstairs_wc, has_master_ensuite, direct_garden_access_from_living "
+            + "FROM indexed_properties "
+            + "WHERE metadata_json IS NOT NULL AND metadata_json <> '' "
+            + "AND (metadata_source IN ('VISION_LLM', 'TEXT_LLM') OR metadata_source IS NULL)";
+        jdbcTemplate.query(sql, rs -> {
+            scanned[0]++;
+            String listingId = rs.getString("listing_id");
+            String metaJson = rs.getString("metadata_json");
+            if (listingId == null || metaJson == null || metaJson.isBlank()) {
+                return;
+            }
+            try {
+                ExtractedPropertyMetadata current = objectMapper.readValue(metaJson, ExtractedPropertyMetadata.class);
+                String rawDesc = rs.getString("raw_description");
+                String llmLog = rs.getString("llm_response_log");
+                ExtractedPropertyMetadata reconciled = ollamaAgent.reconcileLlmMetadata(current, rawDesc, llmLog);
+                if (reconciled == null) {
+                    return;
+                }
+                boolean colWc = Boolean.TRUE.equals(rs.getObject("has_downstairs_wc"));
+                boolean colEnsuite = Boolean.TRUE.equals(rs.getObject("has_master_ensuite"));
+                boolean colGarden = Boolean.TRUE.equals(rs.getObject("direct_garden_access_from_living"));
+                boolean changed = !reconciled.equals(current)
+                    || colWc != reconciled.hasDownstairsWc()
+                    || colEnsuite != reconciled.hasMasterEnsuite()
+                    || colGarden != reconciled.directGardenAccessFromLiving();
+                if (!changed) {
+                    return;
+                }
+                String reconciledJson = objectMapper.writeValueAsString(reconciled);
+                String updatedLog = rewriteLlmLogJsonFooter(llmLog, reconciledJson);
+                if (updatedLog != null) {
+                    jdbcTemplate.update(
+                        "UPDATE indexed_properties SET metadata_json = ?, llm_response_log = ?, has_downstairs_wc = ?, "
+                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
+                        reconciledJson,
+                        updatedLog,
+                        reconciled.hasDownstairsWc(),
+                        reconciled.hasMasterEnsuite(),
+                        reconciled.directGardenAccessFromLiving(),
+                        listingId
+                    );
+                } else {
+                    jdbcTemplate.update(
+                        "UPDATE indexed_properties SET metadata_json = ?, has_downstairs_wc = ?, "
+                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
+                        reconciledJson,
+                        reconciled.hasDownstairsWc(),
+                        reconciled.hasMasterEnsuite(),
+                        reconciled.directGardenAccessFromLiving(),
+                        listingId
+                    );
+                }
+                if (metadataCache != null) {
+                    metadataCache.put(listingId, reconciled);
+                }
+                updated[0]++;
+            } catch (Exception ex) {
+                log.debug("Skipping metadata reconciliation for {}: {}", listingId, ex.getMessage());
+            }
+        });
+        if (updated[0] > 0) {
+            log.info("Reconciled hallucinated LLM metadata flags on {} of {} stored LLM properties.", updated[0], scanned[0]);
+        }
+        return updated[0];
+    }
+
+    private static String rewriteLlmLogJsonFooter(String llmLog, String reconciledJson) {
+        if (llmLog == null || reconciledJson == null) {
+            return null;
+        }
+        int markerIdx = llmLog.indexOf("=== FINAL SYNTHESIZED LLM JSON");
+        if (markerIdx < 0) {
+            return null;
+        }
+        int newlineAfterHeader = llmLog.indexOf('\n', markerIdx);
+        if (newlineAfterHeader < 0) {
+            return llmLog + "\n" + reconciledJson;
+        }
+        return llmLog.substring(0, newlineAfterHeader + 1) + reconciledJson;
     }
 
     @GetMapping("/stations")
@@ -798,7 +941,8 @@ public class PropertyAgentController {
             .filter(r -> showAllInDb || r.servicesPerHourPeak() >= minFreq)
             .filter(r -> showAllInDb || !hasSecondCommuter || r.secondCommute() == null || r.secondCommute().doorToTargetMins() <= maxSecondMins)
             .filter(r -> showAllInDb || maxUpfrontCash <= 0 || r.costBreakdown() == null || r.costBreakdown().totalUpfrontCashGbp() <= maxUpfrontCash)
-            .sorted(Comparator.comparingInt(RankedPropertyResponse::overallScore).reversed()
+            .sorted(Comparator.comparingInt(PropertyAgentController::countMissedMustHaves)
+                .thenComparing(Comparator.comparingInt(RankedPropertyResponse::overallScore).reversed())
                 .thenComparingInt(RankedPropertyResponse::doorToTargetMins)
                 .thenComparing(Comparator.comparingInt(RankedPropertyResponse::servicesPerHourPeak).reversed())
                 .thenComparingInt(RankedPropertyResponse::priceGbp))
@@ -823,6 +967,19 @@ public class PropertyAgentController {
             topSummary);
 
         return ranked;
+    }
+
+    private static int countMissedMustHaves(RankedPropertyResponse r) {
+        if (r == null || r.compromisedCriteria() == null || r.compromisedCriteria().isEmpty()) {
+            return 0;
+        }
+        int missed = 0;
+        for (String c : r.compromisedCriteria()) {
+            if (c != null && c.contains("[MUST_HAVE Missing]")) {
+                missed++;
+            }
+        }
+        return missed;
     }
 
     private double[] resolveCenterCoordsWithMedianFallback(

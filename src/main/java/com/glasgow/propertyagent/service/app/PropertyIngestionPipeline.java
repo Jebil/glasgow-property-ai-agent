@@ -17,6 +17,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
@@ -38,6 +40,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -131,20 +135,26 @@ public class PropertyIngestionPipeline {
     private final ExecutorService asyncEmbeddingExecutor = new ThreadPoolExecutor(
         1, 1,
         0L, TimeUnit.MILLISECONDS,
-        new ArrayBlockingQueue<>(2),
+        new LinkedBlockingQueue<>(64),
         r -> {
             Thread t = new Thread(r, "bg-property-embedder");
             t.setDaemon(true);
             return t;
         },
-        new ThreadPoolExecutor.CallerRunsPolicy()
+        new ThreadPoolExecutor.AbortPolicy()
     );
     private final Queue<CompletableFuture<Void>> pendingEmbeddings = new ConcurrentLinkedQueue<>();
     private volatile PriceHistoryService priceHistoryService;
+    private volatile TransactionTemplate transactionTemplate;
 
     @Autowired(required = false)
     public void setPriceHistoryService(PriceHistoryService priceHistoryService) {
         this.priceHistoryService = priceHistoryService;
+    }
+
+    @Autowired(required = false)
+    public void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
     }
 
     public PropertyIngestionPipeline(
@@ -196,8 +206,26 @@ public class PropertyIngestionPipeline {
         }
     }
 
+    private void submitOverviewPriceChangeAsync(String listingId, int newPriceGbp, String newQualifier) {
+        if (embeddingService == null || listingId == null || listingId.isBlank() || asyncEmbeddingExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                try {
+                    embeddingService.syncOverviewPriceChange(listingId, newPriceGbp, newQualifier);
+                } catch (Exception embEx) {
+                    log.debug("[{}] Async overview price sync skipped: {}", listingId, embEx.getMessage());
+                }
+            }, asyncEmbeddingExecutor);
+            pendingEmbeddings.add(future);
+        } catch (RejectedExecutionException rej) {
+            log.debug("[{}] Overview price sync queue saturated; marking OVERVIEW stale", listingId);
+        }
+    }
+
     public CompletableFuture<Void> submitAsyncEmbedding(IndexedPropertyEntity entity) {
-        if (embeddingService == null || entity == null) {
+        if (embeddingService == null || entity == null || asyncEmbeddingExecutor.isShutdown()) {
             return CompletableFuture.completedFuture(null);
         }
         while (true) {
@@ -209,22 +237,30 @@ public class PropertyIngestionPipeline {
             }
         }
         final String lid = entity.getListingId();
-        CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-            try {
-                embeddingService.embedProperty(entity);
-            } catch (Exception embEx) {
-                log.warn("[{}] Background vector embedding generation skipped: {}", lid, embEx.getMessage());
-            }
-        }, asyncEmbeddingExecutor);
-        pendingEmbeddings.add(future);
-        return future;
+        try {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                try {
+                    embeddingService.embedProperty(entity);
+                } catch (Exception embEx) {
+                    log.warn("[{}] Background vector embedding generation skipped: {}", lid, embEx.getMessage());
+                }
+            }, asyncEmbeddingExecutor);
+            pendingEmbeddings.add(future);
+            return future;
+        } catch (RejectedExecutionException rej) {
+            log.warn("[{}] Background vector embedding queue saturated/shutting down — will be caught by batch embed pass.", lid);
+            return CompletableFuture.completedFuture(null);
+        }
     }
 
     public void awaitPendingEmbeddings() {
         CompletableFuture<Void> f;
         while ((f = pendingEmbeddings.poll()) != null) {
             try {
-                f.join();
+                f.get(30, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (Exception e) {
                 log.debug("Background embedding wait note: {}", e.getMessage());
             }
@@ -303,13 +339,59 @@ public class PropertyIngestionPipeline {
         if (cand.latitude() != 0.0 && cand.longitude() != 0.0 && existingLat != 0.0 && existingLon != 0.0) {
             double dist = StationCommuteService.haversineMiles(cand.latitude(), cand.longitude(), existingLat, existingLon);
             if (dist <= 0.04) {
-                return true;
+                return addressesCompatibleAtShortDistance(cand.address(), existingAddress);
             }
             if (dist > 0.25) {
                 return false;
             }
         }
         return addressesMatchForDedupe(cand.address(), existingAddress);
+    }
+
+    private static final Pattern LEADING_HOUSE_NUM_PATTERN = Pattern.compile(
+        "^\\s*(?:flat\\s+[a-z0-9/]+\\s*,?\\s*)?(\\d+[a-z]?)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Set<String> STREET_STOP_WORDS = Set.of(
+        "road", "street", "avenue", "drive", "lane", "place", "court", "gardens",
+        "terrace", "crescent", "close", "way", "view", "glasgow", "scotland", "flat", "north", "south", "east", "west"
+    );
+
+    private static boolean addressesCompatibleAtShortDistance(String a, String b) {
+        if (a == null || b == null || a.isBlank() || b.isBlank()) {
+            return false;
+        }
+        Matcher mA = LEADING_HOUSE_NUM_PATTERN.matcher(a.trim());
+        Matcher mB = LEADING_HOUSE_NUM_PATTERN.matcher(b.trim());
+        if (mA.find() && mB.find() && !mA.group(1).equalsIgnoreCase(mB.group(1))) {
+            return false;
+        }
+        if (addressesMatchForDedupe(a, b)) {
+            return true;
+        }
+        String pcA = extractNormalizedPostcode(a);
+        String pcB = extractNormalizedPostcode(b);
+        if (pcA != null && pcA.equals(pcB)) {
+            return true;
+        }
+        Set<String> tokensA = streetTokens(a);
+        Set<String> tokensB = streetTokens(b);
+        for (String tok : tokensA) {
+            if (tokensB.contains(tok)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> streetTokens(String addr) {
+        Set<String> out = new HashSet<>();
+        for (String tok : normalizeStreetAddress(addr).split("[^a-z]+")) {
+            if (tok.length() >= 3 && !STREET_STOP_WORDS.contains(tok)) {
+                out.add(tok);
+            }
+        }
+        return out;
     }
 
     private static boolean addressesMatchForDedupe(String a, String b) {
@@ -359,6 +441,15 @@ public class PropertyIngestionPipeline {
             int currentPriceGbp,
             String currentQualifier,
             Map<String, IndexedPropertyRepository.ListingPriceSnapshot> existingSnapshots) {
+        syncExistingListingDelta(listingId, currentPriceGbp, currentQualifier, existingSnapshots, null);
+    }
+
+    public void syncExistingListingDelta(
+            String listingId,
+            int currentPriceGbp,
+            String currentQualifier,
+            Map<String, IndexedPropertyRepository.ListingPriceSnapshot> existingSnapshots,
+            List<String> unchangedIdsCollector) {
         stateTracker.incrementSkippedExisting();
         IndexedPropertyRepository.ListingPriceSnapshot snap = existingSnapshots.get(listingId);
         if (snap == null) return;
@@ -382,33 +473,47 @@ public class PropertyIngestionPipeline {
                         ? snap.getPreviousPriceGbp()
                         : null;
                 }
-                repository.updateListingPriceChange(listingId, prevToStore, currentPriceGbp, safeTruncate(normNewQual, 64), now, now);
-                existingSnapshots.put(listingId, new InMemoryPriceSnapshot(listingId, currentPriceGbp, prevToStore, normNewQual));
-                if (priceHistoryService != null) {
-                    priceHistoryService.recordPriceChange(listingId, currentPriceGbp, snap.getPriceGbp(), normNewQual, now);
+                String safeQual = safeTruncate(normNewQual, 64);
+                Runnable writeTx = () -> {
+                    repository.updateListingPriceChange(listingId, prevToStore, currentPriceGbp, safeQual, now, now);
+                    if (priceHistoryService != null) {
+                        priceHistoryService.recordPriceChange(listingId, currentPriceGbp, snap.getPriceGbp(), normNewQual, now);
+                    }
+                };
+                if (transactionTemplate != null) {
+                    transactionTemplate.executeWithoutResult(status -> writeTx.run());
+                } else {
+                    writeTx.run();
                 }
+                existingSnapshots.put(listingId, new InMemoryPriceSnapshot(listingId, currentPriceGbp, prevToStore, normNewQual));
                 if (metadataCache != null) {
                     metadataCache.invalidateSuggestions();
                 }
-                if (embeddingService != null) {
-                    embeddingService.syncOverviewPriceChange(listingId, currentPriceGbp, normNewQual);
-                }
+                submitOverviewPriceChangeAsync(listingId, currentPriceGbp, normNewQual);
                 stateTracker.incrementPriceChangesDetected();
                 log.info("[{}] Synced asking-price change: £{} -> £{} ({})", listingId, snap.getPriceGbp(), currentPriceGbp, normNewQual);
             } else if (qualChanged) {
-                repository.updateListingQualifierOnly(listingId, safeTruncate(normNewQual, 64), now);
-                existingSnapshots.put(listingId, new InMemoryPriceSnapshot(listingId, snap.getPriceGbp(), snap.getPreviousPriceGbp(), normNewQual));
-                if (priceHistoryService != null) {
-                    priceHistoryService.recordQualifierChange(listingId, snap.getPriceGbp(), normNewQual, now);
+                String safeQual = safeTruncate(normNewQual, 64);
+                Runnable writeTx = () -> {
+                    repository.updateListingQualifierOnly(listingId, safeQual, now);
+                    if (priceHistoryService != null) {
+                        priceHistoryService.recordQualifierChange(listingId, snap.getPriceGbp(), normNewQual, now);
+                    }
+                };
+                if (transactionTemplate != null) {
+                    transactionTemplate.executeWithoutResult(status -> writeTx.run());
+                } else {
+                    writeTx.run();
                 }
+                existingSnapshots.put(listingId, new InMemoryPriceSnapshot(listingId, snap.getPriceGbp(), snap.getPreviousPriceGbp(), normNewQual));
                 if (metadataCache != null) {
                     metadataCache.invalidateSuggestions();
                 }
-                if (embeddingService != null) {
-                    embeddingService.syncOverviewPriceChange(listingId, snap.getPriceGbp(), normNewQual);
-                }
+                submitOverviewPriceChangeAsync(listingId, snap.getPriceGbp(), normNewQual);
                 stateTracker.incrementPriceChangesDetected();
                 log.info("[{}] Synced price qualifier change: '{}' -> '{}'", listingId, normOldQual, normNewQual);
+            } else if (unchangedIdsCollector != null) {
+                unchangedIdsCollector.add(listingId);
             } else {
                 repository.touchLastSeen(listingId, now);
             }
@@ -439,7 +544,7 @@ public class PropertyIngestionPipeline {
         private final AtomicBoolean producerDone = new AtomicBoolean(false);
         private final AtomicReference<Throwable> producerError = new AtomicReference<>();
         private final Set<String> savedListingIds = ConcurrentHashMap.newKeySet();
-        private final List<DedupeRecord> dedupeRecords = new CopyOnWriteArrayList<>(loadDedupeRecords());
+        private final Map<Integer, List<DedupeRecord>> dedupeBuckets = new ConcurrentHashMap<>();
 
         private ScrapePipeline(
                 String centerLocation,
@@ -450,6 +555,13 @@ public class PropertyIngestionPipeline {
             this.maxRadiusMiles = maxRadiusMiles;
             this.existingSnapshots = existingSnapshots != null ? existingSnapshots : new ConcurrentHashMap<>();
             this.allowedTypes = allowedTypes;
+            for (DedupeRecord rec : loadDedupeRecords()) {
+                dedupeBuckets.computeIfAbsent(Math.max(0, rec.bedrooms()), k -> new CopyOnWriteArrayList<>()).add(rec);
+            }
+        }
+
+        private void registerDedupeRecord(DedupeRecord rec) {
+            dedupeBuckets.computeIfAbsent(Math.max(0, rec.bedrooms()), k -> new CopyOnWriteArrayList<>()).add(rec);
         }
 
         private boolean isCancelled() {
@@ -487,6 +599,7 @@ public class PropertyIngestionPipeline {
             int enqueued = 0;
             int itemsOnPage = items.size();
             int unseenInCorridor = 0;
+            List<String> unchangedLastSeenIds = new ArrayList<>();
 
             if (pageCards.totalResults() > 0 && stateTracker != null) {
                 int estPages = Math.min(maxPagesCap, Math.max(1, (int) Math.ceil((double) pageCards.totalResults() / Math.max(1, pageCards.pageSize()))));
@@ -499,6 +612,7 @@ public class PropertyIngestionPipeline {
                     break;
                 }
 
+                String activeMediaListingId = null;
                 try {
                     if (item.rawId() == null || item.rawId().isBlank()) continue;
 
@@ -513,20 +627,28 @@ public class PropertyIngestionPipeline {
                     }
 
                     if (existingSnapshots.containsKey(listingId)) {
-                        syncExistingListingDelta(listingId, item.priceGbp(), item.priceQualifier(), existingSnapshots);
+                        syncExistingListingDelta(listingId, item.priceGbp(), item.priceQualifier(), existingSnapshots, unchangedLastSeenIds);
                         continue;
                     }
 
                     boolean crossPortalDup = false;
                     String portalPrefix = listingId.startsWith("RM-") ? "RM-" : (listingId.startsWith("OTM-") ? "OTM-" : "");
-                    for (DedupeRecord rec : dedupeRecords) {
-                        if (!portalPrefix.isEmpty() && rec.listingId().startsWith(portalPrefix)) {
-                            continue;
-                        }
-                        if (isCrossPortalDuplicate(item, rec.latitude(), rec.longitude(), rec.bedrooms(), rec.priceGbp(), rec.propertyType(), rec.address())) {
-                            log.debug("Skipping cross-portal duplicate {} (matches indexed {})", listingId, rec.listingId());
-                            crossPortalDup = true;
-                            break;
+                    Iterable<Integer> bucketKeys = item.bedrooms() > 0
+                        ? List.of(item.bedrooms(), 0)
+                        : dedupeBuckets.keySet();
+                    outerDedupe:
+                    for (Integer bKey : bucketKeys) {
+                        List<DedupeRecord> recs = dedupeBuckets.get(bKey);
+                        if (recs == null) continue;
+                        for (DedupeRecord rec : recs) {
+                            if (!portalPrefix.isEmpty() && rec.listingId().startsWith(portalPrefix)) {
+                                continue;
+                            }
+                            if (isCrossPortalDuplicate(item, rec.latitude(), rec.longitude(), rec.bedrooms(), rec.priceGbp(), rec.propertyType(), rec.address())) {
+                                log.debug("Skipping cross-portal duplicate {} (matches indexed {})", listingId, rec.listingId());
+                                crossPortalDup = true;
+                                break outerDedupe;
+                            }
                         }
                     }
                     if (crossPortalDup) {
@@ -556,11 +678,6 @@ public class PropertyIngestionPipeline {
                         continue;
                     }
 
-                    dedupeRecords.add(new DedupeRecord(
-                        listingId, item.address(), item.normalizedType(),
-                        item.bedrooms(), item.priceGbp(), item.latitude(), item.longitude()
-                    ));
-
                     CompletableFuture<OsmOverpassTransitClient.NearbyBusTransitInfo> busFuture = CompletableFuture.supplyAsync(
                         () -> stationService.resolveBusInfo(
                             item.latitude(),
@@ -579,6 +696,7 @@ public class PropertyIngestionPipeline {
                     PropertyMediaService.DownloadedMediaBundle media = mediaService != null
                         ? mediaService.downloadAllPropertyMedia(listingId, detail.floorplanUrls(), detail.galleryImageUrls())
                         : new PropertyMediaService.DownloadedMediaBundle(listingId, List.of(), List.of(), List.of(), List.of(), 0);
+                    activeMediaListingId = listingId;
                     List<Path> informativePhotos = VisionImagePreprocessor.filterInformativePhotos(media.photoFiles(), 0);
 
                     OsmOverpassTransitClient.NearbyBusTransitInfo busInfo = null;
@@ -590,6 +708,7 @@ public class PropertyIngestionPipeline {
 
                     if (isCancelled()) {
                         cleanupUnpersistedMedia(listingId);
+                        activeMediaListingId = null;
                         break;
                     }
 
@@ -607,16 +726,34 @@ public class PropertyIngestionPipeline {
                     }
                     if (!offered) {
                         cleanupUnpersistedMedia(listingId);
+                        activeMediaListingId = null;
                         break;
                     }
+                    activeMediaListingId = null;
                     enqueued++;
                 } catch (InterruptedException ie) {
+                    cleanupUnpersistedMedia(activeMediaListingId);
                     Thread.currentThread().interrupt();
                     break;
                 } catch (Exception itemEx) {
+                    cleanupUnpersistedMedia(activeMediaListingId);
                     if (stateTracker != null) stateTracker.incrementFailedItems();
                     log.warn("Skipping malformed {} listing item (id={}) on corridor '{}' page {}: {}",
                         item.portal(), item.rawId(), corridorName, humanPage, itemEx.getMessage());
+                }
+            }
+
+            if (!unchangedLastSeenIds.isEmpty()) {
+                Instant now = Instant.now();
+                try {
+                    repository.touchLastSeenBatch(unchangedLastSeenIds, now);
+                } catch (Exception batchEx) {
+                    for (String lid : unchangedLastSeenIds) {
+                        try {
+                            repository.touchLastSeen(lid, now);
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             }
 
@@ -730,6 +867,10 @@ public class PropertyIngestionPipeline {
 
                         repository.save(entity);
                         savedListingIds.add(entity.getListingId());
+                        registerDedupeRecord(new DedupeRecord(
+                            listingId, item.address(), item.normalizedType(),
+                            item.bedrooms(), item.priceGbp(), item.latitude(), item.longitude()
+                        ));
                         if (priceHistoryService != null) {
                             priceHistoryService.recordInitialListing(listingId, entity.getPriceGbp(), entity.getPriceQualifier(), now);
                         }
@@ -750,13 +891,17 @@ public class PropertyIngestionPipeline {
                     }
                 }
             } finally {
-                PreparedListing leftover;
-                while ((leftover = readyQueue.poll()) != null) {
-                    cleanupUnpersistedMedia(leftover.item().listingId());
-                }
+                drainAndCleanupLeftovers();
                 awaitPendingEmbeddings();
             }
             return savedCount;
+        }
+
+        public void drainAndCleanupLeftovers() {
+            PreparedListing leftover;
+            while ((leftover = readyQueue.poll()) != null) {
+                cleanupUnpersistedMedia(leftover.item().listingId());
+            }
         }
 
         private void cleanupUnpersistedMedia(String listingId) {
@@ -946,32 +1091,34 @@ public class PropertyIngestionPipeline {
                     List<String> extraFeats = !detail.extraFeatures().isEmpty() ? detail.extraFeatures() : List.of();
                     ExtractedPropertyMetadata meta = assembleMetadata(extraction.metadata(), extraFeats, knownBathrooms);
 
+                    IndexedPropertyEntity target = repository.findById(entity.getListingId()).orElse(entity);
+                    String targetDesc = target.getRawDescription() != null ? target.getRawDescription() : "";
                     List<String> storedPhotos = !media.localPhotoWebUrls().isEmpty() ? media.localPhotoWebUrls() : detail.galleryImageUrls();
                     List<String> storedFloorplans = !media.localFloorplanWebUrls().isEmpty() ? media.localFloorplanWebUrls() : detail.floorplanUrls();
-                    entity.setThumbnailUrl(safeTruncate(media.localThumbnailWebUrl(entity.getThumbnailUrl()), 1000));
-                    if (!storedFloorplans.isEmpty()) entity.setFloorplanUrl(safeTruncate(storedFloorplans.get(0), 1000));
-                    if (!storedPhotos.isEmpty()) entity.setAllImagesJson(objectMapper.writeValueAsString(storedPhotos));
-                    if (!storedFloorplans.isEmpty()) entity.setAllFloorplansJson(objectMapper.writeValueAsString(storedFloorplans));
-                    entity.setDownloadedImageCount(media.totalDownloadedFiles());
-                    if (descToAnalyze.length() > existingDesc.length()) {
-                        entity.setRawDescription(safeTruncate(descToAnalyze, 7800));
+                    target.setThumbnailUrl(safeTruncate(media.localThumbnailWebUrl(target.getThumbnailUrl()), 1000));
+                    if (!storedFloorplans.isEmpty()) target.setFloorplanUrl(safeTruncate(storedFloorplans.get(0), 1000));
+                    if (!storedPhotos.isEmpty()) target.setAllImagesJson(objectMapper.writeValueAsString(storedPhotos));
+                    if (!storedFloorplans.isEmpty()) target.setAllFloorplansJson(objectMapper.writeValueAsString(storedFloorplans));
+                    target.setDownloadedImageCount(media.totalDownloadedFiles());
+                    if (descToAnalyze.length() > targetDesc.length()) {
+                        target.setRawDescription(safeTruncate(descToAnalyze, 7800));
                     }
 
-                    entity.setHasDownstairsWc(Boolean.TRUE.equals(meta.hasDownstairsWc()));
-                    entity.setHasMasterEnsuite(Boolean.TRUE.equals(meta.hasMasterEnsuite()));
-                    entity.setDirectGardenAccessFromLiving(Boolean.TRUE.equals(meta.directGardenAccessFromLiving()));
-                    entity.setMetadataJson(objectMapper.writeValueAsString(meta));
-                    entity.setLlmResponseLog(extraction.fullLlmResponseLog());
-                    entity.setMetadataSource(safeTruncate(extraction.metadataSource(), 64));
-                    entity.setMetadataModel(safeTruncate(extraction.metadataModel(), 128));
-                    entity.setAnalyzedAt(Instant.now());
+                    target.setHasDownstairsWc(Boolean.TRUE.equals(meta.hasDownstairsWc()));
+                    target.setHasMasterEnsuite(Boolean.TRUE.equals(meta.hasMasterEnsuite()));
+                    target.setDirectGardenAccessFromLiving(Boolean.TRUE.equals(meta.directGardenAccessFromLiving()));
+                    target.setMetadataJson(objectMapper.writeValueAsString(meta));
+                    target.setLlmResponseLog(extraction.fullLlmResponseLog());
+                    target.setMetadataSource(safeTruncate(extraction.metadataSource(), 64));
+                    target.setMetadataModel(safeTruncate(extraction.metadataModel(), 128));
+                    target.setAnalyzedAt(Instant.now());
 
-                    repository.save(entity);
+                    repository.save(target);
                     if (metadataCache != null) {
-                        metadataCache.put(entity.getListingId(), meta);
+                        metadataCache.put(target.getListingId(), meta);
                     }
 
-                    submitAsyncEmbedding(entity);
+                    submitAsyncEmbedding(target);
                     updated++;
                     if (stateTracker != null) {
                         stateTracker.onReanalysisItemSaved(updated, work.index() + 1, work.limit(), totalImagesDownloaded);

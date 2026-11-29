@@ -156,6 +156,12 @@ public record StationProfile(
         );
     }
 
+    public int typicalTrainToGlasgowCentralMins() {
+        return averageTrainToGlasgowCentralMins > 0
+            ? averageTrainToGlasgowCentralMins
+            : fastestTrainToGlasgowCentralMins;
+    }
+
     public String parkingStatus() {
         if (freeParkAndRide) return "FREE_PARK_AND_RIDE";
         return parkAndRideSpaces > 0 ? "PAID_STATION_CAR_PARK" : "NO_STATION_CAR_PARK";

@@ -60,7 +60,7 @@ class Phase1BugFixesRegressionTest {
 
         StationProfile lenzie = stationService.resolveStation("Lenzie");
         StationCommuteService.TransitEvaluation eval = stationService.evaluateBestPublicTransport(
-            prop, lenzie, "Hillhead Subway", List.of("Subway")
+            prop, lenzie, "Hillhead Subway", List.of("Train", "Subway")
         );
 
         assertEquals("Train + Subway", eval.bestTransitMode());

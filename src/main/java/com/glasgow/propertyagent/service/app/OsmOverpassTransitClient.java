@@ -219,7 +219,7 @@ public class OsmOverpassTransitClient {
             nextAllowedRequestMs.set(allowed + MIN_REQUEST_INTERVAL_MS);
         }
         if (sleepMs > 0L) {
-            Thread.sleep(Math.min(sleepMs, 5_000L));
+            Thread.sleep(sleepMs);
         }
     }
 
@@ -364,12 +364,12 @@ public class OsmOverpassTransitClient {
     }
 
     private NearbyBusTransitInfo fallbackInfo(double distToTargetMiles, String fallbackCorridorName) {
-        int freq = distToTargetMiles <= 6.5 ? 8 : (distToTargetMiles <= 11.0 ? 6 : 4);
+        int freq = distToTargetMiles <= 6.5 ? 5 : (distToTargetMiles <= 11.0 ? 4 : 2);
         return new NearbyBusTransitInfo(
             false,
-            fallbackCorridorName + " Stop (~0.2 mi)",
-            0.2,
-            4,
+            fallbackCorridorName + " Stop (~0.35 mi)",
+            0.35,
+            7,
             2,
             List.of(),
             fallbackCorridorName,
@@ -425,6 +425,7 @@ public class OsmOverpassTransitClient {
                 Files.move(tmp, CACHE_FILE, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Exception e) {
+            cacheDirty.set(true);
             log.debug("Could not persist OSM transit cache atomically: {}", e.getMessage());
         }
     }

@@ -53,6 +53,9 @@ public record PortalListingCandidate(
     public static String normalizePropertyType(String rawType) {
         if (rawType == null || rawType.isBlank()) return "Unknown";
         String lower = rawType.toLowerCase(Locale.ROOT);
+        if (lower.contains("bungalow")) {
+            return "Bungalow";
+        }
         if (lower.contains("semi-detached") || lower.contains("semi detached") || lower.contains("link-detached")) {
             return "Semi-Detached";
         }
@@ -62,13 +65,31 @@ public record PortalListingCandidate(
         if (lower.contains("terrace") || lower.contains("town house") || lower.contains("townhouse") || lower.contains("mews")) {
             return "Terraced";
         }
-        if (lower.contains("bungalow")) {
-            return "Bungalow";
-        }
         if (lower.contains("flat") || lower.contains("apartment") || lower.contains("maisonette") || lower.contains("penthouse")) {
             return "Flat";
         }
         return "Unknown";
+    }
+
+    public static String normalizePropertyType(String primary, String secondary, String fallbackText) {
+        String type = normalizePropertyType(primary);
+        if ("Unknown".equals(type)) {
+            type = normalizePropertyType(secondary);
+        }
+        if ("Unknown".equals(type)) {
+            type = normalizePropertyType(fallbackText);
+        }
+        if ("Semi-Detached".equals(type) || "Unknown".equals(type)) {
+            String evidence = ((secondary != null ? secondary : "") + " " + (fallbackText != null ? fallbackText : "")).toLowerCase(Locale.ROOT);
+            boolean explicitTerraced = evidence.contains("end-terrace") || evidence.contains("end terrace")
+                || evidence.contains("mid-terrace") || evidence.contains("mid terrace")
+                || evidence.contains("end of terrace");
+            boolean explicitSemi = evidence.contains("semi-detached") || evidence.contains("semi detached");
+            if (explicitTerraced && !explicitSemi) {
+                return "Terraced";
+            }
+        }
+        return type;
     }
 
     public static Set<String> buildAllowedTypeSet(List<String> propertyTypes) {

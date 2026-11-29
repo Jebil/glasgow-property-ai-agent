@@ -8,6 +8,7 @@ import com.glasgow.propertyagent.service.ai.ChatAssistantService;
 import com.glasgow.propertyagent.service.ai.HeuristicMetadataExtractor;
 import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
+import com.glasgow.propertyagent.service.ai.OllamaPromptTemplates;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
 import com.glasgow.propertyagent.service.ai.VisionImagePreprocessor;
 import com.glasgow.propertyagent.service.ai.WebSearchClient;
@@ -240,9 +241,6 @@ class Batch3AiAndHomeReportTest {
             @Override
             public JsonNode postChatJson(Map<String, Object> body) {
                 capturedBodies.add(new LinkedHashMap<>(body));
-                if (chatCallCount.getAndIncrement() == 0) {
-                    throw new RuntimeException("400 Bad Request: model does not support thinking");
-                }
                 return om.readTree("""
                     {"message":{"role":"assistant","content":"Commute summary complete.<think>unclosed draft"}}
                     """);
@@ -273,12 +271,12 @@ class Batch3AiAndHomeReportTest {
         OllamaAgentService.CommuteResearchReport commute = agent.researchCommuteWithLlm("RM-1", "Glasgow Central", "Dossier text");
         assertTrue(commute.ollamaGenerated());
         assertEquals("Commute summary complete.", commute.llmCommuteBreakdown());
-        assertEquals(2, capturedBodies.size(), "Must retry once with think=false after 400 thinking error");
-        assertEquals(Boolean.TRUE, capturedBodies.get(0).get("think"));
-        assertEquals(Boolean.FALSE, capturedBodies.get(1).get("think"));
+        assertEquals(1, capturedBodies.size(), "Commute synthesis must run in single fast think=false call");
+        assertEquals(Boolean.FALSE, capturedBodies.get(0).get("think"));
         @SuppressWarnings("unchecked")
-        Map<String, Object> opts = (Map<String, Object>) capturedBodies.get(1).get("options");
+        Map<String, Object> opts = (Map<String, Object>) capturedBodies.get(0).get("options");
         assertEquals(8192, opts.get("num_ctx"));
+        assertEquals(512, opts.get("num_predict"));
     }
 
     @Test
@@ -497,6 +495,123 @@ class Batch3AiAndHomeReportTest {
         assertEquals(3L, summary.homeReportsCount());
         assertEquals(1, aggregateCalls.get());
         assertEquals(0, legacyCountCalls.get());
+    }
+
+    @Test
+    void b3_16_reconcileLlmMetadataCurbsHallucinationsAndPreservesGroundedSignals() {
+        String windsorDesc = "The accommodation on offer extends to a welcoming entrance hall with WC. "
+            + "To the rear of the property is the bright and spacious lounge, featuring open outlooks and a large picture window. "
+            + "To the front is the modern-fitted dining kitchen with base and wall-mounted units. "
+            + "The hall allows for access to the private rear gardens. "
+            + "On the second floor, three bedrooms, master with mirrored built-in storage. "
+            + "Completing the second floor is the family bathroom with a three-piece suite and shower over the bath.";
+        String windsorLog = "=== PER-IMAGE VISION LLM RESPONSES (gemma4:e2b, think=false) ===\n"
+            + "Floorplan [1/48]: 1st Floor: Kitchen 4.63m x 2.71m, Living Room 4.65m x 3.70m, features a WC. "
+            + "Office is 4.49m x 2.65m. Rear outward extension feasibility depends on external planning.\n"
+            + "=== FINAL SYNTHESIZED LLM JSON (gemma4:e2b) ===\n"
+            + "{\"hasDownstairsWc\":true,\"hasMasterEnsuite\":true,\"drivewayCarCapacity\":1}";
+
+        ExtractedPropertyMetadata hallucinated = new ExtractedPropertyMetadata(
+            true, true, 2, "Rear", true, "Direct (Watch kids from sofa)",
+            "Front", true, false, true, "None", true, "Unknown", 1,
+            "Good / Minor Cosmetic", "Unknown", "Gas Central Heating", List.of("Lounge", "WC")
+        );
+        ExtractedPropertyMetadata fixed = heuristicExtractor.reconcileLlmMetadata(
+            hallucinated, windsorDesc, HeuristicMetadataExtractor.extractPreJsonVisionNotes(windsorLog)
+        );
+        assertTrue(fixed.hasDownstairsWc(), "Hall WC should stay true");
+        assertTrue(fixed.hasDedicatedStudyOrOffice(), "Floorplan office should stay true");
+        assertFalse(fixed.hasMasterEnsuite(), "Family bathroom must not trigger hasMasterEnsuite");
+        assertFalse(fixed.directGardenAccessFromLiving(), "Hall garden access must not trigger directGardenAccessFromLiving");
+        assertEquals("None", fixed.gardenSightlineFromSofa());
+        assertFalse(fixed.kitchenExtensionPotentialToRear(), "Front kitchen must not trigger rear extension potential");
+        assertEquals(0, fixed.drivewayCarCapacity(), "Unmentioned driveway must reset to 0");
+
+        // Positive signals must stay true when explicitly grounded
+        String positiveDesc = "Master bedroom with en-suite shower room. Rear lounge with French doors onto rear garden. "
+            + "Rear kitchen with scope to extend into the generous plot. Monoblock driveway for 2 cars.";
+        ExtractedPropertyMetadata grounded = new ExtractedPropertyMetadata(
+            false, true, 2, "Rear", true, "Direct (Watch kids from sofa)",
+            "Rear kitchen", true, false, false, "None", true, "South", 2,
+            "Walk-in / Modern", "C", "Gas Central Heating", List.of("En-suite")
+        );
+        ExtractedPropertyMetadata kept = heuristicExtractor.reconcileLlmMetadata(grounded, positiveDesc, "");
+        assertTrue(kept.hasMasterEnsuite());
+        assertTrue(kept.directGardenAccessFromLiving());
+        assertTrue(kept.kitchenExtensionPotentialToRear());
+        assertEquals(2, kept.drivewayCarCapacity());
+
+        // Negated en-suite phrasing in floorplan note must still force false
+        ExtractedPropertyMetadata negated = heuristicExtractor.reconcileLlmMetadata(
+            grounded,
+            "Three bedroom semi detached villa.",
+            "Floorplan [1/10]: No master en-suite is shown on the plan; en-suite not present."
+        );
+        assertFalse(negated.hasMasterEnsuite());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void b3_17_stratifiedEvidenceEpcSchemaAndHomeReportLlmHardening() {
+        // 1. Stratified buildSynthesisEvidence preserves late exterior/garden/driveway notes over 50+ repetitive bedroom notes
+        List<String> gallery = new ArrayList<>();
+        for (int i = 1; i <= 50; i++) {
+            gallery.add("Photo [" + i + "/52] (photo-" + i + ".jpg): Bedroom " + i + " with neutral walls, radiator, carpet and window. ".repeat(2));
+        }
+        gallery.add("Photo [51/52] (photo-51.jpg): Monoblock driveway for 2 cars and detached single garage.");
+        gallery.add("Photo [52/52] (photo-52.jpg): Enclosed south-facing rear garden with flat lawn and timber fence.");
+        String evidence = OllamaPromptTemplates.buildSynthesisEvidence("Three bedroom detached house.", gallery);
+        assertTrue(evidence.length() <= 14_000);
+        assertTrue(evidence.contains("Monoblock driveway for 2 cars"), "Late driveway photo must survive budget truncation");
+        assertTrue(evidence.contains("Enclosed south-facing rear garden"), "Late garden photo must survive budget truncation");
+
+        // 2. metadataJsonSchema constrains epcRating to enum A..G/Unknown and reconcileLlmMetadata cleans dirty EPC strings
+        Map<String, Object> schemaProps = (Map<String, Object>) OllamaPromptTemplates.metadataJsonSchema().get("properties");
+        Map<String, Object> epcSchema = (Map<String, Object>) schemaProps.get("epcRating");
+        assertEquals(List.of("A", "B", "C", "D", "E", "F", "G", "Unknown"), epcSchema.get("enum"));
+
+        ExtractedPropertyMetadata dirtyEpc = new ExtractedPropertyMetadata(
+            false, false, 1, "Front", false, "None", "Rear", false, false, false, "None",
+            false, "Unknown", 0, "Walk-in / Modern", "10-year NHBC warranty", "Gas Central Heating", List.of()
+        );
+        assertEquals("Unknown", heuristicExtractor.reconcileLlmMetadata(dirtyEpc, "Modern villa.", "").epcRating());
+        ExtractedPropertyMetadata bandEpc = new ExtractedPropertyMetadata(
+            false, false, 1, "Front", false, "None", "Rear", false, false, false, "None",
+            false, "Unknown", 0, "Walk-in / Modern", "Band C", "Gas Central Heating", List.of()
+        );
+        assertEquals("C", heuristicExtractor.reconcileLlmMetadata(bandEpc, "EPC Band C.", "").epcRating());
+
+        // 3. HomeReportAnalyzerService uses think=false, keep_alive=30m, strict JSON schema, and does not let LLM inflate clean deterministic Single Survey
+        List<Map<String, Object>> hrBodies = new ArrayList<>();
+        OllamaApiClient mockHrClient = new OllamaApiClient(om, "http://127.0.0.1:1") {
+            @Override
+            public List<String> fetchInstalledModels() {
+                return List.of("gemma4:e2b");
+            }
+
+            @Override
+            public JsonNode postChatJson(Map<String, Object> body) {
+                hrBodies.add(new LinkedHashMap<>(body));
+                return om.readTree("""
+                    {"message":{"role":"assistant","content":"{\\"homeReportValuationGbp\\":360000,\\"floorAreaSqm\\":118.0,\\"councilTaxBand\\":\\"F\\",\\"energyBand\\":\\"C\\",\\"category2Count\\":0,\\"category3Count\\":1,\\"repairWarnings\\":[\\"[Cat 3 Urgent] Page 2 legend\\"],\\"summary\\":\\"Clean property summary.\\"}"}}
+                    """);
+            }
+        };
+        HomeReportAnalyzerService hrSvc = new HomeReportAnalyzerService(om, mockHrClient, "gemma4:e2b", "gemma4:e2b");
+        String cleanSurvey = """
+            SECTION 4 MARKET VALUE: £360,000
+            Gross internal floor area: 118 m2. Council Tax Band F. Energy Efficiency Rating: Band C.
+            Chimney stacks: Repair category: 1.
+            Roof coverings: Repair category: 1.
+            Main walls: Repair category: 1.
+            """;
+        HomeReportAnalyzerService.HomeReportAnalysis analysis = hrSvc.analyzeHomeReportText(cleanSurvey, 345_000);
+        assertEquals(1, hrBodies.size());
+        assertEquals(Boolean.FALSE, hrBodies.get(0).get("think"));
+        assertEquals("30m", hrBodies.get(0).get("keep_alive"));
+        assertTrue(hrBodies.get(0).get("format") instanceof Map, "Home Report request must pass strict JSON schema map");
+        assertEquals(3, analysis.category1Count());
+        assertEquals(0, analysis.category3Count(), "LLM hallucinated Cat 3 must not override clean deterministic Cat 1 survey");
     }
 
     private static byte[] buildRealPdf(List<List<String>> pages) throws IOException {

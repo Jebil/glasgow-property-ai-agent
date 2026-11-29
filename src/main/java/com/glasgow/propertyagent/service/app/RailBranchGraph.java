@@ -120,7 +120,7 @@ public final class RailBranchGraph {
         boolean crossHub = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(oKey))
             != Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(tKey));
         int cityInterchangeWait = crossHub ? 10 : 6;
-        int cityHubMins = origin.fastestTrainToGlasgowCentralMins() + cityInterchangeWait + target.fastestTrainToGlasgowCentralMins();
+        int cityHubMins = origin.typicalTrainToGlasgowCentralMins() + cityInterchangeWait + target.typicalTrainToGlasgowCentralMins();
         int cityFreq = Math.max(2, Math.min(origin.trainsPerHourPeak(), target.trainsPerHourPeak()));
         RailJourney cityHubJourney = new RailJourney(cityHubMins, cityFreq, false, cityHubName, null);
 
@@ -134,9 +134,9 @@ public final class RailBranchGraph {
             StationProfile a, double[] aCoords,
             StationProfile b, double[] bCoords) {
         if (isOppositeSideOfCityCentre(aCoords, bCoords)) {
-            return Math.max(8, a.fastestTrainToGlasgowCentralMins() + b.fastestTrainToGlasgowCentralMins());
+            return Math.max(8, a.typicalTrainToGlasgowCentralMins() + b.typicalTrainToGlasgowCentralMins());
         }
-        return Math.max(3, Math.abs(a.fastestTrainToGlasgowCentralMins() - b.fastestTrainToGlasgowCentralMins()) + 1);
+        return Math.max(3, Math.abs(a.typicalTrainToGlasgowCentralMins() - b.typicalTrainToGlasgowCentralMins()) + 1);
     }
 
     private static String firstSharedLine(Set<String> a, Set<String> b) {

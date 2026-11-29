@@ -9,6 +9,7 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -40,6 +41,8 @@ public interface IndexedPropertyRepository extends JpaRepository<IndexedProperty
         double getDistanceFromGlasgowCentralMiles();
         String getNearestStationName();
         double getDistanceToStationMiles();
+        int getFastestTrainMins();
+        int getEstimatedDoorToCentralMins();
         boolean isStationFreeParking();
         String getStationAccessibilityCategory();
         String getNearestBusStopName();
@@ -68,6 +71,8 @@ public interface IndexedPropertyRepository extends JpaRepository<IndexedProperty
                p.distanceFromGlasgowCentralMiles AS distanceFromGlasgowCentralMiles,
                p.nearestStationName AS nearestStationName,
                p.distanceToStationMiles AS distanceToStationMiles,
+               p.fastestTrainMins AS fastestTrainMins,
+               p.estimatedDoorToCentralMins AS estimatedDoorToCentralMins,
                p.stationFreeParking AS stationFreeParking,
                p.stationAccessibilityCategory AS stationAccessibilityCategory,
                p.nearestBusStopName AS nearestBusStopName
@@ -167,4 +172,9 @@ public interface IndexedPropertyRepository extends JpaRepository<IndexedProperty
     @Transactional
     @Query("UPDATE IndexedPropertyEntity p SET p.lastSeenAt = :seenAt WHERE p.listingId = :listingId")
     int touchLastSeen(@Param("listingId") String listingId, @Param("seenAt") Instant seenAt);
+
+    @Modifying
+    @Transactional
+    @Query("UPDATE IndexedPropertyEntity p SET p.lastSeenAt = :seenAt WHERE p.listingId IN :listingIds")
+    int touchLastSeenBatch(@Param("listingIds") Collection<String> listingIds, @Param("seenAt") Instant seenAt);
 }

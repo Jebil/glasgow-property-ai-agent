@@ -18,6 +18,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -52,6 +54,8 @@ public class UkPostcodeGeocodingClient {
     private static final Path DEFAULT_DISK_CACHE_PATH = Path.of("data", "transit-cache", "uk-postcodes.json");
     private static final int MAX_POSITIVE_CACHE = 4_000;
     private static final int MAX_NEGATIVE_CACHE = 1_000;
+
+    private record FetchOutcome(Optional<PostcodeLookupResult> result, boolean definiteNotFound) {}
 
     public record PostcodeLookupResult(
         String normalizedPostcode,
@@ -170,6 +174,15 @@ public class UkPostcodeGeocodingClient {
         negativeCache.invalidate(cacheKey);
     }
 
+    public Optional<PostcodeLookupResult> lookupCachedPostcode(String rawPostcode) {
+        Optional<String> extracted = extractFullPostcode(rawPostcode);
+        if (extracted.isEmpty()) {
+            return Optional.empty();
+        }
+        String cacheKey = buildCacheKey(true, extracted.get());
+        return Optional.ofNullable(positiveCache.getIfPresent(cacheKey));
+    }
+
     public Optional<PostcodeLookupResult> lookupPostcode(String rawPostcode) {
         Optional<String> extracted = extractFullPostcode(rawPostcode);
         if (extracted.isEmpty()) {
@@ -188,13 +201,15 @@ public class UkPostcodeGeocodingClient {
         }
 
         String url = baseUrl + "/postcodes/" + URLEncoder.encode(compact, StandardCharsets.UTF_8);
-        Optional<PostcodeLookupResult> fetched = fetchAndParse(url, true);
-        if (fetched.isPresent()) {
-            positiveCache.put(cacheKey, fetched.get());
+        FetchOutcome outcome = fetchAndParse(url, true);
+        if (outcome.result().isPresent()) {
+            positiveCache.put(cacheKey, outcome.result().get());
             scheduleDiskFlush();
-            return fetched;
+            return outcome.result();
         }
-        negativeCache.put(cacheKey, Boolean.TRUE);
+        if (outcome.definiteNotFound()) {
+            negativeCache.put(cacheKey, Boolean.TRUE);
+        }
         return Optional.empty();
     }
 
@@ -219,17 +234,19 @@ public class UkPostcodeGeocodingClient {
         }
 
         String url = baseUrl + "/outcodes/" + URLEncoder.encode(outcode, StandardCharsets.UTF_8);
-        Optional<PostcodeLookupResult> fetched = fetchAndParse(url, false);
-        if (fetched.isPresent()) {
-            positiveCache.put(cacheKey, fetched.get());
+        FetchOutcome outcome = fetchAndParse(url, false);
+        if (outcome.result().isPresent()) {
+            positiveCache.put(cacheKey, outcome.result().get());
             scheduleDiskFlush();
-            return fetched;
+            return outcome.result();
         }
-        negativeCache.put(cacheKey, Boolean.TRUE);
+        if (outcome.definiteNotFound()) {
+            negativeCache.put(cacheKey, Boolean.TRUE);
+        }
         return Optional.empty();
     }
 
-    private Optional<PostcodeLookupResult> fetchAndParse(String url, boolean fullPostcode) {
+    private FetchOutcome fetchAndParse(String url, boolean fullPostcode) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .header("Accept", "application/json")
@@ -237,17 +254,22 @@ public class UkPostcodeGeocodingClient {
                 .GET()
                 .build();
             HttpResponse<String> resp = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 404) {
+                log.debug("postcodes.io lookup {} returned HTTP 404 (not found)", url);
+                return new FetchOutcome(Optional.empty(), true);
+            }
             if (resp.statusCode() != 200 || resp.body() == null || resp.body().isBlank()) {
                 log.debug("postcodes.io lookup {} returned HTTP {}", url, resp.statusCode());
-                return Optional.empty();
+                return new FetchOutcome(Optional.empty(), false);
             }
-            return fullPostcode ? parsePostcodeResponse(resp.body()) : parseOutcodeResponse(resp.body());
+            Optional<PostcodeLookupResult> parsed = fullPostcode ? parsePostcodeResponse(resp.body()) : parseOutcodeResponse(resp.body());
+            return new FetchOutcome(parsed, false);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return Optional.empty();
+            return new FetchOutcome(Optional.empty(), false);
         } catch (Exception e) {
             log.debug("postcodes.io lookup {} skipped offline/timeout: {}", url, e.getMessage());
-            return Optional.empty();
+            return new FetchOutcome(Optional.empty(), false);
         }
     }
 
@@ -340,30 +362,41 @@ public class UkPostcodeGeocodingClient {
         if (!diskCacheEnabled || diskFlushExecutor == null || diskFlushExecutor.isShutdown()) {
             return;
         }
-        flushDirty.set(true);
-        if (pendingFlush != null && !pendingFlush.isDone()) {
-            return;
-        }
-        try {
-            pendingFlush = diskFlushExecutor.schedule(() -> {
-                if (flushDirty.getAndSet(false)) {
-                    flushDiskCacheSync();
-                }
-            }, 3, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            log.debug("Postcode cache flush schedule skipped: {}", e.getMessage());
+        synchronized (this) {
+            flushDirty.set(true);
+            if (pendingFlush != null && !pendingFlush.isDone()) {
+                return;
+            }
+            try {
+                pendingFlush = diskFlushExecutor.schedule(() -> {
+                    while (flushDirty.getAndSet(false)) {
+                        if (!flushDiskCacheSync()) {
+                            flushDirty.set(true);
+                            break;
+                        }
+                    }
+                }, 3, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                log.debug("Postcode cache flush schedule skipped: {}", e.getMessage());
+            }
         }
     }
 
-    private synchronized void flushDiskCacheSync() {
+    private synchronized boolean flushDiskCacheSync() {
         try {
             Files.createDirectories(diskCachePath.getParent());
             Map<String, PostcodeLookupResult> snapshot = new LinkedHashMap<>(positiveCache.asMap());
             Path tmp = diskCachePath.resolveSibling(diskCachePath.getFileName() + ".tmp");
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), snapshot);
-            Files.move(tmp, diskCachePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Files.move(tmp, diskCachePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException | AccessDeniedException ex) {
+                Files.move(tmp, diskCachePath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
         } catch (Exception e) {
             log.debug("Postcode disk cache flush skipped: {}", e.getMessage());
+            return false;
         }
     }
 

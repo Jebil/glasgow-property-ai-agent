@@ -271,20 +271,36 @@ window.GlasgowTransitMap = (function () {
                     const groups = {};
                     for (const st of state.mapData.scotrailStations) {
                         if (!st || !isValidCoord(st.lat, st.lon)) continue;
-                        const g = st.corridorGroup || 'OTHER';
-                        if (!groups[g]) groups[g] = [];
-                        groups[g].push(st);
+                        const branchKeys = (Array.isArray(st.servedLines) && st.servedLines.length > 0)
+                            ? st.servedLines
+                            : [st.corridorGroup || 'OTHER'];
+                        for (const rawBranch of branchKeys) {
+                            const g = rawBranch || st.corridorGroup || 'OTHER';
+                            if (!groups[g]) groups[g] = [];
+                            groups[g].push(st);
+                        }
                     }
-                    const centralPt = project(55.8591, -4.2581, width, height);
-                    const queenStPt = project(55.8624, -4.2512, width, height);
+                    const centralLat = 55.8591, centralLon = -4.2581;
+                    const queenLat = 55.8624, queenLon = -4.2512;
+                    const centralPt = project(centralLat, centralLon, width, height);
+                    const queenStPt = project(queenLat, queenLon, width, height);
 
-                    // Subtle radial corridor spokes connecting stations along each corridor
+                    // Subtle radial corridor spokes connecting stations along each branch
                     ctx.lineWidth = 1.2;
                     ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
                     Object.values(groups).forEach((list) => {
-                        const sorted = list.slice().sort((a, b) => (a.fastestMins || 0) - (b.fastestMins || 0));
-                        if (sorted.length === 0) return;
-                        const hubPt = sorted[0].queenStPrimary ? queenStPt : centralPt;
+                        if (list.length === 0) return;
+                        const isQueen = !!list[0].queenStPrimary;
+                        const hubLat = isQueen ? queenLat : centralLat;
+                        const hubLon = isQueen ? queenLon : centralLon;
+                        const sorted = list.slice().sort((a, b) => {
+                            const timeDiff = (a.avgMins || a.fastestMins || 0) - (b.avgMins || b.fastestMins || 0);
+                            if (timeDiff !== 0) return timeDiff;
+                            const distA = Math.pow((a.lat || 0) - hubLat, 2) + Math.pow((a.lon || 0) - hubLon, 2);
+                            const distB = Math.pow((b.lat || 0) - hubLat, 2) + Math.pow((b.lon || 0) - hubLon, 2);
+                            return distA - distB;
+                        });
+                        const hubPt = isQueen ? queenStPt : centralPt;
                         ctx.beginPath();
                         ctx.moveTo(hubPt.x, hubPt.y);
                         for (const s of sorted) {
@@ -316,13 +332,17 @@ window.GlasgowTransitMap = (function () {
                             ctx.fillText(st.name, pt.x + 5, pt.y + 3);
                         }
                         const spaces = Number(st.prSpaces || 0);
+                        const typicalMins = st.avgMins || st.fastestMins || 0;
+                        const fastestSuffix = (st.fastestMins && st.avgMins && st.fastestMins < st.avgMins)
+                            ? (' (' + st.fastestMins + 'm fastest)')
+                            : '';
                         hitTargets.push({
                             kind: 'station',
                             x: pt.x,
                             y: pt.y,
                             r: r + 4,
                             title: '🚆 ' + (st.name || 'Station') + ' (' + tph + '/hr peak)',
-                            subtitle: (st.fastestMins || 0) + 'm fastest • '
+                            subtitle: typicalMins + 'm typical' + fastestSuffix + ' • '
                                 + (st.freePr
                                     ? ('Free P&R (' + spaces + ' sp)')
                                     : (spaces > 0

@@ -36,8 +36,10 @@ public class ReadOnlySqlExecutor {
 
     private static final Pattern FORBIDDEN = Pattern.compile(
         "\\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|execute|vacuum|analyze|"
-            + "refresh|reindex|cluster|lock|listen|notify|set|reset|do|merge|comment|security|"
-            + "pg_read_file|pg_read_binary_file|pg_ls_dir|pg_sleep|lo_import|lo_export|lo_unlink|dblink|"
+            + "refresh|reindex|cluster|lock|listen|notify|set|reset|do|merge|comment|security|discard|"
+            + "pg_read_file|pg_read_binary_file|pg_ls_\\w*|pg_sleep\\w*|lo_\\w*|dblink\\w*|"
+            + "pg_advisory_\\w*|pg_try_advisory_\\w*|pg_rotate_logfile|pg_logfile_rotate|"
+            + "(?:database|table|query|cursor|schema)_to_xml\\w*|"
             + "set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_stat_file)\\b");
 
     public record QueryResult(List<String> columns, List<List<Object>> rows, boolean truncated, long elapsedMs) {}
@@ -94,19 +96,24 @@ public class ReadOnlySqlExecutor {
                 continue;
             }
 
-            // 2. Block comment (/* ... */) outside quotes
+            // 2. Nested block comment (/* /* ... */ */) outside quotes (PostgreSQL supports nesting)
             if (ch == '/' && next == '*') {
                 i += 2;
-                boolean closed = false;
-                while (i + 1 < len) {
-                    if (trimmed.charAt(i) == '*' && trimmed.charAt(i + 1) == '/') {
+                int depth = 1;
+                while (i < len && depth > 0) {
+                    char c = trimmed.charAt(i);
+                    char cNext = (i + 1 < len) ? trimmed.charAt(i + 1) : '\0';
+                    if (c == '/' && cNext == '*') {
+                        depth++;
                         i += 2;
-                        closed = true;
-                        break;
+                    } else if (c == '*' && cNext == '/') {
+                        depth--;
+                        i += 2;
+                    } else {
+                        i++;
                     }
-                    i++;
                 }
-                if (!closed) {
+                if (depth > 0) {
                     throw new IllegalArgumentException("Unclosed block comment in SQL");
                 }
                 cleanedSql.append(' ');
@@ -114,7 +121,18 @@ public class ReadOnlySqlExecutor {
                 continue;
             }
 
-            // 3. Single-quoted string literal ('...' with '' escapes)
+            // 3a. Reject PostgreSQL E'...' / U&'...' escape string literals outside quotes
+            char prev = (i > 0) ? trimmed.charAt(i - 1) : '\0';
+            boolean prevIsIdent = Character.isLetterOrDigit(prev) || prev == '_';
+            if (!prevIsIdent && (ch == 'E' || ch == 'e') && next == '\'') {
+                throw new IllegalArgumentException("Escape string literals (E'...') are not allowed in read-only queries");
+            }
+            if (!prevIsIdent && (ch == 'U' || ch == 'u') && next == '&' && i + 2 < len
+                    && (trimmed.charAt(i + 2) == '\'' || trimmed.charAt(i + 2) == '"')) {
+                throw new IllegalArgumentException("Unicode escape literals/identifiers (U&'...' / U&\"...\") are not allowed in read-only queries");
+            }
+
+            // 3b. Single-quoted string literal ('...' with '' escapes)
             if (ch == '\'') {
                 cleanedSql.append(ch);
                 codeOnly.append("''");
@@ -141,10 +159,10 @@ public class ReadOnlySqlExecutor {
                 continue;
             }
 
-            // 4. Double-quoted identifier ("..." with "" escapes)
+            // 4. Double-quoted identifier ("..." with "" escapes) — preserve identifier words in codeOnly so quoted dangerous functions cannot bypass FORBIDDEN
             if (ch == '"') {
                 cleanedSql.append(ch);
-                codeOnly.append("\"\"");
+                codeOnly.append(' ');
                 i++;
                 boolean closed = false;
                 while (i < len) {
@@ -153,6 +171,7 @@ public class ReadOnlySqlExecutor {
                     if (c == '"') {
                         if (i + 1 < len && trimmed.charAt(i + 1) == '"') {
                             cleanedSql.append('"');
+                            codeOnly.append('"');
                             i += 2;
                             continue;
                         }
@@ -160,8 +179,10 @@ public class ReadOnlySqlExecutor {
                         closed = true;
                         break;
                     }
+                    codeOnly.append(c);
                     i++;
                 }
+                codeOnly.append(' ');
                 if (!closed) {
                     throw new IllegalArgumentException("Unclosed double-quoted identifier in SQL");
                 }

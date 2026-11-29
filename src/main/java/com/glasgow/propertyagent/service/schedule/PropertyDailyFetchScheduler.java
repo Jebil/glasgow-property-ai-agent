@@ -104,6 +104,12 @@ public class PropertyDailyFetchScheduler {
         log.info("[{}] Initiating daily property fetch: center='{}', radius={} mi, provider='{}', maxPrice={}, minBeds={}",
             triggerSource, center, radius, provider, maxPrice, minBedrooms);
 
+        if ("SCHEDULED".equals(triggerSource)) {
+            this.deferredRetryCount.set(0);
+        }
+        this.activeTriggerSource = triggerSource;
+        this.awaitingJobOutcome.set(true);
+
         List<String> types = (rawTypes != null && !rawTypes.isEmpty()) ? List.copyOf(rawTypes) : null;
         RightmoveScraperService.ScrapeJobStatus snapshot = scraperService.startBackgroundScrape(
             center,
@@ -115,13 +121,12 @@ public class PropertyDailyFetchScheduler {
         );
 
         if (snapshot.accepted()) {
-            this.activeTriggerSource = triggerSource;
-            this.awaitingJobOutcome.set(true);
             this.deferredRetryCount.set(0);
             this.lastStatus = String.format("Job started (%s) at %s", triggerSource, now);
             log.info("[{}] Daily property fetch successfully launched in background thread. Initial snapshot: {}",
                 triggerSource, snapshot.statusMessage());
         } else {
+            this.awaitingJobOutcome.set(false);
             this.lastStatus = String.format("Job skipped/rejected (%s) at %s: %s",
                 triggerSource, now, snapshot.statusMessage());
             log.warn("[{}] Daily property fetch could not start: {}", triggerSource, snapshot.statusMessage());

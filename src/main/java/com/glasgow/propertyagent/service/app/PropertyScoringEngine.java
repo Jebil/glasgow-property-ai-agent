@@ -187,33 +187,15 @@ public class PropertyScoringEngine {
         int activeCriteriaCount = 0;
         int criteriaMatchedCount = 0;
         int criteriaCompromisedCount = 0;
+        int missedMustHaveCount = 0;
         int dynamicScore;
+        int bypassPenalty = Boolean.TRUE.equals(filterRequest.bypassHardFilters())
+            ? computeBypassFilterPenalty(filterRequest, entity, transit, costBreakdown, compromised)
+            : 0;
         if (criteria.isEmpty()) {
             int basePoints = 38;
             if (Boolean.TRUE.equals(filterRequest.bypassHardFilters())) {
-                List<String> preferredTypes = filterRequest.propertyTypes() == null ? List.of() : filterRequest.propertyTypes();
-                if (!preferredTypes.isEmpty() && preferredTypes.stream().noneMatch(t -> t.equalsIgnoreCase(entity.getPropertyType()))) {
-                    basePoints -= 8;
-                    compromised.add("Property type is " + entity.getPropertyType() + " (sidebar prefers " + String.join("/", preferredTypes) + ")");
-                }
-                if (filterRequest.radiusMiles() > 0 && transit.distanceFromTargetMiles() > filterRequest.radiusMiles()) {
-                    basePoints -= 6;
-                    compromised.add("Distance " + transit.distanceFromTargetMiles() + " mi exceeds " + filterRequest.radiusMiles() + " mi sidebar radius");
-                }
-                if (filterRequest.maxDoorToCentralCommuteMins() > 0 && transit.doorToTargetMins() > filterRequest.maxDoorToCentralCommuteMins()) {
-                    basePoints -= 6;
-                    compromised.add("Transit " + transit.doorToTargetMins() + "m exceeds " + filterRequest.maxDoorToCentralCommuteMins() + "m sidebar limit");
-                }
-                if (filterRequest.maxPrice() > 0 && entity.getPriceGbp() > filterRequest.maxPrice()) {
-                    basePoints -= 8;
-                    compromised.add("Price £" + String.format("%,d", entity.getPriceGbp()) + " exceeds £" + String.format("%,d", filterRequest.maxPrice()) + " sidebar max");
-                }
-                if (filterRequest.maxUpfrontCashGbp() != null && filterRequest.maxUpfrontCashGbp() > 0
-                        && costBreakdown.totalUpfrontCashGbp() > filterRequest.maxUpfrontCashGbp()) {
-                    basePoints -= 6;
-                    compromised.add("Est. upfront cash £" + String.format("%,d", costBreakdown.totalUpfrontCashGbp())
-                        + " exceeds £" + String.format("%,d", filterRequest.maxUpfrontCashGbp()) + " cash limit");
-                }
+                basePoints -= bypassPenalty;
                 dynamicScore = Math.max(5, Math.min(60, basePoints));
                 matched.add("Showing all DB properties — ranked by Public Transport (" + transit.doorToTargetMins() + "m, " + transit.servicesPerHourPeak() + "/hr), Sidebar Fit & Price Value");
             } else {
@@ -261,12 +243,18 @@ public class PropertyScoringEngine {
                 } else {
                     earnedWeight += weight * missFactor;
                     criteriaCompromisedCount++;
+                    if ("MUST_HAVE".equals(priority)) {
+                        missedMustHaveCount++;
+                    }
                     compromised.add("[" + priority + " Missing] " + eval.explanation());
                 }
             }
             dynamicScore = totalWeight > 0.0
                 ? (int) Math.max(0, Math.min(60, Math.round((earnedWeight / totalWeight) * 60.0)))
                 : 38;
+            if (bypassPenalty > 0) {
+                dynamicScore = Math.max(0, dynamicScore - bypassPenalty);
+            }
         }
 
         // 3. Value, Price-Drop, Home Report Equity & Budget Headroom Score (0 - 15 points)
@@ -311,8 +299,15 @@ public class PropertyScoringEngine {
             compromised.add("Home Report flags " + effectiveWorkflow.hrCategory3Count() + " Category 3 urgent repair item(s)");
         }
 
-        int overallScore = Math.max(0, Math.min(100, commuteScore + dynamicScore + valueScore));
-        String verdict = generateVerdict(entity.getPropertyType(), metadata, transit, secondSummary, schoolAndArea, costBreakdown, overallScore, activeCriteriaCount, criteriaMatchedCount, criteriaCompromisedCount);
+        int rawOverall = commuteScore + dynamicScore + valueScore;
+        int overallScore;
+        if (missedMustHaveCount > 0) {
+            int mustHaveCap = Math.max(15, 65 - (missedMustHaveCount - 1) * 12);
+            overallScore = Math.max(0, Math.min(mustHaveCap, rawOverall - (15 * missedMustHaveCount)));
+        } else {
+            overallScore = Math.max(0, Math.min(100, rawOverall));
+        }
+        String verdict = generateVerdict(entity.getPropertyType(), metadata, transit, secondSummary, schoolAndArea, costBreakdown, overallScore, activeCriteriaCount, criteriaMatchedCount, criteriaCompromisedCount, missedMustHaveCount);
 
         List<String> allImageUrls = parseStringList(entity.getAllImagesJson(), entity.getThumbnailUrl());
         List<String> allFloorplanUrls = parseStringList(entity.getAllFloorplansJson(), entity.getFloorplanUrl());
@@ -368,6 +363,39 @@ public class PropertyScoringEngine {
             secondSummary,
             effectiveWorkflow
         );
+    }
+
+    private static int computeBypassFilterPenalty(
+            SearchFilterRequest filterRequest,
+            IndexedPropertyEntity entity,
+            StationCommuteService.TransitEvaluation transit,
+            ScottishCostBreakdown costBreakdown,
+            List<String> compromised) {
+        int penalty = 0;
+        List<String> preferredTypes = filterRequest.propertyTypes() == null ? List.of() : filterRequest.propertyTypes();
+        if (!preferredTypes.isEmpty() && preferredTypes.stream().noneMatch(t -> t.equalsIgnoreCase(entity.getPropertyType()))) {
+            penalty += 8;
+            compromised.add("Property type is " + entity.getPropertyType() + " (sidebar prefers " + String.join("/", preferredTypes) + ")");
+        }
+        if (filterRequest.radiusMiles() > 0 && transit.distanceFromTargetMiles() > filterRequest.radiusMiles()) {
+            penalty += 6;
+            compromised.add("Distance " + transit.distanceFromTargetMiles() + " mi exceeds " + filterRequest.radiusMiles() + " mi sidebar radius");
+        }
+        if (filterRequest.maxDoorToCentralCommuteMins() > 0 && transit.doorToTargetMins() > filterRequest.maxDoorToCentralCommuteMins()) {
+            penalty += 6;
+            compromised.add("Transit " + transit.doorToTargetMins() + "m exceeds " + filterRequest.maxDoorToCentralCommuteMins() + "m sidebar limit");
+        }
+        if (filterRequest.maxPrice() > 0 && entity.getPriceGbp() > filterRequest.maxPrice()) {
+            penalty += 8;
+            compromised.add("Price £" + String.format("%,d", entity.getPriceGbp()) + " exceeds £" + String.format("%,d", filterRequest.maxPrice()) + " sidebar max");
+        }
+        if (filterRequest.maxUpfrontCashGbp() != null && filterRequest.maxUpfrontCashGbp() > 0
+                && costBreakdown.totalUpfrontCashGbp() > filterRequest.maxUpfrontCashGbp()) {
+            penalty += 6;
+            compromised.add("Est. upfront cash £" + String.format("%,d", costBreakdown.totalUpfrontCashGbp())
+                + " exceeds £" + String.format("%,d", filterRequest.maxUpfrontCashGbp()) + " cash limit");
+        }
+        return penalty;
     }
 
     private static int computeSingleCommuteScore(StationCommuteService.TransitEvaluation transit) {
@@ -475,8 +503,14 @@ public class PropertyScoringEngine {
         if (SCHOOL_CATCHMENT_PATTERN.matcher(ruleLower).find()) {
             String schoolCombined = (schoolAndArea.nonDenomSecondary() + " " + schoolAndArea.denomSecondary()).toLowerCase(Locale.ROOT);
             String councilLower = schoolAndArea.councilArea() != null ? schoolAndArea.councilArea().toLowerCase(Locale.ROOT) : "";
+            List<String> requestedNamed = new ArrayList<>();
             for (String named : SPECIFIC_NAMED_SCHOOLS) {
                 if (ruleLower.contains(named)) {
+                    requestedNamed.add(named);
+                }
+            }
+            if (!requestedNamed.isEmpty()) {
+                for (String named : requestedNamed) {
                     boolean matchesName = schoolCombined.contains(named);
                     if (matchesName && "st ninian".equals(named)) {
                         if (ruleLower.contains("giffnock") || ruleLower.contains("east ren")) {
@@ -491,11 +525,11 @@ public class PropertyScoringEngine {
                             schoolAndArea.neighbourhoodName() + " catchment: " + schoolAndArea.nonDenomSecondary() + " / " + schoolAndArea.denomSecondary()
                         ));
                     }
-                    return Optional.of(new RuleEvaluation(
-                        MatchOutcome.NO_MATCH,
-                        "Catchment is " + schoolAndArea.nonDenomSecondary() + " (" + schoolAndArea.neighbourhoodName() + ")"
-                    ));
                 }
+                return Optional.of(new RuleEvaluation(
+                    MatchOutcome.NO_MATCH,
+                    "Catchment is " + schoolAndArea.nonDenomSecondary() + " (" + schoolAndArea.neighbourhoodName() + ")"
+                ));
             }
             if ("TOP_TIER".equalsIgnoreCase(schoolAndArea.attainmentTier())) {
                 return Optional.of(new RuleEvaluation(
@@ -563,10 +597,10 @@ public class PropertyScoringEngine {
                     MatchOutcome.FULL_MATCH,
                     transit.bestTransitMode() + " to " + transit.targetDestination() + " is " + transit.doorToTargetMins() + "m door-to-target (" + transit.inVehicleMins() + "m ride, " + transit.servicesPerHourPeak() + "/hr)"
                 ));
-            } else if (transit.inVehicleMins() <= limitMins) {
+            } else if (transit.doorToTargetMins() <= limitMins + 5) {
                 return Optional.of(new RuleEvaluation(
                     MatchOutcome.PARTIAL_MATCH,
-                    transit.bestTransitMode() + " in-vehicle time is " + transit.inVehicleMins() + "m (" + transit.doorToTargetMins() + "m total door-to-" + transit.targetDestination() + ")"
+                    transit.bestTransitMode() + " to " + transit.targetDestination() + " is " + transit.doorToTargetMins() + "m door-to-target (within 5m of " + limitMins + "m limit)"
                 ));
             }
             return Optional.of(new RuleEvaluation(
@@ -643,7 +677,7 @@ public class PropertyScoringEngine {
             if (isFlat) {
                 String descLower = entity.getRawDescription() != null ? entity.getRawDescription().toLowerCase(Locale.ROOT) : "";
                 if (!descLower.contains("private garden") && !descLower.contains("own garden")) {
-                    return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Communal resident grounds rather than private enclosed lawn"));
+                    return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Communal resident grounds rather than private enclosed lawn"));
                 }
             }
             if (Boolean.TRUE.equals(metadata.gardenEnclosedForKids())) {
@@ -676,7 +710,9 @@ public class PropertyScoringEngine {
         if (DRIVEWAY_PATTERN.matcher(ruleLower).find()) {
             boolean multiCarRequired = ruleLower.contains("2+") || ruleLower.contains("multi-car")
                 || ruleLower.contains("two car") || ruleLower.contains("2 car") || ruleLower.contains("multiple cars");
-            boolean hasGarage = metadata.garageType() != null && !metadata.garageType().isBlank() && !"None".equalsIgnoreCase(metadata.garageType());
+            boolean hasGarage = metadata.garageType() != null && !metadata.garageType().isBlank()
+                && !"None".equalsIgnoreCase(metadata.garageType())
+                && !"Converted".equalsIgnoreCase(metadata.garageType());
             int capacity = metadata.drivewayCarCapacity() != null ? metadata.drivewayCarCapacity() : (hasGarage ? 1 : 0);
 
             if (isFlat) {
@@ -688,7 +724,7 @@ public class PropertyScoringEngine {
                 if (hasAllocated && !multiCarRequired) {
                     return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Allocated / private resident parking confirmed for flat"));
                 }
-                return Optional.of(new RuleEvaluation(MatchOutcome.PARTIAL_MATCH, "Flat includes communal / on-street resident parking rather than private multi-car driveway"));
+                return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "Flat lacks private driveway / required parking allocation"));
             }
 
             if (multiCarRequired) {
@@ -866,7 +902,8 @@ public class PropertyScoringEngine {
             int overallScore,
             int activeCriteriaCount,
             int matchedCount,
-            int compromisedCount) {
+            int compromisedCount,
+            int missedMustHaveCount) {
 
         String partnerBSegment = secondSummary != null
             ? String.format(" Partner B to %s: %s (%dm).", secondSummary.targetDestination(), secondSummary.bestTransitMode(), secondSummary.doorToTargetMins())
@@ -879,9 +916,14 @@ public class PropertyScoringEngine {
                 ? "Flat/apartment layout (communal or balcony outdoor space)."
                 : "Garden access is via the kitchen/diner or rear hallway.");
 
+        String mustHaveCapClause = missedMustHaveCount > 0
+            ? (" (capped: " + missedMustHaveCount + " Must-Have missed)")
+            : "";
+
         return String.format(
-            "Scored %d/100 across %d active criteria (%d matched, %d compromises). Best transit to %s: %s (%dm door-to-target, %s).%s Catchment: %s (SIMD %d/10). Est. upfront cash £%,d (closing ~£%,d, LBTT £%,d). %s",
+            "Scored %d/100%s across %d active criteria (%d matched, %d compromises). Best transit to %s: %s (%dm door-to-target, %s).%s Catchment: %s (SIMD %d/10). Est. upfront cash £%,d (closing ~£%,d, LBTT £%,d). %s",
             overallScore,
+            mustHaveCapClause,
             activeCriteriaCount,
             matchedCount,
             compromisedCount,

@@ -31,6 +31,7 @@ public class StationCommuteService {
     public static final double GLASGOW_QUEEN_ST_LAT = 55.8623;
     public static final double GLASGOW_QUEEN_ST_LON = -4.2512;
     public static final double MAX_PAID_PARKING_MILES = 2.0;
+    public static final double WALKABLE_STATION_MAX_MILES = 0.65;
     private static final int MAX_TARGET_ANCHOR_CACHE_SIZE = 256;
     private static final Pattern UK_OUTWARD_CODE_PATTERN = Pattern.compile("\\b([a-z]{1,2}\\d{1,2}[a-z]?)(?:\\s*\\d[a-z]{2})?\\b");
     public static final String NO_MAPPED_PAID_PARKING_FALLBACK =
@@ -993,13 +994,13 @@ public class StationCommuteService {
             options.add(evaluatedTrain.modeOption());
         }
         if (allowSubway) {
-            ModeOption subwayOpt = evaluateSubwayOption(entity, bestStation, bestStationDist, propCoords, targetLabel, targetLower, targetCoords);
+            ModeOption subwayOpt = evaluateSubwayOption(entity, bestStation, bestStationDist, propCoords, targetLabel, targetLower, targetCoords, allowTrain);
             if (subwayOpt != null) {
                 options.add(subwayOpt);
             }
         }
         if (allowBus) {
-            options.add(evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTargetMiles));
+            options.add(evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTargetMiles, targetCoords, null));
         }
         if (options.isEmpty()) {
             options.add(evaluatedTrain.modeOption());
@@ -1198,18 +1199,9 @@ public class StationCommuteService {
             String targetLower,
             double[] targetCoords) {
 
-        boolean drivingToStation = distToStation > 0.65;
-        int accessMins;
-        String accessDesc;
-        if (!drivingToStation) {
-            // Walkable station access (~3.1 mph with 1.22x street factor + 2m platform entry)
-            accessMins = Math.max(3, (int) Math.round(distToStation * 1.22 * 19.0) + 2);
-            accessDesc = accessMins + "m walk";
-        } else {
-            // Car / drop-off / Park & Ride access (~2.8 mins/mile + 3m park & platform entry)
-            accessMins = (int) Math.ceil(distToStation * 2.8) + 3;
-            accessDesc = accessMins + "m drive";
-        }
+        boolean drivingToStation = distToStation > WALKABLE_STATION_MAX_MILES;
+        int accessMins = estimateStationAccessMins(distToStation);
+        String accessDesc = accessMins + (drivingToStation ? "m drive" : "m walk");
 
         String originKey = railStation.stationName().toLowerCase(Locale.ROOT);
         double[] originStationCoords = stationCoordinates.get(originKey);
@@ -1245,23 +1237,29 @@ public class StationCommuteService {
         int freq = railStation.trainsPerHourPeak();
         String routeDesc;
 
-        if (originKey.equals(targetStationKey) && targetEgressMiles <= 1.2) {
+        if (targetIsCentral) {
+            int hubTransfer = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(originKey)) ? 6 : 0; // Queen St -> Central walk/link
+            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
+            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
+                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
+                : 0;
+            targetEgressMins = 0;
+            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Central (%s + %s, %d/hr peak)",
+                railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "train"), accessDesc, freq);
+        } else if (targetIsQueenSt) {
+            int hubTransfer = isQueenStLine ? 0 : 6; // Central -> Queen St walk/Subway
+            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
+            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
+                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
+                : 0;
+            targetEgressMins = 0;
+            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Queen St (%s + %s, %d/hr peak)",
+                railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "rail"), accessDesc, freq);
+        } else if (originKey.equals(targetStationKey) && targetEgressMiles <= 1.2) {
             trainMins = 0;
             freq = Math.max(freq, 6);
             routeDesc = String.format(Locale.ROOT, "🚆 Local station %s (%s, %.1f mi)", railStation.stationName(), accessDesc, distToStation);
             targetEgressMins = 0;
-        } else if (targetIsCentral) {
-            int hubTransfer = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(originKey)) ? 6 : 0; // Queen St -> Central walk/link
-            trainMins = railStation.fastestTrainToGlasgowCentralMins() + hubTransfer;
-            targetEgressMins = 0;
-            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Central (%dm train + %s, %d/hr peak)",
-                railStation.stationName(), trainMins, accessDesc, freq);
-        } else if (targetIsQueenSt) {
-            int hubTransfer = isQueenStLine ? 0 : 6; // Central -> Queen St walk/Subway
-            trainMins = railStation.fastestTrainToGlasgowCentralMins() + hubTransfer;
-            targetEgressMins = 0;
-            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Queen St (%dm rail + %s, %d/hr peak)",
-                railStation.stationName(), trainMins, accessDesc, freq);
         } else {
             RailBranchGraph.RailJourney journey = RailBranchGraph.computeJourney(
                 originKey, railStation, originStationCoords,
@@ -1302,7 +1300,8 @@ public class StationCommuteService {
             double[] propCoords,
             String targetLabel,
             String targetLower,
-            double[] targetCoords) {
+            double[] targetCoords,
+            boolean allowRailInterchange) {
 
         if (!isValidCoordinates(propCoords[0], propCoords[1]) || !isValidCoordinates(targetCoords[0], targetCoords[1])) {
             return null;
@@ -1310,15 +1309,20 @@ public class StationCommuteService {
 
         SubwayHub nearestOriginSubway = null;
         double distPropToSubway = Double.MAX_VALUE;
+        double bestOriginEffective = Double.MAX_VALUE;
         SubwayHub nearestPrSubway = null;
         double distPropToPrSubway = Double.MAX_VALUE;
+        double bestPrEffective = Double.MAX_VALUE;
         for (SubwayHub hub : subwayRegistry.values()) {
             double d = haversineMiles(propCoords[0], propCoords[1], hub.lat(), hub.lon());
-            if (d < distPropToSubway) {
+            double effectiveDist = d + RiverClydeTopology.crossingPenaltyMiles(propCoords[0], propCoords[1], hub.lat(), hub.lon());
+            if (effectiveDist < bestOriginEffective) {
+                bestOriginEffective = effectiveDist;
                 distPropToSubway = d;
                 nearestOriginSubway = hub;
             }
-            if (hub.hasParkAndRide() && d < distPropToPrSubway) {
+            if (hub.hasParkAndRide() && effectiveDist < bestPrEffective) {
+                bestPrEffective = effectiveDist;
                 distPropToPrSubway = d;
                 nearestPrSubway = hub;
             }
@@ -1366,7 +1370,7 @@ public class StationCommuteService {
         }
 
         // Option B: ScotRail into Partick / St Enoch / Buchanan St + SPT Subway transfer
-        if (nearestRail != null && nearestRail.stationName() != null) {
+        if (allowRailInterchange && nearestRail != null && nearestRail.stationName() != null) {
             String originRailKey = nearestRail.stationName().toLowerCase(Locale.ROOT);
             SubwayHub interchangeHub = "NORTH_CLYDE".equals(stationCorridorGroup.get(originRailKey))
                 ? subwayRegistry.get("partick rail & subway hub")
@@ -1381,10 +1385,8 @@ public class StationCommuteService {
             int subwayLegFromRail = shortestInterchangeHops == 0 ? 0 : subwayCircleRideMins(shortestInterchangeHops);
 
             double railDist = bestStationDist > 0 ? bestStationDist : entity.getDistanceToStationMiles();
-            int railAccessMins = railDist <= 0.65
-                ? Math.max(3, (int) Math.round(railDist * 1.22 * 19.0) + 2)
-                : (int) Math.ceil(railDist * 2.8) + 3;
-            int railPlusSubwayRide = nearestRail.fastestTrainToGlasgowCentralMins() + 4 + subwayLegFromRail;
+            int railAccessMins = estimateStationAccessMins(railDist);
+            int railPlusSubwayRide = nearestRail.typicalTrainToGlasgowCentralMins() + 4 + subwayLegFromRail;
             int railPlusSubwayDoorMins = railAccessMins + railPlusSubwayRide + targetEgressMins;
 
             if (distTargetToSubway <= 2.2 && subwayLegFromRail > 0 && railPlusSubwayDoorMins < directSubwayDoorMins && distPropToSubway > 2.5) {
@@ -1433,7 +1435,7 @@ public class StationCommuteService {
             String targetLabel,
             String targetLower,
             double distToTargetMiles) {
-        return evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTargetMiles, null);
+        return evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTargetMiles, resolveCenterCoordinates(targetLabel), null);
     }
 
     private ModeOption evaluateBusOption(
@@ -1443,6 +1445,17 @@ public class StationCommuteService {
             String targetLower,
             double distToTargetMiles,
             OsmOverpassTransitClient.NearbyBusTransitInfo preFetchedOsmBus) {
+        return evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTargetMiles, resolveCenterCoordinates(targetLabel), preFetchedOsmBus);
+    }
+
+    private ModeOption evaluateBusOption(
+            IndexedPropertyEntity entity,
+            double[] propCoords,
+            String targetLabel,
+            String targetLower,
+            double distToTargetMiles,
+            double[] targetCoords,
+            OsmOverpassTransitClient.NearbyBusTransitInfo preFetchedOsmBus) {
 
         String addrLower = ((entity.getAddress() != null ? entity.getAddress() : "")
             + " " + (entity.getNearestStationName() != null ? entity.getNearestStationName() : "")).toLowerCase(Locale.ROOT);
@@ -1450,7 +1463,8 @@ public class StationCommuteService {
 
         OsmOverpassTransitClient.NearbyBusTransitInfo osmBus = preFetchedOsmBus;
         if (osmBus == null) {
-            if (entity.getNearestBusStopName() != null && !entity.getNearestBusStopName().isBlank()) {
+            if (Boolean.TRUE.equals(entity.getBusOsmVerified())
+                    && entity.getNearestBusStopName() != null && !entity.getNearestBusStopName().isBlank()) {
                 List<String> routes = (entity.getBusRouteRefs() == null || entity.getBusRouteRefs().isBlank())
                     ? List.of()
                     : Arrays.stream(entity.getBusRouteRefs().split(","))
@@ -1458,17 +1472,17 @@ public class StationCommuteService {
                         .filter(s -> !s.isEmpty())
                         .toList();
                 osmBus = new OsmOverpassTransitClient.NearbyBusTransitInfo(
-                    Boolean.TRUE.equals(entity.getBusOsmVerified()),
+                    true,
                     entity.getNearestBusStopName(),
-                    entity.getDistanceToBusStopMiles() == null ? 0.2 : entity.getDistanceToBusStopMiles(),
-                    entity.getWalkToBusStopMins() == null ? 4 : entity.getWalkToBusStopMins(),
+                    entity.getDistanceToBusStopMiles() == null ? 0.35 : entity.getDistanceToBusStopMiles(),
+                    entity.getWalkToBusStopMins() == null ? 7 : entity.getWalkToBusStopMins(),
                     2,
                     routes,
                     entity.getBusPrimaryOperator() == null ? fallbackCorridor : entity.getBusPrimaryOperator(),
-                    entity.getBusFrequencyPeakPerHour() == null ? 6 : entity.getBusFrequencyPeakPerHour()
+                    entity.getBusFrequencyPeakPerHour() == null ? 5 : entity.getBusFrequencyPeakPerHour()
                 );
             } else {
-                // Pure in-memory cache or deterministic corridor fallback — zero network calls during ranking!
+                // Pure in-memory cache or conservative deterministic corridor fallback — ignore stale unverified DB stops
                 osmBus = osmTransitClient.lookupCachedOrFallback(
                     propCoords[0], propCoords[1], distToTargetMiles, fallbackCorridor
                 );
@@ -1477,8 +1491,16 @@ public class StationCommuteService {
 
         int busFreq = osmBus.estimatedPeakBusesPerHour();
         int walkMins = osmBus.walkToStopMins();
-        int inBusMins = Math.max(6, (int) Math.round(distToTargetMiles * 3.3) + 5);
-        int doorToTargetMins = walkMins + inBusMins;
+        int clydePenalty = (isValidCoordinates(propCoords[0], propCoords[1])
+                && targetCoords != null && targetCoords.length >= 2 && isValidCoordinates(targetCoords[0], targetCoords[1]))
+            ? RiverClydeTopology.crossingPenaltyMins(propCoords[0], propCoords[1], targetCoords[0], targetCoords[1], true)
+            : 0;
+        int crossCityInterchange = (targetCoords != null && RailBranchGraph.isOppositeSideOfCityCentre(propCoords, targetCoords))
+            ? 10
+            : 0;
+        int egressWalkMins = 3;
+        int inBusMins = Math.max(8, (int) Math.round(distToTargetMiles * 6.0) + 6) + clydePenalty + crossCityInterchange;
+        int doorToTargetMins = walkMins + inBusMins + egressWalkMins;
 
         String routeBadge;
         if (!osmBus.routeRefs().isEmpty()) {
@@ -1527,13 +1549,17 @@ public class StationCommuteService {
      */
     public void applyBusInfo(IndexedPropertyEntity entity, OsmOverpassTransitClient.NearbyBusTransitInfo bus) {
         if (entity == null || bus == null) return;
+        if (!bus.osmVerified()) {
+            entity.setBusOsmVerified(false);
+            return;
+        }
         entity.setNearestBusStopName(bus.nearestStopName());
         entity.setDistanceToBusStopMiles(bus.nearestStopDistanceMiles());
         entity.setWalkToBusStopMins(bus.walkToStopMins());
         entity.setBusFrequencyPeakPerHour(bus.estimatedPeakBusesPerHour());
         entity.setBusRouteRefs(bus.routeRefs() != null ? String.join(", ", bus.routeRefs()) : "");
         entity.setBusPrimaryOperator(bus.primaryOperator());
-        entity.setBusOsmVerified(bus.osmVerified());
+        entity.setBusOsmVerified(true);
     }
 
     /**
@@ -1651,11 +1677,24 @@ public class StationCommuteService {
         return Math.round(val * 10.0) / 10.0;
     }
 
+    static int estimateStationAccessMins(double distMiles) {
+        if (distMiles <= WALKABLE_STATION_MAX_MILES) {
+            // Walkable station access (~3.1 mph with 1.22x street factor + 2m platform entry)
+            return Math.max(3, (int) Math.round(distMiles * 1.22 * 19.0) + 2);
+        }
+        // Car / drop-off / Park & Ride access (~20 mph with 1.3x road detour + 5m park & walk to platform)
+        return (int) Math.ceil(distMiles * 1.3 * 3.0) + 5;
+    }
+
+    private static String formatRailLegMins(int typicalMins, int fastestMins, String noun) {
+        if (fastestMins > 0 && fastestMins < typicalMins) {
+            return String.format(Locale.ROOT, "%dm %s (%dm fastest)", typicalMins, noun, fastestMins);
+        }
+        return typicalMins + "m " + noun;
+    }
+
     public int calculateDoorToCentralMins(double distanceToStationMiles, StationProfile station) {
-        int accessMins = distanceToStationMiles <= 0.65
-            ? Math.max(3, (int) Math.round(distanceToStationMiles * 1.22 * 19.0) + 2)
-            : (int) Math.ceil(distanceToStationMiles * 2.8) + 3;
-        return accessMins + station.fastestTrainToGlasgowCentralMins();
+        return estimateStationAccessMins(distanceToStationMiles) + station.typicalTrainToGlasgowCentralMins();
     }
 
     /**
@@ -1691,8 +1730,8 @@ public class StationCommuteService {
             StationDist sd = nearbyStations.get(i);
             StationProfile st = sd.station();
 
-            ModeOption railOpt = evaluateSingleStationTrainOption(st, sd.distMiles(), targetLabel, targetLower, targetCoords);
-            String accessMode = sd.distMiles() <= 0.65 ? "Walkable" : "Drive / Park & Ride";
+            ModeOption railOpt = evaluateSingleStationTrainOption(st, sd.distMiles(), propCoords, targetLabel, targetLower, targetCoords);
+            String accessMode = sd.distMiles() <= WALKABLE_STATION_MAX_MILES ? "Walkable" : "Drive / Park & Ride";
             String parkingInfo = st.freeParkAndRide()
                 ? ("Free Park & Ride (" + st.parkAndRideSpaces() + " spaces)")
                 : (st.parkAndRideSpaces() > 0
@@ -1709,10 +1748,14 @@ public class StationCommuteService {
                 ? " | Nearest Paid Parking: " + st.nearestPaidParking()
                 : "";
 
+            String fastestNote = (st.fastestTrainToGlasgowCentralMins() > 0
+                    && st.fastestTrainToGlasgowCentralMins() < st.typicalTrainToGlasgowCentralMins())
+                ? String.format(Locale.ROOT, ", %dm fastest", st.fastestTrainToGlasgowCentralMins())
+                : "";
             sb.append(String.format(Locale.ROOT,
-                "   - Option #%d: %s Station (%.1f mi — %s) | Line: %s | Route to %s: %d mins door-to-target (%d mins on train, %s peak) | Parking: %s | Step-Free ORR Category %s (%s)%s%s%s\n",
+                "   - Option #%d: %s Station (%.1f mi — %s) | Line: %s | Route to %s: %d mins door-to-target (%d mins on train%s, %s peak) | Parking: %s | Step-Free ORR Category %s (%s)%s%s%s\n",
                 i + 1, st.stationName(), sd.distMiles(), accessMode, st.corridor(), targetLabel,
-                railOpt.doorToTargetMins(), railOpt.inVehicleMins(), railOpt.frequencyLabel(),
+                railOpt.doorToTargetMins(), railOpt.inVehicleMins(), fastestNote, railOpt.frequencyLabel(),
                 parkingInfo, st.accessibilityCategory(), st.accessibilityNotes(),
                 locationPart, facilitiesPart, paidParkingPart
             ));
@@ -1721,7 +1764,7 @@ public class StationCommuteService {
         // 2. SPT Glasgow Subway & Rail+Subway Interchange
         StationProfile closestRail = nearbyStations.isEmpty() ? fallbackRail : nearbyStations.get(0).station();
         double closestRailDist = nearbyStations.isEmpty() ? entity.getDistanceToStationMiles() : nearbyStations.get(0).distMiles();
-        ModeOption subwayOpt = evaluateSubwayOption(entity, closestRail, closestRailDist, propCoords, targetLabel, targetLower, targetCoords);
+        ModeOption subwayOpt = evaluateSubwayOption(entity, closestRail, closestRailDist, propCoords, targetLabel, targetLower, targetCoords, true);
         sb.append("\n2. SPT GLASGOW SUBWAY / RAIL+SUBWAY OPTION:\n");
         if (subwayOpt != null) {
             sb.append(String.format(Locale.ROOT,
@@ -1739,7 +1782,7 @@ public class StationCommuteService {
         OsmOverpassTransitClient.NearbyBusTransitInfo osmBus = osmTransitClient.lookupNearbyBusStops(
             propCoords[0], propCoords[1], distToTarget, resolveBusCorridorName(addrLower, targetLower)
         );
-        ModeOption busOpt = evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTarget, osmBus);
+        ModeOption busOpt = evaluateBusOption(entity, propCoords, targetLabel, targetLower, distToTarget, targetCoords, osmBus);
         sb.append("\n3. NEARBY BUS STOPS & ROUTES (OPENSTREETMAP / UK NAPTAN):\n");
         sb.append(String.format(Locale.ROOT,
             "   - Nearest Stop: %s (%.2f mi street walk, ~%d mins walk) | Stops within 650m: %d | Operator: %s | Active Route Numbers: %s | Estimated Door-to-%s: %d mins (%s) | OSM Verified: %s\n",

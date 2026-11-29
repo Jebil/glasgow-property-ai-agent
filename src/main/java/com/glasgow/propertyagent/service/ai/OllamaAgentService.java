@@ -41,7 +41,7 @@ public class OllamaAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(OllamaAgentService.class);
     private static final Pattern BATCH_LINE_PATTERN = Pattern.compile(
-        "^(?:\\[(\\d+)\\]|(\\d+)[.:]|Image\\s+(\\d+)[.:])\\s*(.*)$",
+        "^(?:[-*•]\\s*)?(?:\\*\\*)?(?:\\[(\\d+)\\]|(?:Image|Photo)\\s+(\\d+)\\s*[.:\\-)]|(\\d+)[.:)])(?:\\*\\*)?\\s*(.*)$",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -379,53 +379,30 @@ public class OllamaAgentService {
             Map<String, Object> reqBody = new LinkedHashMap<>();
             reqBody.put("model", modelToUse);
             reqBody.put("stream", false);
-            reqBody.put("think", true);
+            reqBody.put("think", false);
             reqBody.put("keep_alive", "30m");
-            reqBody.put("options", ollamaClient.buildChatOptions(0.15, 1024, numCtx));
+            reqBody.put("options", ollamaClient.buildChatOptions(0.15, 512, numCtx));
             reqBody.put("messages", List.of(Map.of("role", "user", "content", prompt)));
 
-            log.info("[{}] Running local LLM ('{}', think=true, num_ctx={}) grounded commute research -> target='{}'...",
+            log.info("[{}] Running local LLM ('{}', think=false, num_ctx={}) grounded commute research -> target='{}'...",
                 listingId, modelToUse, numCtx, targetLabel);
 
-            JsonNode root;
-            boolean usedThinking = true;
-            try {
-                root = ollamaClient.postChatJson(reqBody);
-            } catch (Exception thinkEx) {
-                if (looksLikeThinkingUnsupported(thinkEx)) {
-                    log.info("[{}] Model '{}' does not support 'think: true'; retrying commute research with 'think: false'.",
-                        listingId, modelToUse);
-                    reqBody.put("think", false);
-                    usedThinking = false;
-                    root = ollamaClient.postChatJson(reqBody);
-                } else {
-                    throw thinkEx;
-                }
-            }
+            JsonNode root = ollamaClient.postChatJson(reqBody);
             JsonNode msgNode = root.path("message");
-            String thinking = msgNode.path("thinking").asString("").trim();
-            String answer = msgNode.path("content").asString("").trim();
-            if (answer.isBlank()) {
-                answer = thinking;
-            }
-            answer = stripThinkTags(answer);
+            String answer = stripThinkTags(msgNode.path("content").asString("").trim());
             if (answer.isBlank()) {
                 throw new IllegalStateException("Empty commute breakdown returned by Ollama");
             }
 
-            if (!thinking.isBlank()) {
-                log.info("[{}] LLM Commute Thinking ('{}' -> '{}') -> Thinking: {}",
-                    listingId, modelToUse, targetLabel, thinking.replaceAll("\\s+", " "));
-            }
             log.info("[{}] LLM Commute Breakdown ('{}' -> '{}') -> LLM Response: {}",
                 listingId, modelToUse, targetLabel, answer.replaceAll("\\s+", " "));
 
             return new CommuteResearchReport(
                 listingId,
                 targetLabel,
-                usedThinking ? (modelToUse + " (Thinking)") : modelToUse,
+                modelToUse,
                 true,
-                thinking,
+                "",
                 answer,
                 groundedDossier
             );
@@ -550,7 +527,14 @@ public class OllamaAgentService {
                     listener.onProgress(currentIdx, totalFiles,
                         "Batch analyzing photos " + (batchStartIdx + 1) + "-" + currentIdx + "/" + totalFiles + " with " + activeVlm + "...");
 
-                    EncodedPhotoBatch preEncoded = currentBatchFuture != null ? currentBatchFuture.join() : null;
+                    EncodedPhotoBatch preEncoded = null;
+                    if (currentBatchFuture != null) {
+                        try {
+                            preEncoded = currentBatchFuture.join();
+                        } catch (Exception encodeEx) {
+                            log.debug("Async batch encode failed ({}); falling back to sync encode", encodeEx.getMessage());
+                        }
+                    }
                     List<String> batchNotes = inspectEncodedBatchLocalImages(activeVlm, batch, preEncoded, batchStartIdx, totalFiles);
                     for (String bn : batchNotes) {
                         visualNotes.add(bn);
@@ -752,6 +736,11 @@ public class OllamaAgentService {
                 parsed.put(entry.getKey(), entry.getValue().toString().trim());
             }
 
+            if (parsed.isEmpty()) {
+                log.info("Batch vision response could not be parsed per photo index for {} photo(s); falling back to single inspection", batch.size());
+                return inspectBatchOneByOne(visionModelName, batch, startIndex, totalFiles);
+            }
+
             for (int i = 0; i < validPaths.size(); i++) {
                 Path p = validPaths.get(i);
                 int photoNum = startIndex + validOriginalIndices.get(i) + 1;
@@ -760,9 +749,8 @@ public class OllamaAgentService {
                     continue;
                 }
                 if (note == null || note.isBlank()) {
-                    if (i == 0 && !text.isBlank() && parsed.isEmpty() && !isSkipNote(text)) {
-                        note = text.replaceAll("\\s+", " ").trim();
-                    } else {
+                    note = inspectSingleLocalImage(visionModelName, p, false, OllamaPromptTemplates.singlePhotoPrompt());
+                    if (note == null || note.isBlank() || isSkipNote(note)) {
                         continue;
                     }
                 }
@@ -912,6 +900,9 @@ public class OllamaAgentService {
                 extracted.heatingType(),
                 highlights
             );
+            String visualNotesJoined = visualNotes != null ? String.join("\n", visualNotes) : "";
+            finalMeta = heuristicExtractor.reconcileLlmMetadata(finalMeta, fullEvidenceText, visualNotesJoined);
+            String reconciledJsonForLog = objectMapper.writeValueAsString(finalMeta);
 
             StringBuilder transcript = new StringBuilder();
             if (visualNotes != null && !visualNotes.isEmpty()) {
@@ -926,7 +917,7 @@ public class OllamaAgentService {
                 transcript.append(thinking).append("\n\n");
             }
             transcript.append("=== FINAL SYNTHESIZED LLM JSON (").append(modelToUse).append(") ===\n");
-            transcript.append(cleanJson);
+            transcript.append(reconciledJsonForLog);
 
             String src = (visualNotes != null && !visualNotes.isEmpty()) ? "VISION_LLM" : "TEXT_LLM";
             return new LlmExtractionResult(finalMeta, transcript.toString(), src, modelToUse);
@@ -968,6 +959,14 @@ public class OllamaAgentService {
             transcript.append("=== JSON SYNTHESIS FALLBACK ===\n").append(e.getMessage()).append("\nRaw Output: ").append(rawPreview);
             return new LlmExtractionResult(fallbackMeta, transcript.toString(), "HEURISTIC", "heuristic-fallback");
         }
+    }
+
+    public ExtractedPropertyMetadata reconcileLlmMetadata(
+            ExtractedPropertyMetadata meta,
+            String rawDescription,
+            String llmResponseLog) {
+        String preJsonVisionNotes = HeuristicMetadataExtractor.extractPreJsonVisionNotes(llmResponseLog);
+        return heuristicExtractor.reconcileLlmMetadata(meta, rawDescription, preJsonVisionNotes);
     }
 
     public static boolean isSkipNote(String note) {

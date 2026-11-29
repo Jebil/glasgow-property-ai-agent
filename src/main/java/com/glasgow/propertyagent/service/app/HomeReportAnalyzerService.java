@@ -1,6 +1,7 @@
 package com.glasgow.propertyagent.service.app;
 
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
+import com.glasgow.propertyagent.service.ai.OllamaPromptTemplates;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
@@ -129,8 +130,13 @@ public class HomeReportAnalyzerService {
         Pattern.CASE_INSENSITIVE
     );
 
+    private static final Pattern HIGH_PRIORITY_SECTION_ANCHOR_PATTERN = Pattern.compile(
+        "(?:section\\s+4|market\\s+value|opinion\\s+of\\s+value|valuation\\s+and\\s+market\\s+comments|council\\s+tax|energy\\s+efficiency|gross\\s+internal|floor\\s+area|repair\\s+category\\s*[:\\-]?\\s*[23]|category\\s*[:\\-]?\\s*[23])",
+        Pattern.CASE_INSENSITIVE
+    );
+
     private static final Pattern TARGETED_SECTION_ANCHOR_PATTERN = Pattern.compile(
-        "(?:section\\s+4|market\\s+value|opinion\\s+of\\s+value|valuation\\s+and\\s+market\\s+comments|council\\s+tax|energy\\s+efficiency|gross\\s+internal|floor\\s+area|repair\\s+category\\s*[:\\-]?\\s*[23]|category\\s*[:\\-]?\\s*[23]|dampness|roof\\s+coverings|timber|japanese\\s+knotweed|structural\\s+movement|factors?\\s+charge|common\\s+repairs)",
+        "(?:dampness|roof\\s+coverings|timber|japanese\\s+knotweed|structural\\s+movement|factors?\\s+charge|common\\s+repairs)",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -762,12 +768,14 @@ public class HomeReportAnalyzerService {
     private record SurveyCategoryResult(int cat1, int cat2, int cat3, List<String> warnings) {}
 
     private SurveyCategoryResult extractRepairCategories(String text) {
-        int cat1 = 0;
-        int cat2 = 0;
-        int cat3 = 0;
-        Set<String> countedSections = new HashSet<>();
-        Set<String> cat3Warnings = new LinkedHashSet<>();
-        Set<String> cat2Warnings = new LinkedHashSet<>();
+        Map<String, Integer> sectionSeverity = new LinkedHashMap<>();
+        int unattributedCat1 = 0;
+        int unattributedCat2 = 0;
+        int unattributedCat3 = 0;
+        Map<String, String> cat3WarningBySection = new LinkedHashMap<>();
+        Map<String, String> cat2WarningBySection = new LinkedHashMap<>();
+        Set<String> unattributedCat3Warnings = new LinkedHashSet<>();
+        Set<String> unattributedCat2Warnings = new LinkedHashSet<>();
 
         // 1. Scan explicit "Repair category: 1/2/3" occurrences (excluding RICS Page 2 boilerplate legend definitions)
         Matcher explicitMatcher = EXPLICIT_REPAIR_CATEGORY_PATTERN.matcher(text);
@@ -776,20 +784,23 @@ public class HomeReportAnalyzerService {
                 continue;
             }
             String digit = explicitMatcher.group(1);
+            int catLevel = Integer.parseInt(digit);
             int beforeStart = Math.max(0, explicitMatcher.start() - 140);
             String beforeWindow = text.substring(beforeStart, explicitMatcher.start());
             String section = findClosestPrecedingSection(beforeWindow);
-            if (section != null) {
-                countedSections.add(canonicalSectionKey(section));
+            String secKey = section != null ? canonicalSectionKey(section) : null;
+
+            if (secKey != null) {
+                sectionSeverity.merge(secKey, catLevel, Math::max);
+            } else {
+                switch (catLevel) {
+                    case 1 -> unattributedCat1++;
+                    case 2 -> unattributedCat2++;
+                    case 3 -> unattributedCat3++;
+                }
             }
 
-            switch (digit) {
-                case "1" -> cat1++;
-                case "2" -> cat2++;
-                case "3" -> cat3++;
-            }
-
-            if ("2".equals(digit) || "3".equals(digit)) {
+            if (catLevel == 2 || catLevel == 3) {
                 int winEnd = Math.min(text.length(), explicitMatcher.end() + 220);
                 String afterCat = truncateRepairNote(text.substring(explicitMatcher.end(), winEnd))
                     .replaceAll("\\s+", " ")
@@ -797,12 +808,19 @@ public class HomeReportAnalyzerService {
                 if (afterCat.length() > 140) {
                     afterCat = afterCat.substring(0, 137) + "...";
                 }
-                String prefix = "3".equals(digit) ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
+                String prefix = catLevel == 3 ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
                 String label = (section != null ? (prefix + " " + section + (afterCat.isBlank() ? "" : ": " + afterCat)) : (prefix + " " + afterCat)).trim();
-                if ("3".equals(digit)) {
-                    cat3Warnings.add(label);
+                if (secKey != null) {
+                    if (catLevel == 3) {
+                        cat2WarningBySection.remove(secKey);
+                        cat3WarningBySection.putIfAbsent(secKey, label);
+                    } else if (!cat3WarningBySection.containsKey(secKey)) {
+                        cat2WarningBySection.putIfAbsent(secKey, label);
+                    }
+                } else if (catLevel == 3) {
+                    unattributedCat3Warnings.add(label);
                 } else {
-                    cat2Warnings.add(label);
+                    unattributedCat2Warnings.add(label);
                 }
             }
         }
@@ -810,43 +828,58 @@ public class HomeReportAnalyzerService {
         // 2. Scan known Scottish RICS Single Survey table rows without double-counting sections counted in Pass 1
         for (String sec : SINGLE_SURVEY_SECTIONS) {
             Pattern rowPat = Pattern.compile(
-                Pattern.quote(sec) + "\\s+(?:repair\\s+category\\s*[:\\-]?\\s*)?([123])\\b([^\\n]{0,180})",
+                Pattern.quote(sec) + "[ \\t]+(?:repair[ \\t]+category[ \\t]*[:\\-]?[ \\t]*)?([123])\\b(?!\\.\\d|[ \\t]*(?:m\\b|mm\\b|cm\\b|ft\\b|bed|car|storey|year|phase|%|x\\b))([^\\n]{0,180})",
                 Pattern.CASE_INSENSITIVE
             );
             Matcher rm = rowPat.matcher(text);
-            if (rm.find() && !isInsideLegendBoilerplate(text, rm.start(), rm.end())) {
+            while (rm.find()) {
+                if (isInsideLegendBoilerplate(text, rm.start(), rm.end())) {
+                    continue;
+                }
                 String secKey = canonicalSectionKey(sec);
                 String digit = rm.group(1);
+                int catLevel = Integer.parseInt(digit);
                 String note = rm.group(2) != null ? rm.group(2).replaceAll("\\s+", " ").trim() : "";
 
-                if (!countedSections.contains(secKey)) {
-                    countedSections.add(secKey);
-                    switch (digit) {
-                        case "1" -> cat1++;
-                        case "2" -> cat2++;
-                        case "3" -> cat3++;
-                    }
+                if (!sectionSeverity.containsKey(secKey)) {
+                    sectionSeverity.put(secKey, catLevel);
                 }
 
-                if ("2".equals(digit) || "3".equals(digit)) {
-                    boolean alreadyCovered = cat3Warnings.stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).contains(secKey))
-                        || cat2Warnings.stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).contains(secKey));
-                    if (!alreadyCovered) {
-                        String prefix = "3".equals(digit) ? "[Cat 3 Urgent]" : "[Cat 2 Repair]";
-                        String label = (prefix + " " + sec + (note.isBlank() ? "" : ": " + note)).trim();
-                        if ("3".equals(digit)) {
-                            cat3Warnings.add(label);
-                        } else {
-                            cat2Warnings.add(label);
+                if (catLevel == 2 || catLevel == 3) {
+                    if (catLevel == 3) {
+                        cat2WarningBySection.remove(secKey);
+                        if (!cat3WarningBySection.containsKey(secKey)) {
+                            cat3WarningBySection.put(secKey, ("[Cat 3 Urgent] " + sec + (note.isBlank() ? "" : ": " + note)).trim());
                         }
+                    } else if (!cat3WarningBySection.containsKey(secKey) && !cat2WarningBySection.containsKey(secKey)) {
+                        cat2WarningBySection.put(secKey, ("[Cat 2 Repair] " + sec + (note.isBlank() ? "" : ": " + note)).trim());
                     }
                 }
+                break;
+            }
+        }
+
+        int cat1 = unattributedCat1;
+        int cat2 = unattributedCat2;
+        int cat3 = unattributedCat3;
+        for (int sev : sectionSeverity.values()) {
+            switch (sev) {
+                case 1 -> cat1++;
+                case 2 -> cat2++;
+                case 3 -> cat3++;
             }
         }
 
         // Prioritize ALL [Cat 3 Urgent] warnings first ahead of display cap
-        List<String> orderedWarnings = new ArrayList<>(cat3Warnings);
-        for (String w : cat2Warnings) {
+        List<String> orderedWarnings = new ArrayList<>(cat3WarningBySection.values());
+        orderedWarnings.addAll(unattributedCat3Warnings);
+        for (String w : cat2WarningBySection.values()) {
+            if (orderedWarnings.size() >= MAX_WARNINGS_DISPLAY) {
+                break;
+            }
+            orderedWarnings.add(w);
+        }
+        for (String w : unattributedCat2Warnings) {
             if (orderedWarnings.size() >= MAX_WARNINGS_DISPLAY) {
                 break;
             }
@@ -967,13 +1000,19 @@ public class HomeReportAnalyzerService {
         int headLen = Math.min(4_000, maxChars / 3);
         sb.append(rawText, 0, headLen);
 
+        int maxBodyOffset = maxChars - 2_000;
+        int usedChars = sb.length();
+        List<int[]> chosenIntervals = new ArrayList<>();
+        usedChars = collectAnchorIntervals(rawText, headLen, HIGH_PRIORITY_SECTION_ANCHOR_PATTERN, maxBodyOffset, usedChars, chosenIntervals);
+        collectAnchorIntervals(rawText, headLen, TARGETED_SECTION_ANCHOR_PATTERN, maxBodyOffset, usedChars, chosenIntervals);
+
+        chosenIntervals.sort(Comparator.comparingInt(iv -> iv[0]));
         int coveredUntil = headLen;
-        Matcher anchor = TARGETED_SECTION_ANCHOR_PATTERN.matcher(rawText);
-        while (anchor.find() && sb.length() < maxChars - 2_000) {
-            int s = Math.max(coveredUntil, anchor.start() - 180);
-            int e = Math.min(rawText.length(), anchor.end() + 420);
+        for (int[] iv : chosenIntervals) {
+            int s = Math.max(coveredUntil, iv[0]);
+            int e = iv[1];
             if (e <= s) continue;
-            if (sb.length() + (e - s) + 6 > maxChars - 2_000) {
+            if (sb.length() + (e - s) + 5 > maxBodyOffset) {
                 break;
             }
             sb.append("\n...\n").append(rawText, s, e);
@@ -986,6 +1025,52 @@ public class HomeReportAnalyzerService {
             sb.append("\n...\n").append(rawText, tailStart, rawText.length());
         }
         return sb.length() > maxChars ? sb.substring(0, maxChars) : sb.toString();
+    }
+
+    private static int collectAnchorIntervals(
+            String rawText,
+            int minStart,
+            Pattern anchorPattern,
+            int maxTotalChars,
+            int currentChars,
+            List<int[]> intervals) {
+        Matcher anchor = anchorPattern.matcher(rawText);
+        while (anchor.find() && currentChars < maxTotalChars) {
+            int s = Math.max(minStart, anchor.start() - 180);
+            int e = Math.min(rawText.length(), anchor.end() + 420);
+            if (e <= s) continue;
+            boolean overlaps = false;
+            for (int[] existing : intervals) {
+                if (s < existing[1] && e > existing[0]) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            int cost = (e - s) + 5;
+            if (currentChars + cost > maxTotalChars) {
+                break;
+            }
+            intervals.add(new int[]{s, e});
+            currentChars += cost;
+        }
+        return currentChars;
+    }
+
+    public static Map<String, Object> homeReportJsonSchema() {
+        Map<String, Object> nullableInt = Map.of("type", List.of("integer", "null"));
+        Map<String, Object> nullableNum = Map.of("type", List.of("number", "null"));
+        Map<String, Object> nullableStr = Map.of("type", List.of("string", "null"));
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("homeReportValuationGbp", nullableInt);
+        props.put("floorAreaSqm", nullableNum);
+        props.put("councilTaxBand", nullableStr);
+        props.put("energyBand", nullableStr);
+        props.put("category2Count", Map.of("type", "integer"));
+        props.put("category3Count", Map.of("type", "integer"));
+        props.put("repairWarnings", Map.of("type", "array", "items", Map.of("type", "string")));
+        props.put("summary", Map.of("type", "string"));
+        return Map.of("type", "object", "properties", props, "required", new ArrayList<>(props.keySet()));
     }
 
     private HomeReportAnalysis tryEnrichWithOllama(
@@ -1014,19 +1099,20 @@ public class HomeReportAnalyzerService {
             """ + targetedExtract;
 
         int numCtx = ollamaClient.getDefaultNumCtx();
-        Map<String, Object> req = Map.of(
-            "model", rankingModel,
-            "messages", List.of(Map.of("role", "user", "content", prompt)),
-            "format", "json",
-            "stream", false,
-            "options", ollamaClient.buildChatOptions(0.1, 600, numCtx)
-        );
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("model", rankingModel);
+        req.put("messages", List.of(Map.of("role", "user", "content", prompt)));
+        req.put("format", homeReportJsonSchema());
+        req.put("stream", false);
+        req.put("think", false);
+        req.put("keep_alive", "30m");
+        req.put("options", ollamaClient.buildChatOptions(0.1, 600, numCtx));
 
         JsonNode resp = ollamaClient.postChatJson(req);
         if (resp == null || resp.isMissingNode()) {
             return null;
         }
-        String content = resp.path("message").path("content").asString("");
+        String content = OllamaPromptTemplates.extractCleanJsonObject(resp.path("message").path("content").asString(""));
         if (content.isBlank()) return null;
 
         JsonNode parsed = objectMapper.readTree(content);
@@ -1042,12 +1128,28 @@ public class HomeReportAnalyzerService {
         int llmCat3 = parsedCat3 != null && parsedCat3 >= 0 ? parsedCat3 : catResult.cat3();
         String llmSummary = parsed.path("summary").asString("");
 
+        boolean deterministicHasSurveyCounts = (catResult.cat1() + catResult.cat2() + catResult.cat3()) > 0;
         List<String> mergedWarnings = new ArrayList<>(catResult.warnings());
         JsonNode warnNode = parsed.path("repairWarnings");
-        if (warnNode.isArray() && mergedWarnings.isEmpty()) {
+        if (!deterministicHasSurveyCounts && warnNode.isArray() && mergedWarnings.isEmpty()) {
+            List<String> llmCat3Warnings = new ArrayList<>();
+            List<String> llmOtherWarnings = new ArrayList<>();
             for (JsonNode w : warnNode) {
                 String ws = w.asString("").trim();
-                if (!ws.isBlank()) mergedWarnings.add(ws);
+                if (ws.isBlank()) continue;
+                if (ws.toLowerCase(Locale.ROOT).contains("cat 3")) {
+                    llmCat3Warnings.add(ws);
+                } else {
+                    llmOtherWarnings.add(ws);
+                }
+            }
+            mergedWarnings.addAll(llmCat3Warnings);
+            for (String w : llmOtherWarnings) {
+                if (mergedWarnings.size() >= MAX_WARNINGS_DISPLAY) break;
+                mergedWarnings.add(w);
+            }
+            if (mergedWarnings.size() > MAX_WARNINGS_DISPLAY) {
+                mergedWarnings = new ArrayList<>(mergedWarnings.subList(0, MAX_WARNINGS_DISPLAY));
             }
         }
 
@@ -1055,6 +1157,8 @@ public class HomeReportAnalyzerService {
         Double finalSqm = regexSqm != null ? regexSqm : (llmSqm != null && llmSqm >= 25.0 && llmSqm <= 1_500.0 ? llmSqm : null);
         String finalTax = regexTaxBand != null ? regexTaxBand : llmTax;
         String finalEpc = regexEpc != null ? regexEpc : llmEpc;
+        int finalCat2 = deterministicHasSurveyCounts ? catResult.cat2() : llmCat2;
+        int finalCat3 = deterministicHasSurveyCounts ? catResult.cat3() : llmCat3;
 
         return new HomeReportAnalysis(
             finalVal,
@@ -1062,8 +1166,8 @@ public class HomeReportAnalyzerService {
             finalTax,
             finalEpc,
             catResult.cat1(),
-            Math.max(catResult.cat2(), llmCat2),
-            Math.max(catResult.cat3(), llmCat3),
+            finalCat2,
+            finalCat3,
             mergedWarnings,
             !llmSummary.isBlank() ? llmSummary : buildDeterministicSummary(finalVal, finalSqm, finalTax, finalEpc, catResult),
             true

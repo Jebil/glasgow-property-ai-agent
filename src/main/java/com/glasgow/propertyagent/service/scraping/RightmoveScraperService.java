@@ -386,7 +386,13 @@ public class RightmoveScraperService {
                 Thread.currentThread().interrupt();
                 producerThread.interrupt();
             }
+            pipeline.drainAndCleanupLeftovers();
             ingestionPipeline.awaitPendingEmbeddings();
+        }
+
+        Throwable producerErr = pipeline.getProducerError();
+        if (producerErr != null && !stateTracker.isCancelRequested()) {
+            throw new IllegalStateException("Portal producer failed: " + producerErr.getMessage(), producerErr);
         }
 
         if (!stateTracker.isCancelRequested()) {

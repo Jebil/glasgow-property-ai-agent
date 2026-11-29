@@ -1,15 +1,32 @@
 package com.glasgow.propertyagent.service.ai;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Pure static prompt templates, JSON schemas, evidence formatters, and truncated-JSON repair helpers
  * extracted from {@link OllamaAgentService}.
  */
 public final class OllamaPromptTemplates {
+
+    private static final Pattern PHOTO_EXTERIOR_PRIORITY_PATTERN = Pattern.compile(
+        "\\b(?:garden|patio|french\\s+door|bi-?fold|sliding\\s+door|driveway|monoblock|garage|parking|exterior|rear\\s+elevation|lawn|fence|conservatory|extension|plot)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern PHOTO_LAYOUT_PRIORITY_PATTERN = Pattern.compile(
+        "\\b(?:kitchen|lounge|living|en-?suite|ensuite|w\\.?c\\.?|cloakroom|toilet|bathroom|shower|utility|office|study)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private OllamaPromptTemplates() {}
 
@@ -18,7 +35,7 @@ public final class OllamaPromptTemplates {
             You are a Greater Glasgow public transport & family commuter analyst.
             Analyze the commute from this property to "%s" using ONLY the verified ScotRail, SPT Subway, OpenStreetMap/NaPTAN bus, and listing facts below.
             STRICT RULE: Never invent train times, station distances, or bus route numbers — quote ONLY the exact numbers from the Verified Transit Dossier.
-            Keep your internal thinking concise and focused on comparing the trade-offs, then write a practical 4-bullet breakdown (plain text with bullet headings, max 180 words total):
+            Write a concise 4-bullet breakdown (plain text with bullet headings, max 180 words total):
             • Primary Fastest Commute: Best option, exact station/stop distance (walk vs drive), in-vehicle mins, total door-to-target mins, and peak frequency.
             • Alternative Station / Park & Ride Comparison: Compare the #1 closest station against #2/#3 nearby ScotRail or Subway Park & Ride hubs (especially if a slightly further station has faster door-to-target time, free parking spaces, or Category A lifts).
             • Bus & Disruption Backup: Nearest NaPTAN/OSM bus stop, walk time, route numbers/operator, and Subway backup.
@@ -30,26 +47,23 @@ public final class OllamaPromptTemplates {
     }
 
     public static String floorplanPrompt() {
-        return "Inspect this UK residential floorplan and output ONLY 5 concise bullet points (max 220 words total). " +
-            "STRICT RULE: Output NO report title, NO date/client header, NO executive summary, and NO step-by-step imperial-to-metric multiplication math — quote printed room dimensions directly.\n" +
-            "- Rooms & Dimensions (All Floors): List each room per floor with its printed dimensions and total floor area if printed.\n" +
-            "- Essential Furniture Capacity: Assess capacity for essential furniture per room (e.g. Master fits King bed + dual nightstands + wardrobe; Bedroom 2 fits Double bed + desk; Bedroom 3 fits Single/bunk only; Lounge fits 3-piece suite).\n" +
-            "- Storage & Utility: Note fitted wardrobes ('W'), cupboards ('Cup'd'/'Store'), utility room, and garage (Integral/Attached/Detached).\n" +
-            "- Family Layout & Garden Flow: Ground-floor WC, master en-suite, lounge location (Front/Rear/Through), direct rear garden doors, and kitchen/diner flow.\n" +
-            "- Extension Verdict: One sentence on rear outward extension feasibility.";
+        return "Inspect this UK residential floorplan and output ONLY features VISIBLY PRINTED on the plan (max 180 words, bullets only). " +
+            "STRICT RULE: Report ONLY rooms, dimensions, and labels actually drawn on the plan — OMIT absent features completely (do NOT write 'no en-suite', 'no WC', or 'extension feasibility cannot be determined'). Quote printed dimensions directly without conversion math.\n" +
+            "- Rooms & Dimensions (All Floors): Printed room names, floor labels, and dimensions.\n" +
+            "- Storage & Fixtures Shown: Only if visibly marked — e.g. ground-floor WC, en-suite attached to a bedroom, utility room, garage, fitted wardrobes ('W'), cupboards ('Store'/'Cup').\n" +
+            "- Garden / Rear Flow: Only if French/patio/bi-fold doors or rear plot boundaries are visibly drawn.";
     }
 
     public static String photoBatchPrompt(int count) {
         StringBuilder promptBuilder = new StringBuilder();
-        promptBuilder.append("You are an expert UK residential building surveyor inspecting ").append(count).append(" sequential photos from a UK property listing.\n")
-            .append("CRITICAL RULE: Disregard all loose temporary seller decor (artwork, rugs, loose staging items). Assess the space for essential furniture fit, permanent fixtures, and structural condition.\n")
-            .append("For each numbered photo [1] to [").append(count).append("], write a concise 1-2 sentence surveyor assessment:\n")
-            .append("- Space & Essential Furniture Fit: Identify the room. Gauge whether it comfortably fits essential furniture (e.g. King/Double bed with side clearance vs pushed against radiator/door; desk/wardrobe space; full dining/sofa setup) and detect any wide-angle lens distortion.\n")
-            .append("- Permanent Fixtures & Upgrades: Detail kitchen cabinetry/worktops (solid/quartz vs laminate), bathroom suite modernity (contemporary walk-in shower/tiling vs dated fittings), fitted wardrobes, or exterior driveway surface/boundary fence security.\n")
-            .append("If a photo is purely an EPC energy chart or agency logo, reply 'SKIP'.\n")
+        promptBuilder.append("You are an expert UK chartered residential surveyor inspecting ").append(count).append(" sequential listing photos.\n")
+            .append("Disregard loose seller staging (artwork, rugs). For each photo [1] to [").append(count).append("], write ONE crisp factual sentence covering ONLY what is visibly clear:\n")
+            .append("- Room identity & furniture fit/condition (e.g. modern vs dated fixtures, King/Double bed or 3-piece suite fit, wide-angle distortion).\n")
+            .append("- Key buyer features ONLY if clearly visible: lounge French/patio/bi-fold garden doors, private driveway/car capacity or garage, enclosed flat rear lawn, utility room, or fitted wardrobes/cupboards. Never guess an en-suite from a photo alone.\n")
+            .append("Reply 'SKIP' if a photo is purely an EPC chart, map, or agency logo.\n")
             .append("Format strictly as:\n");
         for (int i = 1; i <= count; i++) {
-            promptBuilder.append("[").append(i).append("] <1-2 concise sentences on furniture fit, permanent fixtures & condition>\n");
+            promptBuilder.append("[").append(i).append("] <1 concise factual sentence>\n");
         }
         return promptBuilder.toString();
     }
@@ -67,6 +81,13 @@ public final class OllamaPromptTemplates {
             Using BOTH the surveyor inspection notes from all downloaded floorplans/photos and the listing description below,
             extract structured JSON metadata.
             CRITICAL EVALUATION GUIDELINES:
+            - STRICT GROUNDING RULE: Default EVERY boolean flag to false and drivewayCarCapacity to 0 unless explicitly and positively confirmed in the Property Evidence below. NEVER guess or assume a feature from typical UK house layouts or from a generic bathroom/bedroom photo.
+            - hasMasterEnsuite: Set true ONLY if listing text or floorplan explicitly confirms an en-suite or Jack-and-Jill bathroom attached to a bedroom. NEVER set true from a family bathroom, main shower room, downstairs WC, or negated text ("no en-suite").
+            - hasDownstairsWc: Set true ONLY if a ground-floor WC, cloakroom, or downstairs toilet separate from the main bathroom is explicitly stated or shown on the floorplan.
+            - directGardenAccessFromLiving: Set true ONLY if the lounge / living room itself has direct French, patio, sliding, or bi-fold doors to the rear garden. Do NOT set true if garden access is only via the hallway, utility, or kitchen/diner alone.
+            - kitchenExtensionPotentialToRear: Set false if the kitchen is located at the front; set true ONLY when the kitchen is at the rear and extension potential or generous rear plot space is supported.
+            - drivewayCarCapacity: Set 0 unless a private driveway, garage, or dedicated off-street parking bay is explicitly stated or visible in exterior photos.
+            - epcRating: MUST be a single uppercase band letter ("A" through "G") ONLY if explicitly stated in the evidence, otherwise "Unknown". NEVER put NHBC warranty, builder ratings, or electrical notes here.
             - Focus on permanent fixtures, capital improvements, structural layouts, and raw usable floor space. Disregard loose seller staging decor (artwork, rugs, loose staging items).
             - In 'extractedHighlights', prioritize:
               • Room Sizing & Essential Furniture Capacity (e.g. 'Master bedroom fits King bed + bedside tables (14m²)', 'True double bedrooms with wardrobe clearance', 'Lounge comfortably fits 3-piece suite', 'Box room / nursery / home office', 'Total floor area approx 1,100 sq ft')
@@ -124,7 +145,8 @@ public final class OllamaPromptTemplates {
         props.put("drivewayCarCapacity", nullableInt);
         props.put("interiorCondition", Map.of("type", "string", "enum",
             List.of("Walk-in / Modern", "Good / Minor Cosmetic", "Needs Renovation")));
-        props.put("epcRating", nullableStr);
+        props.put("epcRating", Map.of("type", "string", "enum",
+            List.of("A", "B", "C", "D", "E", "F", "G", "Unknown")));
         props.put("heatingType", nullableStr);
         props.put("extractedHighlights", Map.of("type", "array", "items", str));
         return Map.of("type", "object", "properties", props, "required", new ArrayList<>(props.keySet()));
@@ -153,23 +175,59 @@ public final class OllamaPromptTemplates {
             return safeDesc;
         }
         StringBuilder floorplans = new StringBuilder();
-        StringBuilder photos = new StringBuilder();
+        List<String> allPhotos = new ArrayList<>();
+        Set<String> seenNormalized = new HashSet<>();
         int includedCount = 0;
         for (String note : visualNotes) {
             if (note == null || note.isBlank()) continue;
-            if (note.startsWith("Floorplan ")) {
-                if (floorplans.length() + note.length() + 1 <= 4000) {
-                    floorplans.append(note).append('\n');
+            String trimmed = note.trim();
+            if (!seenNormalized.add(trimmed.toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            if (trimmed.startsWith("Floorplan ")) {
+                if (floorplans.length() + trimmed.length() + 1 <= 4000) {
+                    floorplans.append(trimmed).append('\n');
                     includedCount++;
                 }
             } else {
-                int remainingForPhotos = 13500 - safeDesc.length() - floorplans.length() - 120;
-                if (photos.length() + note.length() + 1 <= Math.min(5500, remainingForPhotos)) {
-                    photos.append(note).append('\n');
-                    includedCount++;
+                allPhotos.add(trimmed);
+            }
+        }
+
+        int photoBudget = Math.max(0, Math.min(6000, 13500 - safeDesc.length() - floorplans.length() - 120));
+        List<Integer> tier0 = new ArrayList<>();
+        List<Integer> tier1 = new ArrayList<>();
+        List<Integer> tier2 = new ArrayList<>();
+        for (int i = 0; i < allPhotos.size(); i++) {
+            String p = allPhotos.get(i);
+            if (PHOTO_EXTERIOR_PRIORITY_PATTERN.matcher(p).find()) {
+                tier0.add(i);
+            } else if (PHOTO_LAYOUT_PRIORITY_PATTERN.matcher(p).find()) {
+                tier1.add(i);
+            } else {
+                tier2.add(i);
+            }
+        }
+
+        List<Integer> chosenIndices = new ArrayList<>();
+        int usedPhotoChars = 0;
+        for (List<Integer> tier : List.of(tier0, tier1, tier2)) {
+            for (int idx : tier) {
+                int cost = allPhotos.get(idx).length() + 1;
+                if (usedPhotoChars + cost <= photoBudget) {
+                    chosenIndices.add(idx);
+                    usedPhotoChars += cost;
                 }
             }
         }
+        Collections.sort(chosenIndices);
+
+        StringBuilder photos = new StringBuilder();
+        for (int idx : chosenIndices) {
+            photos.append(allPhotos.get(idx)).append('\n');
+            includedCount++;
+        }
+
         StringBuilder combined = new StringBuilder(safeDesc);
         combined.append("\n\n--- VISUAL INSPECTION NOTES FROM ").append(includedCount).append(" INSPECTED IMAGES ---\n");
         if (floorplans.length() > 0) combined.append(floorplans);
@@ -187,11 +245,40 @@ public final class OllamaPromptTemplates {
         int lastBrace = cleaned.lastIndexOf('}');
         if (lastBrace > firstBrace) {
             String candidate = cleaned.substring(firstBrace, lastBrace + 1);
-            if (!hasUnclosedQuotes(candidate)) {
+            if (!hasUnclosedQuotes(candidate) && hasBalancedDelimiters(candidate)) {
                 return candidate;
             }
         }
         return repairTruncatedJson(cleaned.substring(firstBrace));
+    }
+
+    private static boolean hasBalancedDelimiters(String s) {
+        boolean inString = false;
+        boolean escape = false;
+        Deque<Character> stack = new ArrayDeque<>();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (c == '"') {
+                inString = !inString;
+            } else if (!inString) {
+                if (c == '{') stack.push('}');
+                else if (c == '[') stack.push(']');
+                else if (c == '}' || c == ']') {
+                    if (stack.isEmpty() || stack.pop() != c) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return !inString && stack.isEmpty();
     }
 
     private static boolean hasUnclosedQuotes(String s) {
@@ -251,6 +338,8 @@ public final class OllamaPromptTemplates {
         }
 
         trimTrailingWhitespace(sb);
+        completeTruncatedJsonLiteral(sb);
+        trimTrailingWhitespace(sb);
         if (sb.length() > 0 && sb.charAt(sb.length() - 1) == ',') {
             sb.deleteCharAt(sb.length() - 1);
             trimTrailingWhitespace(sb);
@@ -258,8 +347,7 @@ public final class OllamaPromptTemplates {
             sb.append('0');
         }
 
-        int openBraces = 0;
-        int openBrackets = 0;
+        Deque<Character> closingStack = new ArrayDeque<>();
         inString = false;
         escape = false;
         for (int i = 0; i < sb.length(); i++) {
@@ -275,21 +363,45 @@ public final class OllamaPromptTemplates {
             if (c == '"') {
                 inString = !inString;
             } else if (!inString) {
-                if (c == '{') openBraces++;
-                else if (c == '}') openBraces = Math.max(0, openBraces - 1);
-                else if (c == '[') openBrackets++;
-                else if (c == ']') openBrackets = Math.max(0, openBrackets - 1);
+                if (c == '{') closingStack.push('}');
+                else if (c == '[') closingStack.push(']');
+                else if ((c == '}' || c == ']') && !closingStack.isEmpty() && closingStack.peek() == c) {
+                    closingStack.pop();
+                }
             }
         }
-        while (openBrackets > 0) {
-            sb.append(']');
-            openBrackets--;
-        }
-        while (openBraces > 0) {
-            sb.append('}');
-            openBraces--;
+        while (!closingStack.isEmpty()) {
+            sb.append(closingStack.pop());
         }
         return sb.toString();
+    }
+
+    private static void completeTruncatedJsonLiteral(StringBuilder sb) {
+        if (sb.length() == 0) return;
+        int end = sb.length();
+        int start = end;
+        while (start > 0 && Character.isLetter(sb.charAt(start - 1))) {
+            start--;
+        }
+        if (start == end) return;
+        String token = sb.substring(start, end);
+        int prev = start - 1;
+        while (prev >= 0 && Character.isWhitespace(sb.charAt(prev))) {
+            prev--;
+        }
+        if (prev >= 0) {
+            char delim = sb.charAt(prev);
+            if (delim != ':' && delim != ',' && delim != '[') {
+                return;
+            }
+        }
+        if ("t".equals(token) || "tr".equals(token) || "tru".equals(token)) {
+            sb.replace(start, end, "true");
+        } else if ("f".equals(token) || "fa".equals(token) || "fal".equals(token) || "fals".equals(token)) {
+            sb.replace(start, end, "false");
+        } else if ("n".equals(token) || "nu".equals(token) || "nul".equals(token)) {
+            sb.replace(start, end, "null");
+        }
     }
 
     private static void trimTrailingWhitespace(StringBuilder sb) {

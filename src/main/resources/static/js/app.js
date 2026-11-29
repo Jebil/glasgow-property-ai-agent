@@ -42,6 +42,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         embedPollTimer: null,
         embedPollErrors: 0,
         scraping: false,
+        cancellingJob: false,
         clearingDb: false,
         scrapeStatus: '',
         reanalyzing: false,
@@ -476,16 +477,20 @@ window.propertyAgentApp = function propertyAgentApp() {
 
         scrapeScopeWarning() {
             if (!this.scrapeJob || this.scrapeJob.running || this.totalIndexedCount === 0) return '';
-            if (!this.scrapeJob.lastScrapedMaxPrice || this.scrapeJob.lastScrapedMaxPrice <= 0) return '';
+            const hasScope = (this.scrapeJob.lastScrapedMaxPrice > 0)
+                || (this.scrapeJob.lastScrapedRadiusMiles > 0)
+                || (Array.isArray(this.scrapeJob.lastScrapedPropertyTypes) && this.scrapeJob.lastScrapedPropertyTypes.length > 0);
+            if (!hasScope) return '';
             const reasons = [];
-            if (this.filters.maxPrice > this.scrapeJob.lastScrapedMaxPrice) {
+            if (this.scrapeJob.lastScrapedMaxPrice > 0 && Number(this.filters.maxPrice) > this.scrapeJob.lastScrapedMaxPrice) {
                 reasons.push('Max Price (£' + Number(this.filters.maxPrice).toLocaleString() + ' > scraped £' + Number(this.scrapeJob.lastScrapedMaxPrice).toLocaleString() + ')');
             }
-            if (this.filters.radiusMiles > (this.scrapeJob.lastScrapedRadiusMiles || 0) + 0.5) {
+            if (this.scrapeJob.lastScrapedRadiusMiles > 0 && Number(this.filters.radiusMiles) > this.scrapeJob.lastScrapedRadiusMiles + 0.5) {
                 reasons.push('Radius (' + this.filters.radiusMiles + ' mi > scraped ' + this.scrapeJob.lastScrapedRadiusMiles + ' mi)');
             }
-            if (this.filters.minBedrooms < (this.scrapeJob.lastScrapedMinBedrooms || 1)) {
-                reasons.push('Min Beds (' + this.filters.minBedrooms + ' < scraped ' + this.scrapeJob.lastScrapedMinBedrooms + ')');
+            const minBeds = Number(this.filters.minBedrooms);
+            if (Number.isFinite(minBeds) && minBeds > 0 && minBeds < (this.scrapeJob.lastScrapedMinBedrooms || 1)) {
+                reasons.push('Min Beds (' + minBeds + ' < scraped ' + this.scrapeJob.lastScrapedMinBedrooms + ')');
             }
             const scrapedTypes = (this.scrapeJob.lastScrapedPropertyTypes || []).map(t => t.toLowerCase());
             if (scrapedTypes.length > 0 && scrapedTypes.length < 5) {
@@ -564,6 +569,12 @@ window.propertyAgentApp = function propertyAgentApp() {
 
                         this.scrapeJob = State.createDefaultScrapeJob(data);
                         this.scraping = !!data.running;
+                        if (!wasRunning && data.running) {
+                            this.scrapeBannerDismissed = false;
+                            this.cancellingJob = false;
+                        } else if (!data.running) {
+                            this.cancellingJob = false;
+                        }
                         if (typeof data.totalIndexedCount === 'number') {
                             this.totalIndexedCount = data.totalIndexedCount;
                         }
@@ -576,6 +587,8 @@ window.propertyAgentApp = function propertyAgentApp() {
                             this.scrapeStatus = data.statusMessage || '';
                             await this.loadLlmStatus();
                             await this.loadSuggestions();
+                            await this.fetchEmbeddingStats();
+                            await this.loadWorkflowSummary();
                             await this.runRanker();
                             if (this.showLogs) await this.loadLogs();
                         }
@@ -618,9 +631,14 @@ window.propertyAgentApp = function propertyAgentApp() {
                 try {
                     const prevTotal = this.totalIndexedCount;
                     const prevNewly = this.scrapeJob ? (this.scrapeJob.newlyIndexedCount || 0) : 0;
+                    const wasRunning = this.scrapeJob && this.scrapeJob.running;
                     const data = await Api.getScrapeStatus();
                     this.scrapeJob = State.createDefaultScrapeJob(data);
                     this.scraping = !!data.running;
+                    if (!wasRunning && data.running) {
+                        this.scrapeBannerDismissed = false;
+                        this.cancellingJob = false;
+                    }
                     if (typeof data.totalIndexedCount === 'number') {
                         this.totalIndexedCount = data.totalIndexedCount;
                     }
@@ -634,10 +652,13 @@ window.propertyAgentApp = function propertyAgentApp() {
                     }
 
                     if (!data.running) {
+                        this.cancellingJob = false;
                         this.stopFallbackPolling();
                         this.scrapeStatus = data.statusMessage || '';
                         await this.loadLlmStatus();
                         await this.loadSuggestions();
+                        await this.fetchEmbeddingStats();
+                        await this.loadWorkflowSummary();
                         await this.runRanker();
                         await this.loadLogs();
                     }
@@ -843,6 +864,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 return;
             }
             this.reanalyzing = true;
+            this.cancellingJob = false;
             this.scrapeBannerDismissed = false;
             try {
                 const data = await Api.reanalyzeLlm(onlyFailed);
@@ -1032,6 +1054,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 return;
             }
             this.scraping = true;
+            this.cancellingJob = false;
             this.scrapeBannerDismissed = false;
             this.scrapeStatus = '';
             try {
@@ -1122,13 +1145,71 @@ window.propertyAgentApp = function propertyAgentApp() {
             if (!confirm('Are you sure you want to stop the running background job?')) {
                 return;
             }
+            this.cancellingJob = true;
             try {
                 await Api.cancelJob();
                 this.scrapeStatus = 'Stopping background job...';
             } catch (e) {
+                this.cancellingJob = false;
                 console.warn('Failed to stop job', e);
                 this.scrapeStatus = 'Failed to stop job: ' + (e.message || 'error');
             }
+        },
+
+        hasMustHaveRules() {
+            return Array.isArray(this.filters?.dynamicCriteria)
+                && this.filters.dynamicCriteria.some(c => c && c.priority === 'MUST_HAVE');
+        },
+
+        isMustHaveMissingLine(line) {
+            return typeof line === 'string' && line.includes('[MUST_HAVE Missing]');
+        },
+
+        missedMustHavesCount(prop) {
+            if (!prop || !Array.isArray(prop.compromisedCriteria)) return 0;
+            return prop.compromisedCriteria.filter(c => this.isMustHaveMissingLine(c)).length;
+        },
+
+        scoreBadgeClass(score) {
+            if (score >= 85) return 'bg-emerald-600';
+            if (score >= 70) return 'bg-indigo-600';
+            return 'bg-amber-500';
+        },
+
+        scrapeBannerClasses() {
+            if (this.scrapeJob?.running) return 'bg-indigo-950/95 border-indigo-700/60 text-indigo-100';
+            if (this.scrapeJob?.state === 'FAILED') return 'bg-rose-950/90 border-rose-700/60 text-rose-200';
+            if (this.scrapeJob?.state === 'CANCELLED') return 'bg-amber-950/60 border-amber-600/50 text-amber-200';
+            return 'bg-emerald-950/90 border-emerald-700/60 text-emerald-200';
+        },
+
+        scrapeSidebarClasses() {
+            if (this.scrapeJob?.running) return 'bg-indigo-50 border-indigo-200 text-indigo-900';
+            if (this.scrapeJob?.state === 'FAILED') return 'bg-rose-50 border-rose-200 text-rose-800';
+            if (this.scrapeJob?.state === 'CANCELLED') return 'bg-amber-50 border-amber-200 text-amber-800';
+            return 'bg-emerald-50 border-emerald-200 text-emerald-800';
+        },
+
+        scrapeSidebarTitle() {
+            if (this.scrapeJob?.running) return '🔄 Local Refetch & Indexing Status (Live)';
+            if (this.scrapeJob?.state === 'FAILED') return '⚠ Last Local Refetch Failed';
+            if (this.scrapeJob?.state === 'CANCELLED') return '⏹ Last Local Refetch Cancelled';
+            return '✓ Last Local Refetch Completed';
+        },
+
+        activeScrapeStepText() {
+            if (this.cancellingJob || (this.scrapeJob?.statusMessage && this.scrapeJob.statusMessage.toLowerCase().includes('cancel'))) {
+                return this.scrapeJob?.statusMessage || 'Cancellation requested — stopping safely...';
+            }
+            return this.scrapeJob?.currentStep || this.scrapeJob?.statusMessage || '';
+        },
+
+        isCustomOffersOver() {
+            return Boolean(this.offersOverSelectValue && !['AUTO', '0', '5', '8', '10', '12', '15', '20'].includes(String(this.offersOverSelectValue)));
+        },
+
+        isCustomDepositPct() {
+            return Number.isFinite(Number(this.filters?.depositPct)) && ![5, 10, 15, 20, 25, 35].includes(Number(this.filters.depositPct));
         }
     };
 };

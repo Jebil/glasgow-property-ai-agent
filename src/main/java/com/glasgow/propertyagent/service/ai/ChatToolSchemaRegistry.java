@@ -78,6 +78,14 @@ public final class ChatToolSchemaRegistry {
         filterProps.put("minServicesPerHour", prop("integer", "Minimum peak services per hour"));
         filterProps.put("requireFreeStationParking", prop("boolean", "Require free station Park & Ride"));
         filterProps.put("requireStepFreeCategoryA", prop("boolean", "Require step-free Category A station"));
+        filterProps.put("secondCenterLocation", prop("string", "Partner B commute hub (empty string to clear dual-commuter mode)"));
+        filterProps.put("maxSecondCommuteMins", prop("integer", "Max Partner B door-to-target commute minutes (5-240)"));
+        filterProps.put("depositPct", prop("integer", "Mortgage deposit percentage (0-100)"));
+        filterProps.put("firstTimeBuyer", prop("boolean", "First-time buyer Scottish LBTT relief"));
+        filterProps.put("additionalDwelling", prop("boolean", "Additional dwelling supplement (8% ADS)"));
+        filterProps.put("maxUpfrontCashGbp", prop("integer", "Maximum total upfront cash in GBP (0 = no cap)"));
+        filterProps.put("offersOverPremiumPct", prop("integer", "Offers Over bidding premium percentage (-20 to 50)"));
+        filterProps.put("workflowFilter", prop("string", "Buyer workflow tab: 'ALL', 'SHORTLISTED', or 'HIDDEN'"));
         filterProps.put("propertyTypes", Map.of("type", "array", "items", Map.of("type", "string"),
             "description", "Replace selected types (Detached, Semi-Detached, Terraced, Bungalow, Flat)"));
         filterProps.put("transportModes", Map.of("type", "array", "items", Map.of("type", "string"),
@@ -161,17 +169,19 @@ public final class ChatToolSchemaRegistry {
 
     @SuppressWarnings("unchecked")
     public static Map<String, Object> parseToolArguments(ObjectMapper objectMapper, JsonNode argsNode) {
-        if (argsNode == null || argsNode.isMissingNode() || argsNode.isNull()) {
+        if (objectMapper == null || argsNode == null || argsNode.isMissingNode() || argsNode.isNull()) {
             return new LinkedHashMap<>();
         }
         if (argsNode.isObject()) {
-            return objectMapper.convertValue(argsNode, Map.class);
+            Map<String, Object> converted = objectMapper.convertValue(argsNode, Map.class);
+            return converted != null ? converted : new LinkedHashMap<>();
         }
         if (argsNode.isString()) {
             String raw = argsNode.asString("").trim();
             if (!raw.isBlank()) {
                 try {
-                    return objectMapper.readValue(raw, Map.class);
+                    Map<String, Object> parsed = objectMapper.readValue(raw, Map.class);
+                    return parsed != null ? parsed : new LinkedHashMap<>();
                 } catch (Exception e) {
                     log.debug("Failed parsing stringified tool arguments '{}': {}",
                         ChatAssistantService.truncate(raw, 120), e.getMessage());

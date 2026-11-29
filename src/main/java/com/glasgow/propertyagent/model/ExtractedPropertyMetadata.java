@@ -25,4 +25,17 @@ public record ExtractedPropertyMetadata(
     String epcRating,
     String heatingType,
     List<String> extractedHighlights        // Raw selling points used to populate dynamic UI suggestion chips
-) {}
+) {
+    /** Normalizes nullable LLM/JSON fields so downstream unboxing can never throw NullPointerException. */
+    public ExtractedPropertyMetadata {
+        if (hasDownstairsWc == null) hasDownstairsWc = Boolean.FALSE;
+        if (hasMasterEnsuite == null) hasMasterEnsuite = Boolean.FALSE;
+        if (totalBathrooms == null) totalBathrooms = 1;
+        if (directGardenAccessFromLiving == null) directGardenAccessFromLiving = Boolean.FALSE;
+        if (kitchenExtensionPotentialToRear == null) kitchenExtensionPotentialToRear = Boolean.FALSE;
+        if (hasUtilityRoom == null) hasUtilityRoom = Boolean.FALSE;
+        if (hasDedicatedStudyOrOffice == null) hasDedicatedStudyOrOffice = Boolean.FALSE;
+        if (gardenEnclosedForKids == null) gardenEnclosedForKids = Boolean.FALSE;
+        if (extractedHighlights == null) extractedHighlights = List.of();
+    }
+}

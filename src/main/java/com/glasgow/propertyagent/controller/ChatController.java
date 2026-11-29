@@ -118,70 +118,68 @@ public class ChatController {
             }
         };
 
-        emitter.onCompletion(() -> {
-            cancelled.set(true);
-            releaseOnce.run();
-        });
+        emitter.onCompletion(() -> cancelled.set(true));
         emitter.onTimeout(() -> {
             cancelled.set(true);
-            releaseOnce.run();
             try {
                 emitter.complete();
             } catch (Exception ex) {
                 log.debug("SSE complete failed on chat stream timeout: {}", ex.getMessage());
             }
         });
-        emitter.onError(ex -> {
-            cancelled.set(true);
-            releaseOnce.run();
-        });
+        emitter.onError(ex -> cancelled.set(true));
 
         int msgCount = request.messages().size();
         int topCount = request.topResults() == null ? 0 : request.topResults().size();
         log.info("POST /api/chat/stream started: messages={}, topResults={}, lastUserMsg='{}'",
             msgCount, topCount, singleLinePreview(lastUserMessage(request), 200));
 
-        Thread.ofVirtual().name("chat-sse-worker").start(() -> {
-            long startMs = System.currentTimeMillis();
-            try {
-                chatService.chat(request, (eventType, payload) -> {
-                    if (cancelled.get()) return;
-                    try {
-                        emitter.send(SseEmitter.event()
-                            .name(eventType)
-                            .data(payload, MediaType.APPLICATION_JSON));
-                    } catch (Exception ex) {
-                        cancelled.set(true);
-                        log.debug("SSE event '{}' send closed stream: {}", eventType, ex.getMessage());
+        try {
+            Thread.ofVirtual().name("chat-sse-worker").start(() -> {
+                long startMs = System.currentTimeMillis();
+                try {
+                    chatService.chat(request, (eventType, payload) -> {
+                        if (cancelled.get()) return;
+                        try {
+                            emitter.send(SseEmitter.event()
+                                .name(eventType)
+                                .data(payload, MediaType.APPLICATION_JSON));
+                        } catch (Exception ex) {
+                            cancelled.set(true);
+                            log.debug("SSE event '{}' send closed stream: {}", eventType, ex.getMessage());
+                        }
+                    }, cancelled::get);
+                    if (!cancelled.get()) {
+                        emitter.complete();
                     }
-                }, cancelled::get);
-                if (!cancelled.get()) {
-                    emitter.complete();
+                    log.info("POST /api/chat/stream completed in {}ms (cancelled={})",
+                        System.currentTimeMillis() - startMs, cancelled.get());
+                } catch (Exception e) {
+                    long elapsed = System.currentTimeMillis() - startMs;
+                    log.warn("POST /api/chat/stream failed after {}ms: {}", elapsed, e.getMessage(), e);
+                    if (!cancelled.get()) {
+                        String errMsg = e.getMessage() != null ? e.getMessage() : "Chat stream failed";
+                        try {
+                            emitter.send(SseEmitter.event()
+                                .name("error")
+                                .data(Map.of("error", errMsg, "message", errMsg), MediaType.APPLICATION_JSON));
+                        } catch (Exception ex) {
+                            log.debug("SSE error event send failed: {}", ex.getMessage());
+                        }
+                        try {
+                            emitter.complete();
+                        } catch (Exception completeEx) {
+                            log.debug("SSE complete failed after error event: {}", completeEx.getMessage());
+                        }
+                    }
+                } finally {
+                    releaseOnce.run();
                 }
-                log.info("POST /api/chat/stream completed in {}ms (cancelled={})",
-                    System.currentTimeMillis() - startMs, cancelled.get());
-            } catch (Exception e) {
-                long elapsed = System.currentTimeMillis() - startMs;
-                log.warn("POST /api/chat/stream failed after {}ms: {}", elapsed, e.getMessage(), e);
-                if (!cancelled.get()) {
-                    String errMsg = e.getMessage() != null ? e.getMessage() : "Chat stream failed";
-                    try {
-                        emitter.send(SseEmitter.event()
-                            .name("error")
-                            .data(Map.of("error", errMsg, "message", errMsg), MediaType.APPLICATION_JSON));
-                    } catch (Exception ex) {
-                        log.debug("SSE error event send failed: {}", ex.getMessage());
-                    }
-                    try {
-                        emitter.completeWithError(e);
-                    } catch (Exception completeEx) {
-                        log.debug("SSE completeWithError failed: {}", completeEx.getMessage());
-                    }
-                }
-            } finally {
-                releaseOnce.run();
-            }
-        });
+            });
+        } catch (Throwable t) {
+            releaseOnce.run();
+            throw t;
+        }
         return emitter;
     }
 

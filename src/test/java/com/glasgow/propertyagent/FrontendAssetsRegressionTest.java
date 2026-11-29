@@ -191,4 +191,36 @@ class FrontendAssetsRegressionTest {
         assertEquals("BOOKED", wf.viewingStatus());
         assertEquals("Viewing confirmed for Saturday 11am", wf.viewingNotes());
     }
+
+    @Test
+    void batch8FrontendUxSafeguardsExist() throws Exception {
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        String chatJs = Files.readString(Path.of("src/main/resources/static/js/chat.js"));
+        String mapJs = Files.readString(Path.of("src/main/resources/static/js/map.js"));
+        String workflowJs = Files.readString(Path.of("src/main/resources/static/js/workflow.js"));
+        String appJs = Files.readString(Path.of("src/main/resources/static/js/app.js"));
+        String stateJs = Files.readString(Path.of("src/main/resources/static/js/state.js"));
+
+        assertTrue(html.contains("<option value=\"BOOKED\">"), "Viewing status select must use static options for reliable initial selection");
+        assertTrue(html.contains("<textarea rows=\"2\" x-model=\"hrRawText\""), "Home Report paste box must be a multi-line textarea");
+        assertTrue(html.contains("scrapeJob.state === 'CANCELLED'"), "Global status strip must explicitly render CANCELLED job state");
+        assertTrue(html.contains("missedMustHavesCount(prop)"), "Property cards must render Must-Have compliance/miss badges");
+        assertTrue(html.contains("toggleMessageDetails(m)"), "Chat message details toggle must use per-message tri-state helper");
+        assertTrue(html.contains("scoreBadgeClass(mapPreviewProperty.overallScore)"), "Map preview pill must bind dynamic score color");
+        assertTrue(html.contains("x-model.number=\"filters.maxUpfrontCashGbp\"") && html.contains("@input=\"triggerRanker(650)\""),
+            "Upfront cash input debounce must be raised to 650ms");
+
+        assertTrue(chatJs.contains("this.chatMessages.slice(-20)"), "Chat requests must slice history to last 20 messages");
+        assertTrue(chatJs.contains("isMessageDetailsVisible(m)"), "chat.js must expose tri-state isMessageDetailsVisible helper");
+        assertTrue(stateJs.contains("showDetails: null"), "Persisted chat messages must default showDetails to null to follow global toggle");
+
+        assertTrue(mapJs.contains("st.servedLines") && mapJs.contains("st.avgMins"),
+            "Map must group ScotRail spokes by servedLines and display avgMins typical travel time");
+
+        assertTrue(workflowJs.contains("Api.inspectProperty") && workflowJs.contains("this.showCompareModal = false"),
+            "workflow.js must fallback to inspectProperty after HR update and auto-close empty compare modal");
+
+        assertTrue(appJs.contains("cancellingJob:") && appJs.contains("fetchEmbeddingStats()") && appJs.contains("scrapeBannerClasses()"),
+            "app.js must track cancellingJob, refresh embedding stats on completion, and provide CSS class helpers");
+    }
 }
