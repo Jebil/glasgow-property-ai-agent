@@ -18,7 +18,11 @@ param(
 $ErrorActionPreference = "Continue"
 
 # Enable native access for Java 21+ / Java 25 to silence restricted method warnings
-$env:MAVEN_OPTS = "--enable-native-access=ALL-UNNAMED"
+if ([string]::IsNullOrWhiteSpace($env:MAVEN_OPTS)) {
+    $env:MAVEN_OPTS = "--enable-native-access=ALL-UNNAMED"
+} elseif ($env:MAVEN_OPTS -notmatch "--enable-native-access=") {
+    $env:MAVEN_OPTS = "$($env:MAVEN_OPTS) --enable-native-access=ALL-UNNAMED"
+}
 
 # Force UTF-8 output where supported
 try {
@@ -26,9 +30,13 @@ try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
-$AppDir = "C:\Dev\glasgow-property-ai-agent"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$AppDir = $ScriptDir
+if (-not (Test-Path (Join-Path $AppDir "pom.xml"))) {
+    $AppDir = "C:\Dev\glasgow-property-ai-agent"
+}
 if (-not (Test-Path $AppDir)) {
-    $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $AppDir = $ScriptDir
 }
 Set-Location $AppDir
 
@@ -75,6 +83,74 @@ function Find-CommandPath {
         return $cmd.Name
     }
     return $null
+}
+
+function Get-LocalPhoneUrls {
+    $lanUrls = New-Object System.Collections.Generic.List[string]
+    $tailscaleUrls = New-Object System.Collections.Generic.List[string]
+    try {
+        $interfaces = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        foreach ($nic in $interfaces) {
+            if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) {
+                continue
+            }
+            $typeName = $nic.NetworkInterfaceType.ToString()
+            if ($typeName -eq 'Loopback' -or $typeName -eq 'Tunnel') {
+                continue
+            }
+            $label = "$($nic.Name) $($nic.Description)"
+            $isTailscaleNic = $label -match 'Tailscale'
+            if (-not $isTailscaleNic -and ($label -match 'WSL|vEthernet|Hyper-V|Docker|VMware|VirtualBox|Virtual')) {
+                continue
+            }
+            $props = $nic.GetIPProperties()
+            foreach ($uni in $props.UnicastAddresses) {
+                if ($uni.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    continue
+                }
+                $ip = $uni.Address.IPAddressToString
+                $parts = $ip.Split('.')
+                if ($parts.Length -ne 4) { continue }
+                $a = [int]$parts[0]
+                $b = [int]$parts[1]
+                $url = "http://${ip}:8080"
+                if ($a -eq 100 -and $b -ge 64 -and $b -le 127) {
+                    if (-not $tailscaleUrls.Contains($url)) {
+                        $tailscaleUrls.Add($url)
+                    }
+                } elseif (($a -eq 192 -and $b -eq 168) -or $a -eq 10 -or ($a -eq 172 -and $b -ge 16 -and $b -le 31)) {
+                    if (-not $lanUrls.Contains($url)) {
+                        $lanUrls.Add($url)
+                    }
+                }
+            }
+        }
+    } catch {}
+    return [PSCustomObject]@{
+        LanUrls = $lanUrls
+        TailscaleUrls = $tailscaleUrls
+    }
+}
+
+function Write-PhoneAccessBanner {
+    $urls = Get-LocalPhoneUrls
+    Write-Host ""
+    Write-Host "---------------- Phone & Desktop Access ----------------" -ForegroundColor Cyan
+    Write-Host "  Desktop:          http://localhost:8080" -ForegroundColor White
+    if ($urls.LanUrls.Count -gt 0) {
+        foreach ($u in $urls.LanUrls) {
+            Write-Host "  Phone (Wi-Fi):    $u" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "  Phone (Wi-Fi):    No active private Wi-Fi/LAN IPv4 detected" -ForegroundColor Yellow
+    }
+    if ($urls.TailscaleUrls.Count -gt 0) {
+        foreach ($u in $urls.TailscaleUrls) {
+            Write-Host "  Phone (Tailscale): $u" -ForegroundColor Green
+        }
+    }
+    Write-Host "  Tip: If your phone cannot connect, run .\enable-phone-access.ps1 once as Administrator." -ForegroundColor DarkGray
+    Write-Host "--------------------------------------------------------" -ForegroundColor Cyan
 }
 
 Clear-Host
@@ -124,9 +200,15 @@ if ($dockerCmd) {
             if (-not $pgRunning) {
                 Write-Host "  Starting Postgres pgvector container via docker compose..." -ForegroundColor DarkGray
                 & docker compose -f "$AppDir\compose.yaml" up -d
-                Start-Sleep -Seconds 2
+                if ($LASTEXITCODE -ne 0) {
+                    Write-WarnMsg "docker compose exited with code $LASTEXITCODE."
+                } else {
+                    Start-Sleep -Seconds 2
+                    Write-Success "PostgreSQL container is up and running."
+                }
+            } else {
+                Write-Success "PostgreSQL container is up and running."
             }
-            Write-Success "PostgreSQL container is up and running."
         } else {
             Write-WarnMsg "Docker engine is not responding. Ensure Docker Desktop is started."
         }
@@ -188,6 +270,7 @@ if ($portInUse) {
         $testReq = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/properties/scrape-status" -TimeoutSec 2 -ErrorAction SilentlyContinue
         if ($testReq) {
             Write-Success "Glasgow Property AI Agent is ALREADY running on http://localhost:8080!"
+            Write-PhoneAccessBanner
             if (-not $NoBrowser) {
                 Write-Host "Opening browser..." -ForegroundColor Cyan
                 Start-Process "http://localhost:8080"
@@ -198,13 +281,17 @@ if ($portInUse) {
         }
     } catch {}
 
-    $answer = Read-Host "Kill process $existingPid ($procName) to restart fresh? (Y/N)"
-    if ($answer -match "^[Yy]") {
-        Stop-Process -Id $existingPid -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
-        Write-Success "Process $existingPid terminated."
+    if ($existingPid -and $existingPid -gt 4) {
+        $answer = Read-Host "Kill process $existingPid ($procName) to restart fresh? (Y/N)"
+        if ($answer -match "^[Yy]") {
+            Stop-Process -Id $existingPid -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Write-Success "Process $existingPid terminated."
+        } else {
+            Write-WarnMsg "Continuing without terminating existing process on port 8080."
+        }
     } else {
-        Write-WarnMsg "Continuing without terminating existing process on port 8080."
+        Write-WarnMsg "System process ($existingPid) holds port 8080; cannot terminate automatically."
     }
 }
 
@@ -217,12 +304,14 @@ if (Test-Path "$AppDir\target") {
 
 # 6. Launch Spring Boot application
 Write-Step "Launching Glasgow Property AI Agent via Spring Boot..."
+Write-PhoneAccessBanner
 Write-Host "Running: $mvnCmd spring-boot:run" -ForegroundColor DarkGray
 Write-Host "Please wait while Spring Boot initializes Tomcat, JPA, and pre-warms local LLM models...`n" -ForegroundColor DarkGray
 
+$browserJob = $null
 if (-not $NoBrowser) {
     # Background monitor to open the browser as soon as the server is ready
-    Start-Job -ScriptBlock {
+    $browserJob = Start-Job -ScriptBlock {
         param($AppUrl)
         for ($i = 0; $i -lt 90; $i++) {
             Start-Sleep -Seconds 1
@@ -240,7 +329,7 @@ if (-not $NoBrowser) {
                 }
             } catch {}
         }
-    } -ArgumentList "http://localhost:8080" | Out-Null
+    } -ArgumentList "http://localhost:8080"
 }
 
 # Run Maven Spring Boot (keeps console attached for real-time output)
@@ -249,6 +338,10 @@ try {
 } catch {
     Write-ErrMsg "Application execution failed: $_"
 } finally {
+    if ($browserJob) {
+        Stop-Job $browserJob -ErrorAction SilentlyContinue
+        Remove-Job $browserJob -Force -ErrorAction SilentlyContinue
+    }
     Write-Host "`nGlasgow Property AI Agent session closed." -ForegroundColor Gray
     Read-Host "Press Enter to exit..."
 }

@@ -66,9 +66,11 @@ public class GlasgowSchoolAndAreaService {
         int typicalOffersOverPct
     ) {}
 
+    private record KeywordPattern(Pattern pattern, int length) {}
+
     private final List<AreaHubEntry> areaHubs;
     private final DatasetMetadata datasetMetadata;
-    private final Map<String, List<Pattern>> keywordPatternsByArea;
+    private final Map<String, List<KeywordPattern>> keywordPatternsByArea;
     private volatile UkPostcodeGeocodingClient postcodeGeocodingClient;
 
     @Autowired(required = false)
@@ -108,11 +110,17 @@ public class GlasgowSchoolAndAreaService {
                 List.of("Scottish Government SIMD 2020v2", "Education Scotland / Local Authority Catchments"),
                 "Indicative Strathclyde secondary catchment profiles."
             );
-            Map<String, List<Pattern>> compiled = new LinkedHashMap<>();
+            Map<String, List<KeywordPattern>> compiled = new LinkedHashMap<>();
             for (AreaHubEntry hub : this.areaHubs) {
-                List<Pattern> patterns = hub.keywords() == null ? List.of() : hub.keywords().stream()
+                List<KeywordPattern> patterns = hub.keywords() == null ? List.of() : hub.keywords().stream()
                     .filter(kw -> kw != null && !kw.isBlank())
-                    .map(kw -> Pattern.compile("(?<![a-z0-9])" + Pattern.quote(kw.toLowerCase(Locale.ROOT).trim()) + "(?![a-z0-9])"))
+                    .map(kw -> {
+                        String normKw = kw.toLowerCase(Locale.ROOT).trim();
+                        return new KeywordPattern(
+                            Pattern.compile("(?<![a-z0-9])" + Pattern.quote(normKw) + "(?![a-z0-9])"),
+                            kw.length()
+                        );
+                    })
                     .toList();
                 compiled.put(hub.neighbourhoodName(), patterns);
             }
@@ -170,11 +178,10 @@ public class GlasgowSchoolAndAreaService {
         for (AreaHubEntry hub : areaHubs) {
             double score = 0.0;
 
-            List<Pattern> kwPatterns = keywordPatternsByArea.getOrDefault(hub.neighbourhoodName(), List.of());
-            List<String> kws = hub.keywords() != null ? hub.keywords() : List.of();
-            for (int i = 0; i < Math.min(kwPatterns.size(), kws.size()); i++) {
-                if (kwPatterns.get(i).matcher(combinedLower).find()) {
-                    score += 45.0 + Math.min(10.0, kws.get(i).length() * 0.5);
+            List<KeywordPattern> kwPatterns = keywordPatternsByArea.getOrDefault(hub.neighbourhoodName(), List.of());
+            for (KeywordPattern kp : kwPatterns) {
+                if (kp.pattern().matcher(combinedLower).find()) {
+                    score += 45.0 + Math.min(10.0, kp.length() * 0.5);
                     break;
                 }
             }

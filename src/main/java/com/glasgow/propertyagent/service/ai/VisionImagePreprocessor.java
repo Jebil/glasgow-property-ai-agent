@@ -138,7 +138,8 @@ public final class VisionImagePreprocessor {
         BufferedImage oriented = null;
         BufferedImage canvas = null;
         try {
-            if (imageFile == null || !Files.exists(imageFile) || Files.size(imageFile) < 20) return null;
+            long fileSize = Files.size(imageFile);
+            if (fileSize < 20) return null;
             DetectedFormat format = detectImageFormat(imageFile);
             if (format == DetectedFormat.UNKNOWN) {
                 log.debug("Rejected floorplan '{}' with unrecognized magic bytes", imageFile);
@@ -147,6 +148,15 @@ public final class VisionImagePreprocessor {
             boolean isWebp = format == DetectedFormat.WEBP;
             boolean isPng = format == DetectedFormat.PNG;
             int exifOrientation = format == DetectedFormat.JPEG ? readJpegExifOrientation(imageFile) : 1;
+
+            // Zero-copy metadata check via ImageReader BEFORE full raster decode
+            if (!isWebp && format != DetectedFormat.GIF && exifOrientation == 1 && fileSize < 600_000) {
+                ImageMeta meta = probeImageMetadata(imageFile);
+                if (meta != null && meta.valid() && !meta.hasAlpha()
+                        && meta.width() <= maxDimension && meta.height() <= maxDimension) {
+                    return Files.readAllBytes(imageFile);
+                }
+            }
 
             original = safeDecodeWithDimensionGuard(imageFile);
             if (original == null) {
@@ -157,10 +167,10 @@ public final class VisionImagePreprocessor {
             int width = oriented.getWidth();
             int height = oriented.getHeight();
 
-            // Zero-copy fast path: already upright opaque standard JPEG or PNG within dimension cap and under 600KB
+            // Secondary zero-copy fast path if ImageTypeSpecifier lacked alpha metadata before decode
             if (!isWebp && format != DetectedFormat.GIF && !oriented.getColorModel().hasAlpha()
                     && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
-                    && Files.size(imageFile) < 600_000) {
+                    && fileSize < 600_000) {
                 return Files.readAllBytes(imageFile);
             }
 
@@ -204,7 +214,8 @@ public final class VisionImagePreprocessor {
         BufferedImage oriented = null;
         BufferedImage resized = null;
         try {
-            if (imageFile == null || !Files.exists(imageFile) || Files.size(imageFile) < 20) return null;
+            long fileSize = Files.size(imageFile);
+            if (fileSize < 20) return null;
             DetectedFormat format = detectImageFormat(imageFile);
             if (format == DetectedFormat.UNKNOWN) {
                 log.debug("Rejected image '{}' with unrecognized magic bytes", imageFile);
@@ -212,6 +223,15 @@ public final class VisionImagePreprocessor {
             }
             boolean isWebp = format == DetectedFormat.WEBP;
             int exifOrientation = format == DetectedFormat.JPEG ? readJpegExifOrientation(imageFile) : 1;
+
+            // Zero-copy metadata check via ImageReader BEFORE full raster decode
+            if (!isWebp && format != DetectedFormat.GIF && exifOrientation == 1 && fileSize < 300_000) {
+                ImageMeta meta = probeImageMetadata(imageFile);
+                if (meta != null && meta.valid() && !meta.hasAlpha()
+                        && meta.width() <= maxDimension && meta.height() <= maxDimension) {
+                    return Files.readAllBytes(imageFile);
+                }
+            }
 
             original = safeDecodeWithDimensionGuard(imageFile);
             if (original == null) {
@@ -225,7 +245,7 @@ public final class VisionImagePreprocessor {
             // Zero-copy fast path for small upright opaque JPEGs/PNGs
             if (!isWebp && format != DetectedFormat.GIF && !oriented.getColorModel().hasAlpha()
                     && exifOrientation == 1 && width <= maxDimension && height <= maxDimension
-                    && Files.size(imageFile) < 300_000) {
+                    && fileSize < 300_000) {
                 return Files.readAllBytes(imageFile);
             }
 
@@ -254,6 +274,30 @@ public final class VisionImagePreprocessor {
             if (resized != null) resized.flush();
             if (oriented != null && oriented != original) oriented.flush();
             if (original != null) original.flush();
+        }
+    }
+
+    private record ImageMeta(int width, int height, boolean hasAlpha, boolean valid) {}
+
+    private static ImageMeta probeImageMetadata(Path imageFile) {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(imageFile.toFile())) {
+            if (iis == null) return null;
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) return null;
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                boolean valid = w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && ((long) w * h) <= MAX_IMAGE_PIXELS;
+                javax.imageio.ImageTypeSpecifier rawType = reader.getRawImageType(0);
+                boolean hasAlpha = rawType == null || rawType.getColorModel().hasAlpha();
+                return new ImageMeta(w, h, hasAlpha, valid);
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -319,8 +363,9 @@ public final class VisionImagePreprocessor {
                                 break;
                             }
                             int ifdOffset = readInt32(header, tiffStart + 4, littleEndian);
-                            int ifdPos = tiffStart + ifdOffset;
-                            if (ifdOffset >= 8 && ifdPos + 2 <= pos + segLen) {
+                            long ifdPosLong = (long) tiffStart + Integer.toUnsignedLong(ifdOffset);
+                            if (ifdOffset >= 8 && ifdPosLong >= 0 && ifdPosLong + 2 <= pos + segLen) {
+                                int ifdPos = (int) ifdPosLong;
                                 int entries = readUInt16(header, ifdPos, littleEndian);
                                 for (int i = 0; i < entries; i++) {
                                     int entryPos = ifdPos + 2 + (i * 12);

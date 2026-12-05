@@ -12,9 +12,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Scheduled service to fetch new property listings across portals (Rightmove & OnTheMarket) daily.
@@ -29,8 +31,11 @@ public class PropertyDailyFetchScheduler {
 
     private final RightmoveScraperService scraperService;
     private final DailyFetchScheduleProperties properties;
+    private final Object outcomeLock = new Object();
     private final AtomicBoolean awaitingJobOutcome = new AtomicBoolean(false);
     private final AtomicInteger deferredRetryCount = new AtomicInteger(0);
+    private final AtomicReference<ScheduledFuture<?>> pendingRetryFuture = new AtomicReference<>();
+    private final AtomicReference<String> expectedJobStartedAt = new AtomicReference<>();
     private final Runnable unsubscribeStatusListener;
     private final ScheduledExecutorService retryExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "daily-fetch-retry");
@@ -67,6 +72,10 @@ public class PropertyDailyFetchScheduler {
         } catch (Exception e) {
             log.debug("Failed unsubscribing scheduler status listener: {}", e.getMessage());
         }
+        ScheduledFuture<?> pending = pendingRetryFuture.getAndSet(null);
+        if (pending != null) {
+            pending.cancel(false);
+        }
         retryExecutor.shutdownNow();
     }
 
@@ -92,6 +101,11 @@ public class PropertyDailyFetchScheduler {
     }
 
     private RightmoveScraperService.ScrapeJobStatus executeFetch(String triggerSource) {
+        ScheduledFuture<?> staleRetry = pendingRetryFuture.getAndSet(null);
+        if (staleRetry != null) {
+            staleRetry.cancel(false);
+        }
+
         Instant now = Instant.now();
         this.lastRunTime = now;
         String center = properties.getCenterLocation();
@@ -104,34 +118,54 @@ public class PropertyDailyFetchScheduler {
         log.info("[{}] Initiating daily property fetch: center='{}', radius={} mi, provider='{}', maxPrice={}, minBeds={}",
             triggerSource, center, radius, provider, maxPrice, minBedrooms);
 
-        if ("SCHEDULED".equals(triggerSource)) {
+        if ("SCHEDULED".equals(triggerSource) || "MANUAL_TRIGGER".equals(triggerSource)) {
             this.deferredRetryCount.set(0);
         }
-        this.activeTriggerSource = triggerSource;
-        this.awaitingJobOutcome.set(true);
 
-        List<String> types = (rawTypes != null && !rawTypes.isEmpty()) ? List.copyOf(rawTypes) : null;
-        RightmoveScraperService.ScrapeJobStatus snapshot = scraperService.startBackgroundScrape(
-            center,
-            radius,
-            provider,
-            types,
-            maxPrice,
-            minBedrooms
-        );
+        List<String> types = (rawTypes != null && !rawTypes.isEmpty())
+            ? rawTypes.stream().filter(t -> t != null && !t.isBlank()).toList()
+            : null;
+        if (types != null && types.isEmpty()) {
+            types = null;
+        }
 
-        if (snapshot.accepted()) {
-            this.deferredRetryCount.set(0);
-            this.lastStatus = String.format("Job started (%s) at %s", triggerSource, now);
-            log.info("[{}] Daily property fetch successfully launched in background thread. Initial snapshot: {}",
-                triggerSource, snapshot.statusMessage());
-        } else {
+        RightmoveScraperService.ScrapeJobStatus snapshot;
+        synchronized (outcomeLock) {
+            this.activeTriggerSource = triggerSource;
+            this.expectedJobStartedAt.set(null);
             this.awaitingJobOutcome.set(false);
-            this.lastStatus = String.format("Job skipped/rejected (%s) at %s: %s",
-                triggerSource, now, snapshot.statusMessage());
-            log.warn("[{}] Daily property fetch could not start: {}", triggerSource, snapshot.statusMessage());
-            if ("SCHEDULED".equals(triggerSource) || "SCHEDULED_RETRY".equals(triggerSource)) {
-                scheduleDeferredRetry();
+            try {
+                snapshot = scraperService.startBackgroundScrape(
+                    center,
+                    radius,
+                    provider,
+                    types,
+                    maxPrice,
+                    minBedrooms
+                );
+            } catch (Exception ex) {
+                this.awaitingJobOutcome.set(false);
+                this.expectedJobStartedAt.set(null);
+                this.lastStatus = String.format("Job failed to launch (%s) at %s: %s",
+                    triggerSource, now, ex.getMessage());
+                throw ex;
+            }
+
+            if (snapshot != null && snapshot.accepted()) {
+                this.deferredRetryCount.set(0);
+                this.expectedJobStartedAt.set(snapshot.startedAt());
+                this.awaitingJobOutcome.set(true);
+                this.lastStatus = String.format("Job started (%s) at %s", triggerSource, now);
+                log.info("[{}] Daily property fetch successfully launched in background thread. Initial snapshot: {}",
+                    triggerSource, snapshot.statusMessage());
+            } else {
+                String msg = snapshot != null ? snapshot.statusMessage() : "No status returned";
+                this.lastStatus = String.format("Job skipped/rejected (%s) at %s: %s",
+                    triggerSource, now, msg);
+                log.warn("[{}] Daily property fetch could not start: {}", triggerSource, msg);
+                if ("SCHEDULED".equals(triggerSource) || "SCHEDULED_RETRY".equals(triggerSource)) {
+                    scheduleDeferredRetry();
+                }
             }
         }
 
@@ -147,11 +181,16 @@ public class PropertyDailyFetchScheduler {
         long delay = Math.max(10L, retryDelayMs);
         log.info("Scheduling deferred daily fetch retry {}/{} in {} ms...", attempt, MAX_DEFERRED_RETRIES, delay);
         try {
-            retryExecutor.schedule(() -> {
+            ScheduledFuture<?> next = retryExecutor.schedule(() -> {
+                pendingRetryFuture.set(null);
                 if (properties.isEnabled()) {
                     executeFetch("SCHEDULED_RETRY");
                 }
             }, delay, TimeUnit.MILLISECONDS);
+            ScheduledFuture<?> prev = pendingRetryFuture.getAndSet(next);
+            if (prev != null) {
+                prev.cancel(false);
+            }
         } catch (Exception e) {
             log.debug("Deferred retry scheduling skipped: {}", e.getMessage());
         }
@@ -161,7 +200,18 @@ public class PropertyDailyFetchScheduler {
         if (status == null || status.running()) {
             return;
         }
-        if (awaitingJobOutcome.compareAndSet(true, false)) {
+        synchronized (outcomeLock) {
+            if (!awaitingJobOutcome.get()) {
+                return;
+            }
+            String expectedStart = expectedJobStartedAt.get();
+            if (expectedStart != null && !expectedStart.isBlank()
+                    && status.startedAt() != null && !status.startedAt().isBlank()
+                    && !expectedStart.equals(status.startedAt())) {
+                return;
+            }
+            awaitingJobOutcome.set(false);
+            expectedJobStartedAt.set(null);
             this.lastStatus = String.format("%s (%s) at %s: %s",
                 status.state(), activeTriggerSource, Instant.now(), status.statusMessage());
         }

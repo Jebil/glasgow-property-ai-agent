@@ -86,6 +86,53 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
         @Param("updatedAt") Instant updatedAt
     );
 
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Transactional
+    @Query(nativeQuery = true, value = """
+        INSERT INTO user_property_state (
+            listing_id, shortlisted, hidden, viewing_status,
+            home_report_valuation_gbp, floor_area_sqm, council_tax_band,
+            hr_energy_band, hr_category1_count, hr_category2_count, hr_category3_count,
+            hr_repair_warnings_json, hr_summary, updated_at
+        )
+        VALUES (
+            :listingId, false, false, 'NONE',
+            :hrVal, :floorSqm, :councilTaxBand,
+            :hrEnergyBand, :cat1, :cat2, :cat3,
+            :warningsJson, :hrSummary, :updatedAt
+        )
+        ON CONFLICT (listing_id) DO UPDATE SET
+            home_report_valuation_gbp = COALESCE(:hrVal, user_property_state.home_report_valuation_gbp),
+            floor_area_sqm = COALESCE(:floorSqm, user_property_state.floor_area_sqm),
+            council_tax_band = COALESCE(:councilTaxBand, user_property_state.council_tax_band),
+            hr_energy_band = COALESCE(:hrEnergyBand, user_property_state.hr_energy_band),
+            hr_category1_count = :cat1,
+            hr_category2_count = :cat2,
+            hr_category3_count = :cat3,
+            hr_repair_warnings_json = :warningsJson,
+            hr_summary = :hrSummary,
+            updated_at = :updatedAt
+        """)
+    int upsertHomeReportAnalysisAtomic(
+        @Param("listingId") String listingId,
+        @Param("hrVal") Integer hrVal,
+        @Param("floorSqm") Double floorSqm,
+        @Param("councilTaxBand") String councilTaxBand,
+        @Param("hrEnergyBand") String hrEnergyBand,
+        @Param("cat1") int cat1,
+        @Param("cat2") int cat2,
+        @Param("cat3") int cat3,
+        @Param("warningsJson") String warningsJson,
+        @Param("hrSummary") String hrSummary,
+        @Param("updatedAt") Instant updatedAt
+    );
+
+    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.shortlisted = true AND u.hidden = false")
+    List<String> findShortlistedListingIds();
+
+    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.hidden = true")
+    List<String> findHiddenListingIds();
+
     long countByShortlistedTrueAndHiddenFalse();
 
     long countByHiddenTrue();

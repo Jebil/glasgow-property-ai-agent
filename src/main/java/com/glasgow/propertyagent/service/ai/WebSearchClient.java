@@ -1,6 +1,9 @@
 package com.glasgow.propertyagent.service.ai;
 
 import jakarta.annotation.PreDestroy;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -110,20 +113,43 @@ public class WebSearchClient {
     }
 
     public static List<WebResult> parseResults(String html, int limit) {
-        List<String> snippets = new ArrayList<>();
-        Matcher sm = RESULT_SNIPPET.matcher(html);
-        while (sm.find()) snippets.add(cleanText(sm.group(1)));
-
+        if (html == null || html.isBlank()) {
+            return List.of();
+        }
+        int cap = Math.max(1, limit);
         List<WebResult> out = new ArrayList<>();
-        Matcher lm = RESULT_LINK.matcher(html);
-        int i = 0;
-        while (lm.find() && out.size() < Math.max(1, limit)) {
-            String url = unwrapRedirect(lm.group(1));
-            String title = cleanText(lm.group(2));
-            String snippet = i < snippets.size() ? snippets.get(i) : "";
-            i++;
+        Document doc = Jsoup.parse(html);
+        for (Element container : doc.select(".result, .web-result, .results_links")) {
+            Element linkEl = container.selectFirst("a.result__a");
+            if (linkEl == null) continue;
+            String url = unwrapRedirect(linkEl.attr("href"));
+            String title = linkEl.text().replaceAll("\\s+", " ").trim();
             if (url.isBlank() || title.isBlank()) continue;
+            Element snippetEl = container.selectFirst(".result__snippet");
+            String snippet = snippetEl != null ? snippetEl.text().replaceAll("\\s+", " ").trim() : "";
             out.add(new WebResult(title, url, snippet));
+            if (out.size() >= cap) {
+                return out;
+            }
+        }
+        if (!out.isEmpty()) {
+            return out;
+        }
+        // Minimal structural fallback when flat test fixtures lack outer .result wrapper divs
+        for (Element linkEl : doc.select("a.result__a")) {
+            String url = unwrapRedirect(linkEl.attr("href"));
+            String title = linkEl.text().replaceAll("\\s+", " ").trim();
+            if (url.isBlank() || title.isBlank()) continue;
+            String snippet = "";
+            Element sibling = linkEl.parent() != null ? linkEl.parent().parent() : null;
+            if (sibling != null) {
+                Element snippetEl = sibling.selectFirst(".result__snippet");
+                if (snippetEl != null) {
+                    snippet = snippetEl.text().replaceAll("\\s+", " ").trim();
+                }
+            }
+            out.add(new WebResult(title, url, snippet));
+            if (out.size() >= cap) break;
         }
         return out;
     }
@@ -175,12 +201,25 @@ public class WebSearchClient {
             if (resp != null) resp.body().close();
             throw new IllegalStateException("Page returned HTTP " + (resp == null ? 0 : resp.statusCode()));
         }
+        String ct = resp.headers().firstValue("Content-Type").orElse("");
+        if (!isAllowedContentType(ct)) {
+            resp.body().close();
+            throw new IllegalStateException("Unsupported Content-Type for web page extraction: " + ct);
+        }
         String rawBody;
         try (InputStream in = resp.body()) {
             rawBody = readBoundedUtf8(in, MAX_HTTP_RESPONSE_BYTES);
         }
         String text = cleanText(stripNonContent(rawBody));
         return text.length() > maxPageChars ? text.substring(0, maxPageChars) + " …[truncated]" : text;
+    }
+
+    public static boolean isAllowedContentType(String contentType) {
+        if (contentType == null || contentType.isBlank()) {
+            return true;
+        }
+        String ct = contentType.toLowerCase(java.util.Locale.ROOT);
+        return ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/xhtml+xml");
     }
 
     public static String readBoundedUtf8(InputStream in, int maxBytes) throws IOException {
@@ -317,18 +356,14 @@ public class WebSearchClient {
     }
 
     private static String stripNonContent(String html) {
-        return html
-            .replaceAll("(?is)<script.*?</script>", " ")
-            .replaceAll("(?is)<style.*?</style>", " ")
-            .replaceAll("(?is)<nav.*?</nav>", " ")
-            .replaceAll("(?is)<footer.*?</footer>", " ");
+        if (html == null || html.isBlank()) return "";
+        Document doc = Jsoup.parse(html);
+        doc.select("script, style, nav, footer, noscript").remove();
+        return doc.body() != null ? doc.body().text() : doc.text();
     }
 
-    private static String cleanText(String html) {
-        String noTags = html.replaceAll("(?s)<[^>]+>", " ");
-        String decoded = noTags
-            .replace("&amp;", "&").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'")
-            .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ");
-        return decoded.replaceAll("\\s+", " ").trim();
+    private static String cleanText(String text) {
+        if (text == null) return "";
+        return text.replaceAll("\\s+", " ").trim();
     }
 }

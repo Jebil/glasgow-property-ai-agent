@@ -3,6 +3,7 @@ services:
     image: pgvector/pgvector:0.8.7-pg17-trixie
     container_name: glasgow-property-postgres
     restart: unless-stopped
+    shm_size: 256mb
     environment:
       POSTGRES_DB: glasgow_property_db
       POSTGRES_USER: postgres

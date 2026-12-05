@@ -169,7 +169,6 @@ window.PropertyAgentApi = (function () {
             }
 
             const reader = res.body.getReader();
-            streamStarted = true;
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
 
@@ -222,6 +221,9 @@ window.PropertyAgentApi = (function () {
                         buffer += decoder.decode();
                         break;
                     }
+                    if (value && value.length > 0) {
+                        streamStarted = true;
+                    }
                     buffer += decoder.decode(value, { stream: true });
                     let match;
                     while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
@@ -243,6 +245,7 @@ window.PropertyAgentApi = (function () {
                 }
                 return this.chat(payload, abortSignal);
             } finally {
+                try { reader.cancel().catch(function () {}); } catch (e) {}
                 try { reader.releaseLock(); } catch (e) {}
             }
         }

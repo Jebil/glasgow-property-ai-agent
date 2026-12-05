@@ -4,6 +4,7 @@ import com.glasgow.propertyagent.service.ai.OllamaApiClient;
 import com.glasgow.propertyagent.service.ai.OllamaPromptTemplates;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
@@ -171,6 +172,18 @@ public class HomeReportAnalyzerService {
         "Structural movement"
     );
 
+    private record SectionRowPattern(String section, Pattern pattern) {}
+
+    private static final List<SectionRowPattern> SINGLE_SURVEY_ROW_PATTERNS = SINGLE_SURVEY_SECTIONS.stream()
+        .map(sec -> new SectionRowPattern(
+            sec,
+            Pattern.compile(
+                Pattern.quote(sec) + "[ \\t]+(?:repair[ \\t]+category[ \\t]*[:\\-]?[ \\t]*)?([123])\\b(?!\\.\\d|[ \\t]*(?:m\\b|mm\\b|cm\\b|ft\\b|bed|car|storey|year|phase|%|x\\b))([^\\n]{0,180})",
+                Pattern.CASE_INSENSITIVE
+            )
+        ))
+        .toList();
+
     private final ObjectMapper objectMapper;
     private final OllamaApiClient ollamaClient;
     private final String rankingModel;
@@ -203,13 +216,40 @@ public class HomeReportAnalyzerService {
         if (pdfBytes == null || pdfBytes.length == 0) {
             throw new IllegalArgumentException("Empty Home Report file uploaded.");
         }
-        String extractedText = extractTextFromPdfBytes(pdfBytes);
+        String extractedText;
         boolean usedVisionOcr = false;
-        if (extractedText.trim().length() < MIN_TEXT_CHARS_BEFORE_OCR && isPdfBytes(pdfBytes) && ollamaClient != null) {
-            String ocrText = extractTextViaVisionOcr(pdfBytes);
-            if (!ocrText.isBlank()) {
-                extractedText = extractedText.isBlank() ? ocrText : (extractedText + "\n\n" + ocrText);
-                usedVisionOcr = true;
+        if (!isPdfBytes(pdfBytes)) {
+            extractedText = extractTextFromPdfBytes(pdfBytes);
+        } else {
+            if (pdfBytes.length > MAX_PDF_INPUT_BYTES) {
+                throw new IllegalArgumentException("Uploaded Home Report exceeds the 25 MB size limit.");
+            }
+            extractedText = "";
+            try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+                PDFTextStripper stripper = new PDFTextStripper();
+                stripper.setSortByPosition(true);
+                int totalPages = doc.getNumberOfPages();
+                if (totalPages > 0) {
+                    stripper.setStartPage(1);
+                    stripper.setEndPage(Math.min(totalPages, MAX_PDF_PAGES));
+                }
+                String pdfBoxText = stripper.getText(doc);
+                if (pdfBoxText != null && !pdfBoxText.isBlank()) {
+                    extractedText = normalizeExtractedText(pdfBoxText);
+                }
+                if (extractedText.trim().length() < MIN_TEXT_CHARS_BEFORE_OCR && ollamaClient != null) {
+                    List<byte[]> pageImages = renderPdfPagesForOcr(doc, MAX_OCR_PAGES, OCR_RENDER_DPI);
+                    String ocrText = extractTextFromRenderedPages(pageImages);
+                    if (!ocrText.isBlank()) {
+                        extractedText = extractedText.isBlank() ? ocrText : (extractedText + "\n\n" + ocrText);
+                        usedVisionOcr = true;
+                    }
+                }
+            } catch (InvalidPasswordException encrypted) {
+                throw new IllegalArgumentException("This Home Report PDF is password-protected or encrypted and cannot be analyzed automatically.");
+            } catch (Exception e) {
+                log.debug("PDFBox structural parse failed (trying legacy stream fallback): {}", e.getMessage());
+                extractedText = extractTextFromLegacyFlateStreams(pdfBytes);
             }
         }
         if (extractedText.isBlank()) {
@@ -254,21 +294,35 @@ public class HomeReportAnalyzerService {
         if (pdfBytes.length > MAX_PDF_INPUT_BYTES) {
             throw new IllegalArgumentException("Uploaded Home Report exceeds the 25 MB size limit.");
         }
-        List<byte[]> pages = new ArrayList<>();
         try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+            return renderPdfPagesForOcr(doc, maxPages, dpi);
+        } catch (InvalidPasswordException encrypted) {
+            throw new IllegalArgumentException("This Home Report PDF is password-protected or encrypted and cannot be analyzed automatically.");
+        } catch (Exception e) {
+            log.debug("PDF page rasterization for Vision OCR skipped: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private List<byte[]> renderPdfPagesForOcr(PDDocument doc, int maxPages, float dpi) {
+        List<byte[]> pages = new ArrayList<>();
+        try {
             PDFRenderer renderer = new PDFRenderer(doc);
             int limit = Math.min(doc.getNumberOfPages(), Math.max(1, maxPages));
             for (int pageIdx = 0; pageIdx < limit; pageIdx++) {
                 BufferedImage raw = null;
                 BufferedImage scaled = null;
                 try {
-                    raw = renderer.renderImageWithDPI(pageIdx, dpi, ImageType.RGB);
+                    PDRectangle crop = doc.getPage(pageIdx).getCropBox();
+                    double pageMaxPt = crop != null ? Math.max(1.0, Math.max(crop.getWidth(), crop.getHeight())) : 842.0;
+                    float boundedScale = (float) Math.max(0.1, Math.min(dpi / 72.0, (double) OCR_MAX_DIMENSION / pageMaxPt));
+                    raw = renderer.renderImage(pageIdx, boundedScale, ImageType.RGB);
                     BufferedImage target = raw;
                     int maxDim = Math.max(raw.getWidth(), raw.getHeight());
                     if (maxDim > OCR_MAX_DIMENSION) {
-                        double scale = (double) OCR_MAX_DIMENSION / maxDim;
-                        int w = Math.max(1, (int) Math.round(raw.getWidth() * scale));
-                        int h = Math.max(1, (int) Math.round(raw.getHeight() * scale));
+                        double downscale = (double) OCR_MAX_DIMENSION / maxDim;
+                        int w = Math.max(1, (int) Math.round(raw.getWidth() * downscale));
+                        int h = Math.max(1, (int) Math.round(raw.getHeight() * downscale));
                         scaled = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
                         Graphics2D g = scaled.createGraphics();
                         try {
@@ -285,8 +339,6 @@ public class HomeReportAnalyzerService {
                     if (raw != null) raw.flush();
                 }
             }
-        } catch (InvalidPasswordException encrypted) {
-            throw new IllegalArgumentException("This Home Report PDF is password-protected or encrypted and cannot be analyzed automatically.");
         } catch (Exception e) {
             log.debug("PDF page rasterization for Vision OCR skipped: {}", e.getMessage());
         }
@@ -297,8 +349,11 @@ public class HomeReportAnalyzerService {
         if (ollamaClient == null) {
             return "";
         }
-        List<byte[]> pageImages = renderPdfPagesForOcr(pdfBytes, MAX_OCR_PAGES, OCR_RENDER_DPI);
-        if (pageImages.isEmpty()) {
+        return extractTextFromRenderedPages(renderPdfPagesForOcr(pdfBytes, MAX_OCR_PAGES, OCR_RENDER_DPI));
+    }
+
+    private String extractTextFromRenderedPages(List<byte[]> pageImages) {
+        if (ollamaClient == null || pageImages == null || pageImages.isEmpty()) {
             return "";
         }
         StringBuilder out = new StringBuilder();
@@ -644,8 +699,7 @@ public class HomeReportAnalyzerService {
 
         if (ollamaClient != null) {
             try {
-                List<String> installed = ollamaClient.fetchInstalledModels();
-                if (installed != null && !installed.isEmpty()) {
+                if (ollamaClient.isModelInstalled(rankingModel)) {
                     HomeReportAnalysis llmResult = tryEnrichWithOllama(rawText, hrValuation, floorAreaSqm, councilTaxBand, energyBand, catResult);
                     if (llmResult != null) {
                         return llmResult;
@@ -826,12 +880,9 @@ public class HomeReportAnalyzerService {
         }
 
         // 2. Scan known Scottish RICS Single Survey table rows without double-counting sections counted in Pass 1
-        for (String sec : SINGLE_SURVEY_SECTIONS) {
-            Pattern rowPat = Pattern.compile(
-                Pattern.quote(sec) + "[ \\t]+(?:repair[ \\t]+category[ \\t]*[:\\-]?[ \\t]*)?([123])\\b(?!\\.\\d|[ \\t]*(?:m\\b|mm\\b|cm\\b|ft\\b|bed|car|storey|year|phase|%|x\\b))([^\\n]{0,180})",
-                Pattern.CASE_INSENSITIVE
-            );
-            Matcher rm = rowPat.matcher(text);
+        for (SectionRowPattern entry : SINGLE_SURVEY_ROW_PATTERNS) {
+            String sec = entry.section();
+            Matcher rm = entry.pattern().matcher(text);
             while (rm.find()) {
                 if (isInsideLegendBoilerplate(text, rm.start(), rm.end())) {
                     continue;
@@ -1160,6 +1211,9 @@ public class HomeReportAnalyzerService {
         int finalCat2 = deterministicHasSurveyCounts ? catResult.cat2() : llmCat2;
         int finalCat3 = deterministicHasSurveyCounts ? catResult.cat3() : llmCat3;
 
+        SurveyCategoryResult effectiveCatResult = new SurveyCategoryResult(
+            catResult.cat1(), finalCat2, finalCat3, mergedWarnings
+        );
         return new HomeReportAnalysis(
             finalVal,
             finalSqm,
@@ -1169,7 +1223,7 @@ public class HomeReportAnalyzerService {
             finalCat2,
             finalCat3,
             mergedWarnings,
-            !llmSummary.isBlank() ? llmSummary : buildDeterministicSummary(finalVal, finalSqm, finalTax, finalEpc, catResult),
+            !llmSummary.isBlank() ? llmSummary : buildDeterministicSummary(finalVal, finalSqm, finalTax, finalEpc, effectiveCatResult),
             true
         );
     }

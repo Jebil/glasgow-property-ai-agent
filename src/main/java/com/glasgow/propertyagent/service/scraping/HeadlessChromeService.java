@@ -38,7 +38,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
@@ -76,7 +78,7 @@ public class HeadlessChromeService {
         t.setDaemon(true);
         return t;
     });
-    private volatile ScheduledFuture<?> idleShutdownTask;
+    private final AtomicReference<ScheduledFuture<?>> idleShutdownTask = new AtomicReference<>();
     private volatile Process warmChromeProcess;
     private volatile int warmDebugPort = -1;
     private volatile Path warmProfileDir;
@@ -99,7 +101,7 @@ public class HeadlessChromeService {
 
     @PreDestroy
     public void shutdown() {
-        ScheduledFuture<?> task = idleShutdownTask;
+        ScheduledFuture<?> task = idleShutdownTask.getAndSet(null);
         if (task != null) {
             task.cancel(false);
         }
@@ -224,6 +226,8 @@ public class HeadlessChromeService {
             WebSocket ws = null;
             try {
                 CompletableFuture<Void> loadFired = new CompletableFuture<>();
+                AtomicBoolean navigationDispatched = new AtomicBoolean(false);
+                AtomicReference<String> expectedFrameId = new AtomicReference<>();
                 Map<Integer, CompletableFuture<JsonNode>> pendingResponses = new ConcurrentHashMap<>();
 
                 WebSocket.Listener listener = new WebSocket.Listener() {
@@ -250,10 +254,16 @@ public class HeadlessChromeService {
                                     int id = msg.get("id").asInt();
                                     CompletableFuture<JsonNode> fut = pendingResponses.remove(id);
                                     if (fut != null) fut.complete(msg);
-                                } else {
+                                } else if (navigationDispatched.get()) {
                                     String method = msg.path("method").asString("");
-                                    if ("Page.loadEventFired".equals(method) || "Page.domContentEventFired".equals(method)) {
+                                    if ("Page.loadEventFired".equals(method)) {
                                         loadFired.complete(null);
+                                    } else if ("Page.frameStoppedLoading".equals(method)) {
+                                        String targetFrame = expectedFrameId.get();
+                                        String evFrame = msg.path("params").path("frameId").asString("");
+                                        if (targetFrame == null || targetFrame.isBlank() || targetFrame.equals(evFrame)) {
+                                            loadFired.complete(null);
+                                        }
                                     }
                                 }
                             } catch (Exception parseEx) {
@@ -281,16 +291,33 @@ public class HeadlessChromeService {
                     }
                 };
 
-                ws = client.newWebSocketBuilder()
+                AtomicBoolean wsAbandoned = new AtomicBoolean(false);
+                CompletableFuture<WebSocket> wsFuture = client.newWebSocketBuilder()
                     .connectTimeout(Duration.ofSeconds(5))
                     .buildAsync(URI.create(wsUrl), listener)
-                    .get(5, TimeUnit.SECONDS);
+                    .whenComplete((socket, err) -> {
+                        if (wsAbandoned.get() && socket != null) {
+                            socket.abort();
+                        }
+                    });
+                try {
+                    ws = wsFuture.get(5, TimeUnit.SECONDS);
+                } catch (Exception connectEx) {
+                    wsAbandoned.set(true);
+                    wsFuture.cancel(true);
+                    throw connectEx;
+                }
 
                 sendCdpCommand(ws, pendingResponses, 1, "Page.enable", Map.of(), 5);
+                navigationDispatched.set(true);
                 JsonNode navRes = sendCdpCommand(ws, pendingResponses, 2, "Page.navigate", Map.of("url", url), Math.max(5, timeoutSeconds));
                 String navErr = navRes.path("result").path("errorText").asString("");
                 if (!navErr.isBlank()) {
                     throw new IOException("Chrome Page.navigate error for " + url + ": " + navErr);
+                }
+                String navFrameId = navRes.path("result").path("frameId").asString("");
+                if (!navFrameId.isBlank()) {
+                    expectedFrameId.set(navFrameId);
                 }
 
                 try {
@@ -313,35 +340,43 @@ public class HeadlessChromeService {
                 log.debug("Warm CDP Chrome fetched {} ({} chars) in {} ms", url, dom.length(), elapsedMs);
                 return dom;
             } finally {
-                if (ws != null) {
-                    final WebSocket wsRef = ws;
-                    try {
-                        wsRef.sendClose(WebSocket.NORMAL_CLOSURE, "done")
-                            .orTimeout(2, TimeUnit.SECONDS)
-                            .exceptionally(ex -> {
-                                wsRef.abort();
-                                return null;
-                            })
-                            .join();
-                    } catch (Exception e) {
-                        try { wsRef.abort(); } catch (Exception ignored) {}
-                        log.debug("CDP WebSocket close note: {}", e.getMessage());
-                    }
-                }
+                boolean wasInterrupted = Thread.interrupted();
                 try {
-                    HttpRequest closeReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/close/" + targetId))
-                        .timeout(Duration.ofSeconds(3))
-                        .GET()
-                        .build();
-                    client.send(closeReq, HttpResponse.BodyHandlers.discarding());
-                } catch (Exception e) {
-                    log.debug("CDP tab close note: {}", e.getMessage());
+                    if (ws != null) {
+                        final WebSocket wsRef = ws;
+                        try {
+                            wsRef.sendClose(WebSocket.NORMAL_CLOSURE, "done")
+                                .orTimeout(2, TimeUnit.SECONDS)
+                                .exceptionally(ex -> {
+                                    wsRef.abort();
+                                    return null;
+                                })
+                                .join();
+                        } catch (Exception e) {
+                            try { wsRef.abort(); } catch (Exception ignored) {}
+                            log.debug("CDP WebSocket close note: {}", e.getMessage());
+                        }
+                    }
+                    try {
+                        HttpRequest closeReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/close/" + targetId))
+                            .timeout(Duration.ofSeconds(3))
+                            .GET()
+                            .build();
+                        client.send(closeReq, HttpResponse.BodyHandlers.discarding());
+                    } catch (Exception e) {
+                        log.debug("CDP tab close note: {}", e.getMessage());
+                    }
+                } finally {
+                    if (wasInterrupted) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
             }
         } finally {
             cdpRwLock.readLock().unlock();
             rescheduleIdleShutdown();
-            if (cdpPagesServed.incrementAndGet() >= MAX_CDP_PAGES_BEFORE_RECYCLE) {
+            int served = cdpPagesServed.incrementAndGet();
+            if (served >= MAX_CDP_PAGES_BEFORE_RECYCLE && cdpPagesServed.compareAndSet(served, 0)) {
                 log.info("Recycling warm Headless Chrome CDP daemon after {} served pages.", MAX_CDP_PAGES_BEFORE_RECYCLE);
                 stopWarmChrome();
             }
@@ -371,18 +406,18 @@ public class HeadlessChromeService {
     }
 
     private void rescheduleIdleShutdown() {
-        ScheduledFuture<?> prev = this.idleShutdownTask;
-        if (prev != null) {
-            prev.cancel(false);
-        }
         if (idleShutdownExecutor.isShutdown()) {
             return;
         }
         try {
-            this.idleShutdownTask = idleShutdownExecutor.schedule(() -> {
+            ScheduledFuture<?> next = idleShutdownExecutor.schedule(() -> {
                 log.debug("Shutting down idle warm Headless Chrome CDP daemon after {}m inactivity.", IDLE_SHUTDOWN_MINUTES);
                 stopWarmChrome();
             }, IDLE_SHUTDOWN_MINUTES, TimeUnit.MINUTES);
+            ScheduledFuture<?> prev = idleShutdownTask.getAndSet(next);
+            if (prev != null) {
+                prev.cancel(false);
+            }
         } catch (Exception e) {
             log.debug("Idle Chrome reaper schedule skipped: {}", e.getMessage());
         }
@@ -426,6 +461,7 @@ public class HeadlessChromeService {
                             ready = true;
                             break;
                         }
+                        Thread.sleep(250);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         throw ie;
@@ -489,6 +525,7 @@ public class HeadlessChromeService {
         Process proc = this.warmChromeProcess;
         this.warmChromeProcess = null;
         this.warmDebugPort = -1;
+        this.cdpPagesServed.set(0);
         if (proc != null) {
             killProcessAndWait(proc);
         }
@@ -526,16 +563,41 @@ public class HeadlessChromeService {
     }
 
     private void deleteDirectoryQuietly(Path dir) {
-        try (Stream<Path> walk = Files.walk(dir)) {
-            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException e) {
-                    log.debug("Failed deleting temp Chrome file {}: {}", p, e.getMessage());
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                boolean[] locked = {false};
+                try (Stream<Path> walk = Files.walk(dir)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (AccessDeniedException ade) {
+                            locked[0] = true;
+                            log.debug("Temp Chrome file briefly locked {}: {}", p, ade.getMessage());
+                        } catch (IOException e) {
+                            log.debug("Failed deleting temp Chrome file {}: {}", p, e.getMessage());
+                        }
+                    });
+                } catch (Exception e) {
+                    log.debug("Failed walking temp Chrome profile dir {}: {}", dir, e.getMessage());
                 }
-            });
-        } catch (Exception e) {
-            log.debug("Failed walking temp Chrome profile dir {}: {}", dir, e.getMessage());
+                if (!Files.exists(dir) || !locked[0]) {
+                    return;
+                }
+                try {
+                    Thread.sleep(150L * (attempt + 1));
+                } catch (InterruptedException ie) {
+                    wasInterrupted = true;
+                    break;
+                }
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

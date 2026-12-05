@@ -21,6 +21,10 @@
                 } else {
                     this.refreshMap(false);
                 }
+                if (typeof this.showToast === 'function') {
+                    const label = prop.address || prop.title || listingId;
+                    this.showToast(updated.shortlisted ? ('⭐ Shortlisted ' + label) : ('Removed from Shortlist: ' + label));
+                }
             } catch (e) {
                 console.warn('Shortlist update failed', e);
                 this.rankStatus = 'Shortlist update failed: ' + (e.message || 'error');
@@ -47,6 +51,23 @@
                 }
                 await this.loadWorkflowSummary();
                 await this.runRanker();
+                if (typeof this.showToast === 'function') {
+                    const label = prop.address || prop.title || listingId;
+                    if (updated.hidden) {
+                        this.showToast('Dismissed ' + label, {
+                            actionLabel: 'Undo',
+                            durationMs: 6000,
+                            onAction: async () => {
+                                await Api.updateWorkflow(listingId, { hidden: false });
+                                await this.loadWorkflowSummary();
+                                await this.runRanker();
+                                this.showToast('Restored ' + label);
+                            }
+                        });
+                    } else {
+                        this.showToast('Restored ' + label);
+                    }
+                }
             } catch (e) {
                 console.warn('Hide toggle failed', e);
                 this.rankStatus = 'Hide toggle failed: ' + (e.message || 'error');
@@ -64,17 +85,28 @@
                 if (this.compareIds.length === 0) {
                     this.showCompareModal = false;
                 }
+                if (typeof this.showToast === 'function') {
+                    this.showToast('Removed from Compare (' + this.compareIds.length + '/4)');
+                }
             } else {
+                let replacedOldest = false;
                 if (this.compareIds.length >= 4) {
                     this.compareIds.shift();
+                    replacedOldest = true;
                 }
                 this.compareIds.push(prop.listingId);
                 this.compareCache[prop.listingId] = prop;
+                if (typeof this.showToast === 'function') {
+                    this.showToast(replacedOldest
+                        ? ('⚖️ Compare full (4/4) — replaced oldest')
+                        : ('⚖️ Added to Compare (' + this.compareIds.length + '/4)'));
+                }
             }
         },
 
         clearComparison() {
             this.compareIds = [];
+            this.compareCache = {};
             this.showCompareModal = false;
         },
 
@@ -93,10 +125,32 @@
             }
         },
 
+        isSavingWorkflow(listingId) {
+            if (!listingId) return false;
+            return !!(this.savingWorkflowByListing && this.savingWorkflowByListing[listingId]);
+        },
+
+        isHrAnalyzing(listingId) {
+            if (!listingId) return false;
+            return !!(this.hrAnalyzingByListing && this.hrAnalyzingByListing[listingId]);
+        },
+
+        setListingBusyFlag(mapName, listingId, busy) {
+            const current = this[mapName] || {};
+            const next = Object.assign({}, current);
+            if (busy) {
+                next[listingId] = true;
+            } else {
+                delete next[listingId];
+            }
+            this[mapName] = next;
+        },
+
         async saveModalWorkflow() {
             if (!this.selectedProperty) return;
             const listingId = this.selectedProperty.listingId;
-            this.savingWorkflow = true;
+            if (this.isSavingWorkflow(listingId)) return;
+            this.setListingBusyFlag('savingWorkflowByListing', listingId, true);
             this.workflowSavedMsg = '';
             try {
                 const updated = await Api.updateWorkflow(listingId, {
@@ -116,15 +170,16 @@
                     this.workflowSavedMsg = '⚠ Failed to save: ' + e.message;
                 }
             } finally {
-                this.savingWorkflow = false;
+                this.setListingBusyFlag('savingWorkflowByListing', listingId, false);
             }
         },
 
         async onHomeReportFileSelected(event) {
             const file = event && event.target && event.target.files && event.target.files[0];
-            if (!file || !this.selectedProperty || this.hrAnalyzing) return;
+            if (!file || !this.selectedProperty) return;
             const listingId = this.selectedProperty.listingId;
-            this.hrAnalyzing = true;
+            if (this.isHrAnalyzing(listingId)) return;
+            this.setListingBusyFlag('hrAnalyzingByListing', listingId, true);
             this.hrStatusMsg = '';
             this.hrErrorMsg = '';
             try {
@@ -135,15 +190,16 @@
                     this.hrErrorMsg = e.message || 'Could not parse Home Report PDF.';
                 }
             } finally {
-                this.hrAnalyzing = false;
+                this.setListingBusyFlag('hrAnalyzingByListing', listingId, false);
                 if (event && event.target) event.target.value = '';
             }
         },
 
         async analyzePastedHomeReport() {
-            if (this.hrAnalyzing || !this.selectedProperty || !this.hrRawText.trim()) return;
+            if (!this.selectedProperty || !this.hrRawText.trim()) return;
             const listingId = this.selectedProperty.listingId;
-            this.hrAnalyzing = true;
+            if (this.isHrAnalyzing(listingId)) return;
+            this.setListingBusyFlag('hrAnalyzingByListing', listingId, true);
             this.hrStatusMsg = '';
             this.hrErrorMsg = '';
             try {
@@ -157,7 +213,7 @@
                     this.hrErrorMsg = e.message || 'Could not analyze Home Report text.';
                 }
             } finally {
-                this.hrAnalyzing = false;
+                this.setListingBusyFlag('hrAnalyzingByListing', listingId, false);
             }
         },
 

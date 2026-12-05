@@ -1,0 +1,432 @@
+/* Dark Mode Theme Overrides for Glasgow Property AI Agent */
+
+html.dark {
+    color-scheme: dark;
+}
+
+html.dark body {
+    background-color: #020617;
+    color: #e2e8f0;
+}
+
+:where(html.dark) *,
+:where(html.dark) ::before,
+:where(html.dark) ::after {
+    border-color: #334155;
+}
+
+/* Primary surfaces & neutral cards */
+html.dark .bg-white {
+    background-color: #0f172a;
+}
+
+html.dark .bg-white\/80,
+html.dark .bg-white\/70 {
+    background-color: rgba(15, 23, 42, 0.88);
+}
+
+html.dark .bg-slate-50 {
+    background-color: #1e293b;
+}
+
+html.dark .bg-slate-50\/70 {
+    background-color: rgba(30, 41, 59, 0.8);
+}
+
+html.dark .bg-slate-100 {
+    background-color: #1e293b;
+}
+
+html.dark .bg-slate-200 {
+    background-color: #334155;
+}
+
+html.dark .hover\:bg-slate-100:hover,
+html.dark .hover\:bg-slate-200:hover {
+    background-color: #334155;
+}
+
+html.dark .hover\:bg-slate-300:hover {
+    background-color: #475569;
+}
+
+html.dark .bg-slate-900\/75,
+html.dark .bg-slate-900\/80 {
+    background-color: rgba(2, 6, 23, 0.86);
+}
+
+/* Light-surface dark buttons & rank pills */
+html.dark main button.bg-slate-900,
+html.dark [role="dialog"] button.bg-slate-900 {
+    background-color: #4f46e5;
+    border-color: #6366f1;
+    color: #ffffff;
+}
+
+html.dark main button.bg-slate-900:hover,
+html.dark [role="dialog"] button.bg-slate-900:hover,
+html.dark main button.hover\:bg-slate-800:hover,
+html.dark [role="dialog"] button.hover\:bg-slate-800:hover {
+    background-color: #4338ca;
+}
+
+html.dark span.bg-slate-900 {
+    background-color: #334155;
+    border: 1px solid #475569;
+    color: #f8fafc;
+}
+
+/* Semantic search gradient stops */
+html.dark .from-indigo-50\/80 {
+    --tw-gradient-from: rgba(49, 46, 129, 0.28);
+    --tw-gradient-to: rgba(49, 46, 129, 0);
+    --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+}
+
+html.dark .via-slate-50 {
+    --tw-gradient-to: rgba(30, 41, 59, 0);
+    --tw-gradient-stops: var(--tw-gradient-from), rgba(30, 41, 59, 0.92), var(--tw-gradient-to);
+}
+
+html.dark .to-indigo-50\/80 {
+    --tw-gradient-to: rgba(49, 46, 129, 0.28);
+}
+
+/* Soft tinted panels & badges */
+html.dark .bg-indigo-50,
+html.dark .bg-indigo-50\/80 {
+    background-color: rgba(49, 46, 129, 0.28);
+}
+
+html.dark .bg-indigo-100 {
+    background-color: rgba(67, 56, 202, 0.38);
+}
+
+html.dark .hover\:bg-indigo-50:hover,
+html.dark .hover\:bg-indigo-50\/40:hover {
+    background-color: rgba(49, 46, 129, 0.36);
+}
+
+html.dark .hover\:bg-indigo-100:hover {
+    background-color: rgba(67, 56, 202, 0.5);
+}
+
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/60 {
+    background-color: rgba(6, 78, 59, 0.3);
+}
+
+html.dark .bg-emerald-100,
+html.dark .bg-emerald-100\/90 {
+    background-color: rgba(6, 95, 70, 0.48);
+}
+
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/60,
+html.dark .bg-amber-50\/80 {
+    background-color: rgba(120, 53, 15, 0.28);
+}
+
+html.dark .bg-amber-100,
+html.dark .bg-amber-100\/90 {
+    background-color: rgba(146, 64, 14, 0.45);
+}
+
+html.dark .hover\:bg-amber-50:hover {
+    background-color: rgba(120, 53, 15, 0.38);
+}
+
+html.dark .hover\:bg-amber-100:hover {
+    background-color: rgba(146, 64, 14, 0.55);
+}
+
+html.dark .hover\:bg-amber-200:hover {
+    background-color: rgba(180, 83, 9, 0.6);
+}
+
+html.dark .bg-violet-50,
+html.dark .bg-violet-50\/70 {
+    background-color: rgba(76, 29, 149, 0.28);
+}
+
+html.dark .bg-violet-100 {
+    background-color: rgba(91, 33, 182, 0.42);
+}
+
+html.dark .hover\:bg-violet-100:hover {
+    background-color: rgba(91, 33, 182, 0.54);
+}
+
+html.dark .bg-cyan-50 {
+    background-color: rgba(22, 78, 99, 0.34);
+}
+
+html.dark .bg-cyan-100 {
+    background-color: rgba(14, 116, 144, 0.42);
+}
+
+html.dark .bg-blue-100 {
+    background-color: rgba(30, 58, 138, 0.45);
+}
+
+html.dark .bg-rose-50 {
+    background-color: rgba(136, 19, 55, 0.3);
+}
+
+html.dark .bg-rose-100 {
+    background-color: rgba(159, 18, 57, 0.45);
+}
+
+html.dark .hover\:bg-rose-50:hover {
+    background-color: rgba(136, 19, 55, 0.4);
+}
+
+html.dark .hover\:bg-rose-100:hover {
+    background-color: rgba(159, 18, 57, 0.55);
+}
+
+/* Borders */
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/60,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-300,
+html.dark .border-black\/10 {
+    border-color: #334155;
+}
+
+html.dark .border-indigo-100,
+html.dark .border-indigo-200,
+html.dark .border-indigo-200\/70 {
+    border-color: rgba(99, 102, 241, 0.45);
+}
+
+html.dark .border-emerald-200,
+html.dark .border-emerald-300 {
+    border-color: rgba(16, 185, 129, 0.45);
+}
+
+html.dark .border-amber-200,
+html.dark .border-amber-300,
+html.dark .border-amber-400 {
+    border-color: rgba(245, 158, 11, 0.45);
+}
+
+html.dark .border-violet-200,
+html.dark .border-violet-300 {
+    border-color: rgba(139, 92, 246, 0.45);
+}
+
+html.dark .border-cyan-200,
+html.dark .border-cyan-300 {
+    border-color: rgba(34, 211, 238, 0.4);
+}
+
+html.dark .border-blue-200 {
+    border-color: rgba(96, 165, 250, 0.45);
+}
+
+html.dark .border-rose-200,
+html.dark .border-rose-300 {
+    border-color: rgba(244, 63, 94, 0.45);
+}
+
+/* Text colors (keeps bright dark-surface text intact) */
+html.dark .text-slate-900 {
+    color: #f8fafc;
+}
+
+html.dark .text-slate-800 {
+    color: #e2e8f0;
+}
+
+html.dark .text-slate-700 {
+    color: #cbd5e1;
+}
+
+html.dark .text-slate-600,
+html.dark .text-slate-500 {
+    color: #94a3b8;
+}
+
+html.dark .hover\:text-slate-900:hover,
+html.dark .hover\:text-slate-700:hover {
+    color: #f8fafc;
+}
+
+html.dark .text-indigo-600,
+html.dark .text-indigo-700,
+html.dark .text-indigo-800,
+html.dark .text-indigo-900 {
+    color: #a5b4fc;
+}
+
+html.dark .hover\:text-indigo-600:hover,
+html.dark .hover\:text-indigo-900:hover {
+    color: #c7d2fe;
+}
+
+html.dark .text-emerald-600,
+html.dark .text-emerald-700,
+html.dark .text-emerald-800,
+html.dark .text-emerald-900 {
+    color: #6ee7b7;
+}
+
+html.dark .text-amber-600,
+html.dark .text-amber-700,
+html.dark .text-amber-800,
+html.dark .text-amber-900 {
+    color: #fcd34d;
+}
+
+html.dark .text-violet-700,
+html.dark .text-violet-800,
+html.dark .text-violet-900 {
+    color: #ddd6fe;
+}
+
+html.dark .text-cyan-700,
+html.dark .text-cyan-800 {
+    color: #67e8f9;
+}
+
+html.dark .text-blue-700 {
+    color: #93c5fd;
+}
+
+html.dark .text-rose-600,
+html.dark .text-rose-700,
+html.dark .text-rose-800 {
+    color: #fda4af;
+}
+
+html.dark .hover\:text-rose-600:hover,
+html.dark .hover\:text-rose-700:hover {
+    color: #fecdd3;
+}
+
+/* Form controls */
+html.dark input[type="text"],
+html.dark input[type="number"],
+html.dark select,
+html.dark textarea {
+    background-color: #020617;
+    color: #f1f5f9;
+    border-color: #334155;
+}
+html.dark input[type="text"]:focus,
+html.dark input[type="number"]:focus,
+html.dark select:focus,
+html.dark textarea:focus,
+html.dark input[type="text"]:focus-visible,
+html.dark input[type="number"]:focus-visible,
+html.dark select:focus-visible,
+html.dark textarea:focus-visible {
+    outline: none;
+    border-color: #6366f1;
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.35);
+}
+
+html.dark input[type="text"]:disabled,
+html.dark input[type="number"]:disabled,
+html.dark select:disabled,
+html.dark textarea:disabled,
+html.dark .disabled\:bg-slate-100:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+    color: #64748b;
+}
+
+/* Priority select pills retain distinct color coding in dark mode */
+html.dark select.bg-rose-100 {
+    background-color: rgba(159, 18, 57, 0.48);
+    color: #fda4af;
+    border-color: rgba(244, 63, 94, 0.5);
+}
+
+html.dark select.bg-amber-100 {
+    background-color: rgba(146, 64, 14, 0.48);
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.5);
+}
+
+html.dark select.bg-blue-100 {
+    background-color: rgba(30, 58, 138, 0.5);
+    color: #93c5fd;
+    border-color: rgba(96, 165, 250, 0.5);
+}
+
+html.dark select.bg-slate-200 {
+    background-color: #334155;
+    color: #e2e8f0;
+    border-color: #475569;
+}
+
+html.dark .ai-chat-msg code {
+    background-color: rgba(15, 23, 42, 0.75);
+    color: #93c5fd;
+    padding: 1px 4px;
+    border-radius: 4px;
+}
+
+/* Keep transparent architectural floorplans crisp */
+html.dark img[alt="Floorplan"] {
+    background-color: #ffffff;
+}
+
+/* AI Chat Assistant */
+html.dark .ai-chat-panel {
+    background: #0f172a;
+    border-color: #334155;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+
+html.dark .ai-chat-head {
+    background: #3730a3;
+}
+
+html.dark .ai-chat-body {
+    background: #020617;
+}
+
+html.dark .ai-chat-msg.assistant {
+    background: #1e293b;
+    border-color: #334155;
+    color: #e2e8f0;
+}
+
+html.dark .ai-chat-hints button {
+    background: rgba(67, 56, 202, 0.35);
+    color: #c7d2fe;
+    border-color: rgba(99, 102, 241, 0.45);
+}
+
+html.dark .ai-chat-details-btn {
+    background: rgba(67, 56, 202, 0.35);
+    border-color: rgba(99, 102, 241, 0.45);
+    color: #c7d2fe;
+}
+
+html.dark .ai-chat-live {
+    color: #a5b4fc;
+}
+
+html.dark .ai-chat-live-reply {
+    color: #f1f5f9;
+}
+
+html.dark .ai-chat-foot {
+    background: #0f172a;
+    border-top-color: #334155;
+}
+
+html.dark .ai-chat-foot textarea {
+    background: #020617;
+    border-color: #334155;
+    color: #f1f5f9;
+}

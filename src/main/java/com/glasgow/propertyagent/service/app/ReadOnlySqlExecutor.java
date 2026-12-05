@@ -236,7 +236,9 @@ public class ReadOnlySqlExecutor {
                 c.setReadOnly(true);        // must precede setAutoCommit(false): pgjdbc then issues BEGIN READ ONLY
                 c.setAutoCommit(false);
                 try (Statement st = c.createStatement()) {
+                    st.execute("SET TRANSACTION READ ONLY");
                     st.execute("SET LOCAL statement_timeout = " + timeoutMs);
+                    st.setFetchSize(maxRows + 1);
                     st.setMaxRows(maxRows + 1);
                     try (ResultSet rs = st.executeQuery(sql)) {
                         QueryResult result = readResult(rs, start);
@@ -247,7 +249,8 @@ public class ReadOnlySqlExecutor {
                 }
             } finally {
                 try { c.rollback(); } catch (Exception ex) { log.debug("Read-only rollback notice: {}", ex.getMessage()); }
-                try { c.setAutoCommit(oldAutoCommit); c.setReadOnly(oldReadOnly); } catch (Exception ex) { log.debug("Connection restore notice: {}", ex.getMessage()); }
+                try { c.setAutoCommit(oldAutoCommit); } catch (Exception ex) { log.debug("Connection autoCommit restore notice: {}", ex.getMessage()); }
+                try { c.setReadOnly(oldReadOnly); } catch (Exception ex) { log.debug("Connection readOnly restore notice: {}", ex.getMessage()); }
             }
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - start;

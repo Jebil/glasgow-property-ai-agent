@@ -222,5 +222,109 @@ class FrontendAssetsRegressionTest {
 
         assertTrue(appJs.contains("cancellingJob:") && appJs.contains("fetchEmbeddingStats()") && appJs.contains("scrapeBannerClasses()"),
             "app.js must track cancellingJob, refresh embedding stats on completion, and provide CSS class helpers");
+        assertTrue(appJs.contains("mobileFiltersOpen:") && appJs.contains("mobileFilterSummary()"),
+            "app.js must expose mobile filter collapse state and summary helper");
+    }
+
+    @Test
+    void pwaManifestIconAndMobileViewportAssetsExist() throws Exception {
+        Path manifest = Path.of("src/main/resources/static/manifest.json");
+        Path icon = Path.of("src/main/resources/static/img/icon.svg");
+        assertTrue(Files.exists(manifest), "PWA manifest.json must exist");
+        assertTrue(Files.exists(icon), "PWA app icon.svg must exist");
+
+        String manifestJson = Files.readString(manifest);
+        assertTrue(manifestJson.contains("\"display\": \"standalone\"") && manifestJson.contains("/img/icon.svg"),
+            "manifest.json must declare standalone display and icon.svg");
+
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        assertTrue(html.contains("/manifest.json"), "index.html must link to /manifest.json");
+        assertTrue(html.contains("viewport-fit=cover"), "index.html viewport meta must include viewport-fit=cover");
+    }
+
+    @Test
+    void darkModeAssetsAndToggleSafeguardsExist() throws Exception {
+        Path darkCssPath = Path.of("src/main/resources/static/css/dark-mode.css");
+        assertTrue(Files.exists(darkCssPath), "dark-mode.css must exist");
+        String darkCss = Files.readString(darkCssPath);
+        assertTrue(darkCss.contains("html.dark") && darkCss.contains(".ai-chat-panel"),
+            "dark-mode.css must style html.dark and .ai-chat-panel");
+
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        assertTrue(html.contains("/css/dark-mode.css"), "index.html must include /css/dark-mode.css");
+        assertTrue(html.contains("glasgow_property_theme_v1"), "index.html must include FOUC prevention script");
+        assertTrue(html.contains("toggleDarkMode()"), "index.html must expose dark mode toggle button");
+
+        String appJs = Files.readString(Path.of("src/main/resources/static/js/app.js"));
+        String stateJs = Files.readString(Path.of("src/main/resources/static/js/state.js"));
+        assertTrue(appJs.contains("darkMode:") && appJs.contains("toggleDarkMode()"),
+            "app.js must define darkMode state and toggleDarkMode()");
+        assertTrue(stateJs.contains("loadPersistedTheme") && stateJs.contains("savePersistedTheme"),
+            "state.js must persist dark/light theme preference");
+    }
+
+    @Test
+    void paginationControlsAndHelpersExist() throws Exception {
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        String appJs = Files.readString(Path.of("src/main/resources/static/js/app.js"));
+        String stateJs = Files.readString(Path.of("src/main/resources/static/js/state.js"));
+
+        assertTrue(html.contains("paginatedResults()"), "Leaderboard must iterate over paginatedResults()");
+        assertTrue(html.contains("pageStartIndex() + index + 1"), "Leaderboard rank badges must reflect global index");
+        assertTrue(html.contains("visiblePageNumbers()") && html.contains("goToPage(") && html.contains("onPageSizeChange()"),
+            "index.html must expose pagination controls and page-size selector");
+
+        assertTrue(appJs.contains("currentPage:") && appJs.contains("pageSize:")
+            && appJs.contains("paginatedResults()") && appJs.contains("totalPages()")
+            && appJs.contains("visiblePageNumbers()") && appJs.contains("goToPage("),
+            "app.js must define pagination state and helpers");
+
+        assertTrue(stateJs.contains("loadPersistedPageSize") && stateJs.contains("savePersistedPageSize"),
+            "state.js must persist preferred page size");
+    }
+
+    @Test
+    void collapsiblePanesAndPersistenceSafeguardsExist() throws Exception {
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        String appJs = Files.readString(Path.of("src/main/resources/static/js/app.js"));
+        String stateJs = Files.readString(Path.of("src/main/resources/static/js/state.js"));
+
+        assertTrue(html.contains("togglePane('sidebarCollapsed')"), "Desktop sidebar collapse toggle must exist");
+        assertTrue(html.contains("togglePane('showCriteriaPane')"), "Criteria pane collapse toggle must exist");
+        assertTrue(html.contains("togglePane('showSuggestedChips')"), "Suggested criteria accordion toggle must exist");
+        assertTrue(html.contains("togglePane('showTransitSection')"), "Transit section accordion toggle must exist");
+        assertTrue(html.contains("togglePane('showScrapeSection')"), "Scrape section accordion toggle must exist");
+        assertTrue(html.contains("lg:col-span-12"), "Main section must expand to 12 columns when sidebar is collapsed");
+
+        assertTrue(appJs.contains("sidebarCollapsed:") && appJs.contains("showCriteriaPane:")
+            && appJs.contains("togglePane(") && appJs.contains("persistPaneState()"),
+            "app.js must define collapsible pane states and toggle/persistence methods");
+        assertTrue(stateJs.contains("loadPersistedPaneState") && stateJs.contains("savePersistedPaneState"),
+            "state.js must persist collapsible pane preferences");
+    }
+
+    @Test
+    void uxPass1AndPass2SafeguardsExist() throws Exception {
+        String html = Files.readString(Path.of("src/main/resources/static/index.html"));
+        String appJs = Files.readString(Path.of("src/main/resources/static/js/app.js"));
+        String stateJs = Files.readString(Path.of("src/main/resources/static/js/state.js"));
+        String chatJs = Files.readString(Path.of("src/main/resources/static/js/chat.js"));
+        String mapJs = Files.readString(Path.of("src/main/resources/static/js/map.js"));
+        String darkCss = Files.readString(Path.of("src/main/resources/static/css/dark-mode.css"));
+
+        assertTrue(stateJs.contains("loadPersistedFilters") && stateJs.contains("savePersistedFilters"),
+            "state.js must persist user search filters");
+        assertTrue(appJs.contains("filteredAndSortedResults()") && appJs.contains("showToast(")
+            && appJs.contains("stepModalPhoto(") && appJs.contains("activeFilterChips()")
+            && appJs.contains("hasRankedOnce:") && appJs.contains("compactCards:"),
+            "app.js must provide sort/filter, toasts, carousel, active filter chips, compact mode, and initial load guard");
+        assertTrue(chatJs.contains("formatChatMessage("), "chat.js must safely format markdown in AI replies");
+        assertTrue(mapJs.contains("hit.kind === 'station'"), "map.js must support tap-to-inspect station/subway pins");
+        assertTrue(darkCss.contains("select.bg-rose-100"), "dark-mode.css must preserve priority select colors");
+
+        assertTrue(html.contains("filteredAndSortedResults()") && html.contains("stepModalPhoto(")
+            && html.contains("activeFilterChips()") && html.contains("hasRankedOnce")
+            && html.contains("formatChatMessage(") && html.contains("Open Comparison"),
+            "index.html must wire Pass 1 and Pass 2 UX controls");
     }
 }

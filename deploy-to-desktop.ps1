@@ -1,3 +1,10 @@
+$ErrorActionPreference = "Stop"
+
+$RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not (Test-Path (Join-Path $RepoDir "pom.xml"))) {
+    $RepoDir = "C:\Dev\glasgow-property-ai-agent"
+}
+
 $desktops = @(
     [Environment]::GetFolderPath('Desktop'),
     "$env:USERPROFILE\Desktop",
@@ -9,25 +16,30 @@ foreach ($desktop in $desktops) {
     
     # 1. Copy run-app.ps1 and unblock
     $destPs1 = Join-Path $desktop "run-app.ps1"
-    Copy-Item "C:\Dev\glasgow-property-ai-agent\run-app.ps1" -Destination $destPs1 -Force
+    Copy-Item (Join-Path $RepoDir "run-app.ps1") -Destination $destPs1 -Force
     Unblock-File $destPs1 -ErrorAction SilentlyContinue
     
     # 2. Copy Start-Glasgow-Property-Agent.cmd (one-click batch launcher)
     $destCmd = Join-Path $desktop "Start-Glasgow-Property-Agent.cmd"
-    Copy-Item "C:\Dev\glasgow-property-ai-agent\run-app.cmd" -Destination $destCmd -Force
+    Copy-Item (Join-Path $RepoDir "run-app.cmd") -Destination $destCmd -Force
+    Unblock-File $destCmd -ErrorAction SilentlyContinue
     
     # 3. Create Windows Shortcut (.lnk)
     $wsh = New-Object -ComObject WScript.Shell
-    $shortcutPath = Join-Path $desktop "Glasgow Property AI Agent.lnk"
-    $shortcut = $wsh.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = "powershell.exe"
-    $shortcut.Arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "C:\Dev\glasgow-property-ai-agent\run-app.ps1"'
-    $shortcut.WorkingDirectory = "C:\Dev\glasgow-property-ai-agent"
-    $shortcut.Description = "Launch Glasgow Property AI Agent"
-    if (Test-Path "C:\Program Files\Google\Chrome\Application\chrome.exe") {
-        $shortcut.IconLocation = "C:\Program Files\Google\Chrome\Application\chrome.exe,0"
+    try {
+        $shortcutPath = Join-Path $desktop "Glasgow Property AI Agent.lnk"
+        $shortcut = $wsh.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = "powershell.exe"
+        $shortcut.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $RepoDir 'run-app.ps1')`""
+        $shortcut.WorkingDirectory = $RepoDir
+        $shortcut.Description = "Launch Glasgow Property AI Agent"
+        if (Test-Path "C:\Program Files\Google\Chrome\Application\chrome.exe") {
+            $shortcut.IconLocation = "C:\Program Files\Google\Chrome\Application\chrome.exe,0"
+        }
+        $shortcut.Save()
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wsh) | Out-Null
     }
-    $shortcut.Save()
     
     Write-Host "[OK] Desktop items successfully created at $desktop"
 }

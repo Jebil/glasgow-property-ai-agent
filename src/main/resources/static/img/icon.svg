@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Glasgow Property AI Agent Icon">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <path d="M92 246 L256 112 L420 246 L388 246 L388 394 C388 405 379 414 368 414 L144 414 C133 414 124 405 124 394 L124 246 Z" fill="#ffffff" fill-opacity="0.96"/>
+  <rect x="218" y="302" width="76" height="112" rx="10" fill="#1e1b4b"/>
+  <rect x="156" y="256" width="44" height="44" rx="8" fill="#c7d2fe"/>
+  <rect x="312" y="256" width="44" height="44" rx="8" fill="#c7d2fe"/>
+  <path d="M372 78 C332 78 300 110 300 150 C300 202 372 262 372 262 C372 262 444 202 444 150 C444 110 412 78 372 78 Z" fill="url(#pin)" stroke="#0f172a" stroke-width="10"/>
+  <circle cx="372" cy="148" r="24" fill="#ffffff"/>
+</svg>

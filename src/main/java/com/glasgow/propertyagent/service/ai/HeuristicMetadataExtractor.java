@@ -105,6 +105,67 @@ public class HeuristicMetadataExtractor {
         Pattern.CASE_INSENSITIVE
     );
 
+    private static final Pattern LOWER_EXPLICIT_EPC_PATTERN = Pattern.compile(
+        "\\bepc\\s+(?:rating|band|grade)\\s*(?:is|of|:|-|–)\\s*([a-g])\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern WALKIN_CONDITION_PATTERN = Pattern.compile(
+        "\\b(?:walk[-\\s]+in\\s+(?:condition|order|decorative\\s+order)|move[-\\s]+in\\s+(?:condition|order)|"
+        + "walk[-\\s]+in(?!\\s+(?:shower|wet\\s*room|wardrobe|closet|cupboard|pantry|larder|bay))|"
+        + "immaculate(?:ly\\s+presented)?|show\\s+home\\s+condition)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern RENOVATION_NEEDED_PATTERN = Pattern.compile(
+        "\\b(?:renovation|modernisation|modernization|in\\s+need\\s+of\\s+upgrade|requires\\s+upgrading|"
+        + "requiring\\s+upgrading|full\\s+refurbishment)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern PATIO_FRENCH_PATTERN = Pattern.compile(
+        "\\b(?:french\\s+doors?|patio\\s+doors?|bi[-\\s]?fold(?:ing)?\\s+doors?|sliding\\s+doors?|"
+        + "doors?\\s+opening\\s+directly\\s+onto|direct\\s+access\\s+to\\s+the\\s+rear\\s+garden)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern ENCLOSED_GARDEN_PATTERN = Pattern.compile(
+        "\\b(?:enclosed|fenced|child[-\\s]*safe|private\\s+rear\\s+garden|secure\\s+rear\\s+garden)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern EXTENSION_POTENTIAL_PATTERN = Pattern.compile(
+        "\\b(?:extension|generous\\s+plot|corner\\s+plot|substantial\\s+plot|additional\\s+lawn\\s+space\\s+to\\s+the\\s+side)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern SOLAR_PATTERN = Pattern.compile("\\bsolar\\b", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern GAS_HEATING_PATTERN = Pattern.compile(
+        "\\b(?:gas\\s+central\\s+heating|gas\\s+heating|gch)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern HEAT_PUMP_PATTERN = Pattern.compile(
+        "\\b(?:heat\\s+pump|air\\s+source)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern ELECTRIC_HEATING_PATTERN = Pattern.compile(
+        "\\b(?:electric\\s+heating|electric\\s+storage)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern DISTRICT_HEATING_PATTERN = Pattern.compile(
+        "\\bdistrict\\s+heating\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern ORIENT_SW_PATTERN = Pattern.compile("\\bsouth[-\\s]+west(?:\\s+facing)?\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_SE_PATTERN = Pattern.compile("\\bsouth[-\\s]+east(?:\\s+facing)?\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_NW_PATTERN = Pattern.compile("\\bnorth[-\\s]+west[-\\s]+facing\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_NE_PATTERN = Pattern.compile("\\bnorth[-\\s]+east[-\\s]+facing\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_W_PATTERN = Pattern.compile("\\bwest[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_E_PATTERN = Pattern.compile("\\beast[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ORIENT_N_PATTERN = Pattern.compile("\\bnorth[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE);
+
     private static final Pattern DRIVEWAY_2_PATTERN = Pattern.compile(
         "\\b(?:double\\s+(?:monoblock\\s+)?driveway|two[-\\s]+car|2[-\\s]*car|for\\s+(?:2|two)\\s+cars|space\\s+for\\s+(?:2|two)\\s+(?:cars|vehicles)|multiple\\s+(?:cars|vehicles)|several\\s+cars|multi[-\\s]?car|ample\\s+driveway)\\b",
         Pattern.CASE_INSENSITIVE
@@ -194,9 +255,7 @@ public class HeuristicMetadataExtractor {
                 || lower.contains("lounge to the rear") || lower.contains("lounge with french doors")
                 || lower.contains("lounge with patio doors") || lower.contains("lounge with bi-fold")
                 || lower.contains("living room with french doors") || lower.contains("family room to the rear");
-        boolean hasPatioOrFrench = lower.contains("french doors") || lower.contains("patio doors")
-                || lower.contains("bi-fold") || lower.contains("bifold") || lower.contains("sliding doors")
-                || lower.contains("doors opening directly onto") || lower.contains("direct access to the rear garden");
+        boolean hasPatioOrFrench = hasPositiveSignal(rawText, PATIO_FRENCH_PATTERN);
 
         boolean directLivingGarden = loungeRear || ((lower.contains("lounge") && !lower.contains("lounge to front") && !lower.contains("front-facing lounge")) && hasPatioOrFrench && !lower.contains("kitchen/dining area features") && !lower.contains("dining kitchen with french"));
         boolean partialKitchenGarden = !directLivingGarden && hasPatioOrFrench;
@@ -206,23 +265,24 @@ public class HeuristicMetadataExtractor {
         String studySanitized = NON_RESIDENTIAL_OFFICE_PATTERN.matcher(rawText).replaceAll(" ");
         boolean study = hasPositiveSignal(studySanitized, STUDY_WORD_PATTERN);
 
-        boolean enclosed = lower.contains("enclosed") || lower.contains("fenced") || lower.contains("child-safe")
-                || lower.contains("private rear garden") || lower.contains("secure rear garden");
-        boolean extensionPotential = lower.contains("extension") || lower.contains("generous plot")
-                || lower.contains("corner plot") || lower.contains("substantial plot") || lower.contains("additional lawn space to the side");
+        boolean enclosed = hasPositiveSignal(rawText, ENCLOSED_GARDEN_PATTERN);
+        boolean extensionPotential = hasPositiveSignal(rawText, EXTENSION_POTENTIAL_PATTERN);
 
         String orientation = extractGardenOrientation(rawText);
+
+        boolean needsRenovation = hasPositiveSignal(rawText, RENOVATION_NEEDED_PATTERN);
+        boolean walkInModern = !needsRenovation && hasPositiveSignal(rawText, WALKIN_CONDITION_PATTERN);
 
         List<String> highlights = new ArrayList<>();
         if (lower.contains("cul-de-sac") || lower.contains("cul de sac")) highlights.add("Quiet cul-de-sac setting");
         if (orientation.startsWith("South") || hasPositiveSignal(rawText, SOUTH_GARDEN_PATTERN)) {
             highlights.add("South-facing / sunny rear garden");
         }
-        if (lower.contains("walk-in") || lower.contains("immaculate") || lower.contains("show home condition")) highlights.add("Walk-in modern condition");
+        if (walkInModern) highlights.add("Walk-in modern condition");
         if (hasPatioOrFrench) highlights.add("Patio / French doors to rear garden");
         if (utility) highlights.add("Dedicated utility room");
         if (study) highlights.add("Dedicated home office / study");
-        if (lower.contains("solar")) highlights.add("Solar panels installed");
+        if (hasPositiveSignal(rawText, SOLAR_PATTERN)) highlights.add("Solar panels installed");
         if (hasPositiveSignal(rawText, DRIVEWAY_GENERAL_PATTERN)) highlights.add("Private driveway");
         if (hasPositiveSignal(rawText, EV_CHARGER_PATTERN)) highlights.add("EV charger installed");
         if (lower.contains("fitted wardrobe") || lower.contains("built-in wardrobe") || lower.contains("integrated wardrobe") || lower.contains("sliding wardrobe") || lower.contains("fitted robe")) highlights.add("Fitted / built-in wardrobes");
@@ -247,11 +307,7 @@ public class HeuristicMetadataExtractor {
             }
         }
         if (epcRating == null) {
-            // Also accept explicit lowercase band after explicit "epc rating:" / "epc band "
-            Matcher lowerExplicit = Pattern.compile(
-                "\\bepc\\s+(?:rating|band|grade)\\s*(?:is|of|:|-|–)\\s*([a-g])\\b",
-                Pattern.CASE_INSENSITIVE
-            ).matcher(rawText);
+            Matcher lowerExplicit = LOWER_EXPLICIT_EPC_PATTERN.matcher(rawText);
             while (lowerExplicit.find()) {
                 if (!isNegatedMatch(rawText, lowerExplicit.start())) {
                     epcRating = lowerExplicit.group(1).toUpperCase(Locale.ROOT);
@@ -261,20 +317,19 @@ public class HeuristicMetadataExtractor {
         }
 
         String heatingType = null;
-        if (lower.contains("gas central heating") || lower.contains("gas heating") || lower.contains("gch")) {
+        if (hasPositiveSignal(rawText, GAS_HEATING_PATTERN)) {
             heatingType = "Gas Central Heating";
-        } else if (lower.contains("heat pump") || lower.contains("air source")) {
+        } else if (hasPositiveSignal(rawText, HEAT_PUMP_PATTERN)) {
             heatingType = "Air Source Heat Pump";
-        } else if (lower.contains("electric heating") || lower.contains("electric storage")) {
+        } else if (hasPositiveSignal(rawText, ELECTRIC_HEATING_PATTERN)) {
             heatingType = "Electric";
-        } else if (lower.contains("district heating")) {
+        } else if (hasPositiveSignal(rawText, DISTRICT_HEATING_PATTERN)) {
             heatingType = "District Heating";
         }
 
-        String condition = (lower.contains("walk-in") || lower.contains("immaculate") || lower.contains("show home"))
-            ? "Walk-in / Modern"
-            : (lower.contains("renovation") || lower.contains("modernisation") || lower.contains("modernization") || lower.contains("in need of upgrade")
-                ? "Needs Renovation" : "Good / Minor Cosmetic");
+        String condition = needsRenovation
+            ? "Needs Renovation"
+            : (walkInModern ? "Walk-in / Modern" : "Good / Minor Cosmetic");
 
         return new ExtractedPropertyMetadata(
             wc,
@@ -346,28 +401,28 @@ public class HeuristicMetadataExtractor {
     }
 
     private static String extractGardenOrientation(String text) {
-        if (hasPositiveSignal(text, Pattern.compile("\\bsouth[-\\s]+west(?:\\s+facing)?\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_SW_PATTERN)) {
             return "South-West";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\bsouth[-\\s]+east(?:\\s+facing)?\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_SE_PATTERN)) {
             return "South-East";
         }
         if (hasPositiveSignal(text, SOUTH_GARDEN_PATTERN)) {
             return "South";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\bnorth[-\\s]+west[-\\s]+facing\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_NW_PATTERN)) {
             return "North-West";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\bnorth[-\\s]+east[-\\s]+facing\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_NE_PATTERN)) {
             return "North-East";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\bwest[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_W_PATTERN)) {
             return "West";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\beast[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_E_PATTERN)) {
             return "East";
         }
-        if (hasPositiveSignal(text, Pattern.compile("\\bnorth[-\\s]+facing(?:\\s+(?:rear\\s+)?garden)?\\b", Pattern.CASE_INSENSITIVE))) {
+        if (hasPositiveSignal(text, ORIENT_N_PATTERN)) {
             return "North";
         }
         return "Unknown";
@@ -526,10 +581,7 @@ public class HeuristicMetadataExtractor {
                     return epcMatcher.group(1).toUpperCase(Locale.ROOT);
                 }
             }
-            Matcher lowerExplicit = Pattern.compile(
-                "\\bepc\\s+(?:rating|band|grade)\\s*(?:is|of|:|-|–)\\s*([a-g])\\b",
-                Pattern.CASE_INSENSITIVE
-            ).matcher(fallbackEvidenceText);
+            Matcher lowerExplicit = LOWER_EXPLICIT_EPC_PATTERN.matcher(fallbackEvidenceText);
             while (lowerExplicit.find()) {
                 if (!isNegatedMatch(fallbackEvidenceText, lowerExplicit.start())) {
                     return lowerExplicit.group(1).toUpperCase(Locale.ROOT);

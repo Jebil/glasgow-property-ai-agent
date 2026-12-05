@@ -99,7 +99,11 @@ public class ScottishOfferAndLbttService {
 
         int asking = Math.max(0, entity.getPriceGbp());
         String qualifier = entity.getPriceQualifier() != null ? entity.getPriceQualifier().toLowerCase(Locale.ROOT) : "";
-        boolean isFixedPrice = qualifier.contains("fixed");
+        boolean isFixedPrice = qualifier.contains("fixed")
+            || qualifier.contains("guide")
+            || qualifier.contains("offers in region")
+            || qualifier.contains("offers in the region")
+            || qualifier.contains("offers around");
 
         // 1. Resolve Home Report valuation: uploaded HR > explicit text mention > conservative asking baseline
         Integer uploadedHr = workflowState != null ? workflowState.homeReportValuationGbp() : null;

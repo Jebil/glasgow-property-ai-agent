@@ -7,6 +7,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReadParam;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -23,13 +26,16 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -52,6 +58,11 @@ public class PropertyMediaService {
 
     private volatile HttpClient httpClient;
     private final ExecutorService downloadExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ScheduledExecutorService streamTimeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "media-stream-timeout");
+        t.setDaemon(true);
+        return t;
+    });
     private final Semaphore concurrencyLimiter = new Semaphore(8);
 
     public record DownloadedMediaBundle(
@@ -100,6 +111,7 @@ public class PropertyMediaService {
 
     @PreDestroy
     public void shutdown() {
+        streamTimeoutScheduler.shutdownNow();
         try {
             downloadExecutor.shutdown();
             if (!downloadExecutor.awaitTermination(3, TimeUnit.SECONDS)) {
@@ -190,29 +202,30 @@ public class PropertyMediaService {
             }
         }
 
-        List<CompletableFuture<Path>> fpFutures = new ArrayList<>();
+        List<Future<Path>> fpFutures = new ArrayList<>();
         int fpIdx = 1;
         for (String fpUrl : uniqueFloorplans) {
             String ext = guessExtension(fpUrl);
             Path target = listingDir.resolve(String.format("floorplan-%02d.%s", fpIdx++, ext));
-            fpFutures.add(CompletableFuture.supplyAsync(() -> downloadIfMissing(fpUrl, target), downloadExecutor));
+            fpFutures.add(downloadExecutor.submit(() -> downloadIfMissing(fpUrl, target)));
         }
 
-        List<CompletableFuture<Path>> photoFutures = new ArrayList<>();
+        List<Future<Path>> photoFutures = new ArrayList<>();
         int photoIdx = 1;
         for (String photoUrl : uniquePhotos) {
             String ext = guessExtension(photoUrl);
             Path target = listingDir.resolve(String.format("photo-%02d.%s", photoIdx++, ext));
-            photoFutures.add(CompletableFuture.supplyAsync(() -> downloadIfMissing(photoUrl, target), downloadExecutor));
+            photoFutures.add(downloadExecutor.submit(() -> downloadIfMissing(photoUrl, target)));
         }
 
+        long bundleDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
         List<Path> savedFloorplans = new ArrayList<>();
         List<String> webFloorplans = new ArrayList<>();
-        collectCompletedPaths(fpFutures, safeId, savedFloorplans, webFloorplans);
+        collectCompletedPaths(fpFutures, safeId, savedFloorplans, webFloorplans, bundleDeadlineNanos);
 
         List<Path> savedPhotos = new ArrayList<>();
         List<String> webPhotos = new ArrayList<>();
-        collectCompletedPaths(photoFutures, safeId, savedPhotos, webPhotos);
+        collectCompletedPaths(photoFutures, safeId, savedPhotos, webPhotos, bundleDeadlineNanos);
 
         // Generate thumbnail from first valid downloaded photo (not strictly index 1 if photo-01 failed)
         if (!savedPhotos.isEmpty()) {
@@ -235,13 +248,15 @@ public class PropertyMediaService {
     }
 
     private static void collectCompletedPaths(
-            List<CompletableFuture<Path>> futures,
+            List<Future<Path>> futures,
             String safeId,
             List<Path> savedPaths,
-            List<String> webUrls) {
+            List<String> webUrls,
+            long bundleDeadlineNanos) {
         for (int i = 0; i < futures.size(); i++) {
+            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(bundleDeadlineNanos - System.nanoTime()));
             try {
-                Path p = futures.get(i).get(35, TimeUnit.SECONDS);
+                Path p = futures.get(i).get(remainingMs, TimeUnit.MILLISECONDS);
                 if (p != null) {
                     savedPaths.add(p);
                     webUrls.add("/property-media/" + safeId + "/" + p.getFileName().toString());
@@ -335,9 +350,10 @@ public class PropertyMediaService {
         }
         BufferedImage img = null;
         BufferedImage thumb = null;
-        Path tmp = thumbTarget.resolveSibling(thumbTarget.getFileName() + ".tmp");
+        Path tmp = null;
         try {
-            img = ImageIO.read(original.toFile());
+            tmp = Files.createTempFile(thumbTarget.getParent(), "thumb-", ".tmp");
+            img = decodeBoundedThumbnailSource(original);
             if (img == null) return;
             int origW = img.getWidth();
             int origH = img.getHeight();
@@ -357,7 +373,9 @@ public class PropertyMediaService {
             ImageIO.write(thumb, "jpg", tmp.toFile());
             Files.move(tmp, thumbTarget, StandardCopyOption.REPLACE_EXISTING);
         } catch (Exception e) {
-            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp thumbnail cleanup failed: {}", cleanupEx.getMessage()); }
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp thumbnail cleanup failed: {}", cleanupEx.getMessage()); }
+            }
             log.debug("Thumbnail generation skipped for {}: {}", original.getFileName(), e.getMessage());
         } finally {
             if (thumb != null) thumb.flush();
@@ -365,8 +383,38 @@ public class PropertyMediaService {
         }
     }
 
+    private static BufferedImage decodeBoundedThumbnailSource(Path original) throws Exception {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(original.toFile())) {
+            if (iis == null) {
+                return null;
+            }
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                return null;
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                if (w <= 0 || h <= 0 || w > 12_000 || h > 12_000 || ((long) w * h) > 64_000_000L) {
+                    log.debug("Rejected oversized image dimensions ({}x{}) for thumbnail {}", w, h, original.getFileName());
+                    return null;
+                }
+                ImageReadParam param = reader.getDefaultReadParam();
+                int subsample = Math.max(1, Math.min(w / 400, h / 400));
+                if (subsample > 1) {
+                    param.setSourceSubsampling(subsample, subsample, 0, 0);
+                }
+                return reader.read(0, param);
+            } finally {
+                reader.dispose();
+            }
+        }
+    }
+
     private Path downloadIfMissing(String url, Path target) {
-        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+        Path tmp = null;
         try {
             if (Files.exists(target) && Files.size(target) > 500) {
                 return target;
@@ -379,6 +427,9 @@ public class PropertyMediaService {
                 URI currentUri = URI.create(url);
                 HttpResponse<InputStream> res = null;
                 for (int hop = 0; hop <= 2; hop++) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedException("Image download interrupted");
+                    }
                     WebSearchClient.assertPublicHttpUri(currentUri);
                     HttpRequest req = HttpRequest.newBuilder(currentUri)
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -410,27 +461,66 @@ public class PropertyMediaService {
                 }
 
                 byte[] bytes;
-                try (InputStream in = res.body()) {
+                final InputStream rawBody = res.body();
+                ScheduledFuture<?> readWatchdog = streamTimeoutScheduler.schedule(() -> {
+                    try {
+                        rawBody.close();
+                    } catch (Exception ignored) {
+                    }
+                }, 15, TimeUnit.SECONDS);
+                try (InputStream in = rawBody) {
                     bytes = readBoundedBytes(in, MAX_IMAGE_BYTES);
+                } finally {
+                    readWatchdog.cancel(false);
                 }
                 if (bytes == null || bytes.length <= 500 || !isValidImageMagicBytes(bytes)) {
                     log.debug("Rejected invalid/oversized image payload (len={}) from {}", bytes == null ? -1 : bytes.length, url);
                     return null;
                 }
+                Path finalTarget = withExtension(target, detectImageExtension(bytes));
+                tmp = Files.createTempFile(finalTarget.getParent(), "media-", ".tmp");
                 Files.write(tmp, bytes);
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-                return target;
+                Files.move(tmp, finalTarget, StandardCopyOption.REPLACE_EXISTING);
+                return finalTarget;
             } finally {
                 concurrencyLimiter.release();
             }
         } catch (InterruptedException ie) {
-            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup on interrupt failed: {}", cleanupEx.getMessage()); }
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup on interrupt failed: {}", cleanupEx.getMessage()); }
+            }
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup failed: {}", cleanupEx.getMessage()); }
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (Exception cleanupEx) { log.debug("Temp image cleanup failed: {}", cleanupEx.getMessage()); }
+            }
             log.debug("Failed downloading image {} -> {}: {}", url, target.getFileName(), e.getMessage());
         }
         return null;
+    }
+
+    private static Path withExtension(Path target, String ext) {
+        String name = target.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String nextName = base + "." + ext;
+        return nextName.equals(name) ? target : target.resolveSibling(nextName);
+    }
+
+    private static String detectImageExtension(byte[] bytes) {
+        if (bytes != null && bytes.length >= 12) {
+            if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') {
+                return "png";
+            }
+            if (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                    && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+                return "webp";
+            }
+            if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') {
+                return "gif";
+            }
+        }
+        return "jpg";
     }
 
     private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws Exception {

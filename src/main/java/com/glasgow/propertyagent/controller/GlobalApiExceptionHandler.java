@@ -77,12 +77,19 @@ public class GlobalApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleUnexpected(Exception ex) {
+        if (isClientAbort(ex)) {
+            log.debug("Client aborted connection before response completed: {}", ex.getMessage());
+            return null;
+        }
         // Standard Spring MVC exceptions (404 no resource, 405, 415, missing params, type mismatch) implement
         // ErrorResponse and carry their own status; never report them as 500 / ERROR stack traces.
         if (ex instanceof org.springframework.web.ErrorResponse er) {
             int code = er.getStatusCode().value();
             log.debug("REST request rejected with HTTP {}: {}", code, ex.getMessage());
-            String msg = code == 404 ? "Not found" : (code == 405 ? "Method not allowed" : "Bad request");
+            HttpStatus resolved = HttpStatus.resolve(code);
+            String msg = code == 404 ? "Not found"
+                : (code == 405 ? "Method not allowed"
+                : (resolved != null ? resolved.getReasonPhrase() : "Request rejected"));
             return ResponseEntity.status(er.getStatusCode()).body(Map.of("error", msg));
         }
         if (ex instanceof org.springframework.web.method.annotation.MethodArgumentTypeMismatchException) {
@@ -92,5 +99,26 @@ public class GlobalApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
             "error", "Internal server error"
         ));
+    }
+
+    private static boolean isClientAbort(Throwable ex) {
+        Throwable cur = ex;
+        for (int depth = 0; cur != null && depth < 12; depth++) {
+            String simpleName = cur.getClass().getSimpleName();
+            if ("ClientAbortException".equals(simpleName) || "AsyncRequestNotUsableException".equals(simpleName)) {
+                return true;
+            }
+            if (cur instanceof java.io.IOException && cur.getMessage() != null) {
+                String lower = cur.getMessage().toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("broken pipe")
+                        || lower.contains("connection reset")
+                        || lower.contains("connection was aborted")
+                        || lower.contains("forcibly closed")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 }

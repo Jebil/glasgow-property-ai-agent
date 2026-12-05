@@ -195,10 +195,10 @@
                 } else {
                     this.chatMessages.push({
                         role: 'assistant',
-                        content: data.reply,
-                        tools: data.toolTrace || [],
-                        actions: data.actions || [],
-                        thinking: data.thinking || '',
+                        content: (data && typeof data.reply === 'string' && data.reply) ? data.reply : 'No response received.',
+                        tools: (data && data.toolTrace) || [],
+                        actions: (data && data.actions) || [],
+                        thinking: (data && data.thinking) || '',
                         showDetails: null
                     });
                 }
@@ -298,6 +298,24 @@
             } else if (action.type === 'clear_session') {
                 this.clearChat();
             }
+        },
+
+        formatChatMessage(text) {
+            if (typeof text !== 'string' || !text) return '';
+            const escaped = text
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+            const codeTokens = [];
+            const withTokens = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
+                const token = '\u0000CODE' + codeTokens.length + '\u0000';
+                codeTokens.push('<code>' + code + '</code>');
+                return token;
+            });
+            const bolded = withTokens.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+            return bolded.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '');
         }
     };
 })(window);

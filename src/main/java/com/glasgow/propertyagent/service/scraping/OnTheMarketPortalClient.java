@@ -195,9 +195,11 @@ public class OnTheMarketPortalClient {
             return new PortalListingCandidate.PageCards(0, 20, List.of());
         }
 
-        String rawTotalDigits = resultsNode.path("totalResults")
-            .asString(resultsNode.path("propertyCount").asString("0"))
-            .replaceAll("[^0-9]", "");
+        String totalRaw = nonBlankText(resultsNode.path("totalResults"), null);
+        if (totalRaw == null) {
+            totalRaw = nonBlankText(resultsNode.path("propertyCount"), "0");
+        }
+        String rawTotalDigits = totalRaw.replaceAll("[^0-9]", "");
         int totalResults = 0;
         if (!rawTotalDigits.isEmpty()) {
             try { totalResults = Integer.parseInt(rawTotalDigits); } catch (NumberFormatException ignored) {}
@@ -208,15 +210,15 @@ public class OnTheMarketPortalClient {
 
         List<PortalListingCandidate> candidates = new ArrayList<>();
         for (JsonNode item : listNode) {
-            String rawId = item.path("id").asString("");
+            String rawId = nonBlankText(item.path("id"), "");
             if (rawId.isBlank()) continue;
 
             int priceGbp = parseSafePriceGbp(item);
-            String qualifier = item.path("price-qualifier").asString("").trim();
+            String qualifier = nonBlankText(item.path("price-qualifier"), "").trim();
 
-            String address = item.path("address").asString("Greater Glasgow");
-            String propTitleRaw = item.path("property-title").asString("");
-            String rawType = item.path("humanised-property-type").asString("");
+            String address = nonBlankText(item.path("address"), "Greater Glasgow");
+            String propTitleRaw = nonBlankText(item.path("property-title"), "");
+            String rawType = nonBlankText(item.path("humanised-property-type"), "");
             String normalizedType = PortalListingCandidate.normalizePropertyType(rawType, propTitleRaw, "");
 
             int bedrooms = item.path("bedrooms").asInt(0);
@@ -246,16 +248,19 @@ public class OnTheMarketPortalClient {
                 }
             }
 
-            String detailsPath = item.path("details-url").asString("/details/" + rawId + "/");
+            String defaultDetailsPath = "/details/" + rawId + "/";
+            String detailsPath = nonBlankText(item.path("details-url"), defaultDetailsPath).trim();
+            if (detailsPath.isBlank()) {
+                detailsPath = defaultDetailsPath;
+            }
             String listingUrl = detailsPath.startsWith("http")
                 ? detailsPath
-                : "https://www.onthemarket.com" + detailsPath;
+                : "https://www.onthemarket.com" + (detailsPath.startsWith("/") ? detailsPath : "/" + detailsPath);
 
-            String coverImg = item.path("cover-image").path("default").asString(DEFAULT_COVER_IMG);
-            if (coverImg.isBlank()) coverImg = DEFAULT_COVER_IMG;
+            String coverImg = nonBlankText(item.path("cover-image").path("default"), DEFAULT_COVER_IMG);
 
             String propTitle = !propTitleRaw.isBlank() ? propTitleRaw : (bedrooms + " bed " + normalizedType);
-            String agentName = item.path("agent").path("name").asString("Local Agent");
+            String agentName = nonBlankText(item.path("agent").path("name"), "Local Agent");
 
             candidates.add(new PortalListingCandidate(
                 "ONTHEMARKET",
@@ -321,14 +326,17 @@ public class OnTheMarketPortalClient {
                         .path("initialReduxState")
                         .path("property");
 
-                    String rawHtmlDesc = prop.path("description").asString("");
-                    String cleanDesc = Jsoup.parse(rawHtmlDesc.replace("<br/>", "\n").replace("<br>", "\n")).text();
+                    String rawHtmlDesc = nonBlankText(prop.path("description"), "");
+                    String cleanDesc = extractParagraphText(rawHtmlDesc);
 
                     List<String> floorplanUrls = new ArrayList<>();
                     JsonNode floorplans = prop.path("floorplans");
                     if (floorplans.isArray() && !floorplans.isEmpty()) {
                         for (JsonNode fp : floorplans) {
-                            String fpUrl = fp.path("largeUrl").asString(fp.path("original").asString(""));
+                            String fpUrl = nonBlankText(fp.path("largeUrl"), null);
+                            if (fpUrl == null) {
+                                fpUrl = nonBlankText(fp.path("original"), "");
+                            }
                             if (!fpUrl.isBlank() && fpUrl.startsWith("http")) {
                                 floorplanUrls.add(fpUrl);
                             }
@@ -340,7 +348,7 @@ public class OnTheMarketPortalClient {
                     JsonNode feats = prop.path("features");
                     if (feats.isArray()) {
                         for (JsonNode f : feats) {
-                            String featText = f.path("feature").asString("");
+                            String featText = nonBlankText(f.path("feature"), "");
                             if (!featText.isBlank()) extraFeatures.add(featText);
                         }
                     }
@@ -349,7 +357,10 @@ public class OnTheMarketPortalClient {
                     JsonNode imagesNode = prop.path("images");
                     if (imagesNode.isArray()) {
                         for (JsonNode img : imagesNode) {
-                            String lg = img.path("largeUrl").asString(img.path("default").asString(""));
+                            String lg = nonBlankText(img.path("largeUrl"), null);
+                            if (lg == null) {
+                                lg = nonBlankText(img.path("default"), "");
+                            }
                             if (!lg.isBlank() && lg.startsWith("http")) {
                                 galleryImages.add(lg);
                             }
@@ -418,5 +429,31 @@ public class OnTheMarketPortalClient {
             .replaceAll("[^a-z0-9]+", "-")
             .replaceAll("^-|-$", "");
         return clean.isBlank() ? "glasgow" : clean;
+    }
+
+    private static String extractParagraphText(String rawHtmlDesc) {
+        if (rawHtmlDesc == null || rawHtmlDesc.isBlank()) return "";
+        String marked = rawHtmlDesc
+            .replaceAll("(?i)<br\\s*/?>", "\n")
+            .replaceAll("(?i)</(?:p|div|li|h[1-6])>", "\n\n")
+            .replaceAll("(?i)<li[^>]*>", "\n• ");
+        org.jsoup.nodes.Document doc = Jsoup.parse(marked);
+        doc.outputSettings(new org.jsoup.nodes.Document.OutputSettings().prettyPrint(false));
+        String whole = doc.body() != null ? doc.body().wholeText() : doc.wholeText();
+        return whole.replaceAll("[ \\t\\r]+", " ")
+            .replaceAll(" *\\n *", "\n")
+            .replaceAll("\\n{3,}", "\n\n")
+            .trim();
+    }
+
+    /**
+     * Jackson 3 NullNode.asString(fallback) returns "" instead of fallback when a field is explicitly null.
+     */
+    private static String nonBlankText(JsonNode node, String fallback) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return fallback;
+        }
+        String text = node.asString("");
+        return text.isBlank() ? fallback : text;
     }
 }

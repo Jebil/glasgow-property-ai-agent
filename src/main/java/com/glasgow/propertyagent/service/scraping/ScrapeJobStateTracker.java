@@ -202,12 +202,12 @@ public class ScrapeJobStateTracker {
                 return;
             }
             lastDispatchedSeq = seq;
-            for (Consumer<RightmoveScraperService.ScrapeJobStatus> listener : listeners) {
-                try {
-                    listener.accept(snapshot);
-                } catch (Exception ex) {
-                    log.debug("SSE listener callback exception: {}", ex.getMessage());
-                }
+        }
+        for (Consumer<RightmoveScraperService.ScrapeJobStatus> listener : listeners) {
+            try {
+                listener.accept(snapshot);
+            } catch (Exception ex) {
+                log.debug("SSE listener callback exception: {}", ex.getMessage());
             }
         }
     }
@@ -249,18 +249,51 @@ public class ScrapeJobStateTracker {
     }
 
     public void releaseJobLock() {
-        stateRef.updateAndGet(cur -> new JobState(
-            false, false, cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
-            cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
-            cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
-            cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
-            cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
-            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
-            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
-            cur.jobStartEpochMs(), cur.jobFinishEpochMs(), cur.statusMessage(),
-            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
-            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
-        ));
+        final boolean[] wasRunning = {false};
+        stateRef.updateAndGet(cur -> {
+            wasRunning[0] = cur.jobRunning();
+            if (!cur.jobRunning()) {
+                return cur;
+            }
+            String type = cur.jobType() != null ? cur.jobType() : "IDLE";
+            boolean isMaintenance = "IDLE".equals(type)
+                || "STARTUP_UPGRADE".equals(type)
+                || "METADATA_RECONCILE".equals(type)
+                || "VECTOR_EMBED_BATCH".equals(type)
+                || type.startsWith("MAINTENANCE_");
+            if (isMaintenance) {
+                long finishMs = System.currentTimeMillis();
+                return new JobState(
+                    false, false, "IDLE", "IDLE", cur.targetCenter(), cur.targetRadiusMiles(),
+                    "", 0, 0, 0, 0, 0, "", "",
+                    "Idle — ready to fetch", 0, 0, 0, 0, 0, 0,
+                    cur.cachedTotalCount(), cur.startedAtStr(), Instant.now().toString(),
+                    cur.jobStartEpochMs(), finishMs, "Idle — no background fetch running.",
+                    cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                    cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+                );
+            }
+            boolean stuckRunning = "RUNNING".equalsIgnoreCase(cur.jobState());
+            String nextState = stuckRunning ? "FAILED" : cur.jobState();
+            String nextMsg = stuckRunning && (cur.statusMessage() == null || cur.statusMessage().toLowerCase(Locale.ROOT).contains("started"))
+                ? "Background job exited unexpectedly before completion."
+                : cur.statusMessage();
+            return new JobState(
+                false, false, cur.jobType(), nextState, cur.targetCenter(), cur.targetRadiusMiles(),
+                cur.currentCorridor(), cur.corridorsCompleted(), cur.corridorsTotal(),
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
+                cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), stuckRunning ? Instant.now().toString() : cur.finishedAtStr(),
+                cur.jobStartEpochMs(), stuckRunning ? System.currentTimeMillis() : cur.jobFinishEpochMs(), nextMsg,
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
+        if (wasRunning[0]) {
+            notifyListeners(true);
+        }
     }
 
     public void cancelJob() {
@@ -355,19 +388,35 @@ public class ScrapeJobStateTracker {
         return getSnapshot();
     }
 
-    public RightmoveScraperService.ScrapeJobStatus beginMaintenanceClearJob() {
+    public RightmoveScraperService.ScrapeJobStatus beginMaintenanceJob(
+            String jobType,
+            String stepMessage,
+            String statusMessage) {
+        String resolvedType = (jobType == null || jobType.isBlank()) ? "MAINTENANCE" : jobType.trim();
+        String resolvedStep = (stepMessage == null || stepMessage.isBlank())
+            ? "Running background maintenance..." : stepMessage;
+        String resolvedStatus = (statusMessage == null || statusMessage.isBlank())
+            ? resolvedStep : statusMessage;
         long nowMs = System.currentTimeMillis();
         String nowStr = Instant.now().toString();
         stateRef.updateAndGet(cur -> new JobState(
-            true, false, "MAINTENANCE_CLEAR", "RUNNING", cur.targetCenter(), cur.targetRadiusMiles(),
+            true, false, resolvedType, "RUNNING", cur.targetCenter(), cur.targetRadiusMiles(),
             "", 0, 0, 0, 0, 0, "", "",
-            "Clearing indexed database & local downloaded media...", 0, 0, 0, 0, 0, 0, cur.cachedTotalCount(),
-            nowStr, "", nowMs, 0L, "Clearing property database & downloaded media...",
+            resolvedStep, 0, 0, 0, 0, 0, 0, cur.cachedTotalCount(),
+            nowStr, "", nowMs, 0L, resolvedStatus,
             cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
             cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
         ));
         notifyListeners(true);
         return getSnapshot();
+    }
+
+    public RightmoveScraperService.ScrapeJobStatus beginMaintenanceClearJob() {
+        return beginMaintenanceJob(
+            "MAINTENANCE_CLEAR",
+            "Clearing indexed database & local downloaded media...",
+            "Clearing property database & downloaded media..."
+        );
     }
 
     public void recordScrapeEnvelope(String centerLocation, double radiusMiles, List<String> propertyTypes, int maxPrice, int minBedrooms) {

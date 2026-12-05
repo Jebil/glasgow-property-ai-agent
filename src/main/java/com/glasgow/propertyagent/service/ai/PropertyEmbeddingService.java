@@ -16,6 +16,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -40,6 +41,8 @@ public class PropertyEmbeddingService {
     private final OllamaApiClient ollamaClient;
     private final String embeddingModel;
     private volatile TransactionTemplate transactionTemplate;
+    private volatile TransactionTemplate readOnlyTransactionTemplate;
+    private final ConcurrentHashMap<String, Object> embedLocks = new ConcurrentHashMap<>();
 
     // SIMP-04: Bounded Caffeine cache for batch criteria vector evaluation (canonical rule -> (listingId -> match))
     private final Cache<String, Map<String, PropertyEmbeddingMatch>> criteriaBatchCache = Caffeine.newBuilder()
@@ -88,6 +91,7 @@ public class PropertyEmbeddingService {
     private final AtomicBoolean embeddingInProgress = new AtomicBoolean(false);
     private final AtomicInteger batchProcessed = new AtomicInteger(0);
     private final AtomicInteger batchTotal = new AtomicInteger(0);
+    private volatile Set<String> supportedPgHnswSettings;
 
     public record ChunkRecord(
             String chunkType,
@@ -118,7 +122,15 @@ public class PropertyEmbeddingService {
 
     @Autowired(required = false)
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
-        this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+        if (transactionManager != null) {
+            this.transactionTemplate = new TransactionTemplate(transactionManager);
+            TransactionTemplate ro = new TransactionTemplate(transactionManager);
+            ro.setReadOnly(true);
+            this.readOnlyTransactionTemplate = ro;
+        } else {
+            this.transactionTemplate = null;
+            this.readOnlyTransactionTemplate = null;
+        }
     }
 
     public boolean isEmbeddingInProgress() {
@@ -206,12 +218,13 @@ public class PropertyEmbeddingService {
             });
 
             if (!map.isEmpty()) {
-                criteriaBatchCache.put(canonicalKey, map);
+                Map<String, PropertyEmbeddingMatch> frozen = Map.copyOf(map);
+                criteriaBatchCache.put(canonicalKey, frozen);
                 negativeCriteriaCache.invalidate(canonicalKey);
-            } else {
-                negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
+                return frozen;
             }
-            return map;
+            negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
+            return Map.of();
         } catch (Exception e) {
             log.warn("Batch criteria query failed for '{}': {}", lexicalQuery, e.getMessage());
             negativeCriteriaCache.put(canonicalKey, Boolean.TRUE);
@@ -229,9 +242,23 @@ public class PropertyEmbeddingService {
      * when a property's asking price or price qualifier changes during a delta scrape.
      * Marks chunks stale when Ollama is offline so the next embed pass refreshes them automatically.
      */
+    public void markOverviewEmbeddingStale(String listingId) {
+        if (listingId == null || listingId.isBlank() || jdbcTemplate == null) {
+            return;
+        }
+        try {
+            jdbcTemplate.update(
+                "UPDATE property_embeddings SET embedding_stale = TRUE WHERE listing_id = ? AND chunk_type = 'OVERVIEW'",
+                listingId
+            );
+            clearCriteriaBatchCache();
+        } catch (Exception e) {
+            log.debug("[{}] Failed marking OVERVIEW embedding stale: {}", listingId, e.getMessage());
+        }
+    }
+
     public void syncOverviewPriceChange(String listingId, int newPriceGbp, String newQualifier) {
         if (listingId == null || listingId.isBlank() || jdbcTemplate == null) return;
-        clearCriteriaBatchCache();
         try {
             List<String> existingTexts = jdbcTemplate.query(
                 "SELECT chunk_text FROM property_embeddings WHERE listing_id = ? AND chunk_type = 'OVERVIEW'",
@@ -262,6 +289,7 @@ public class PropertyEmbeddingService {
                     updatedText, listingId
                 );
             }
+            clearCriteriaBatchCache();
         } catch (Exception e) {
             log.debug("[{}] Overview embedding price sync skipped: {}", listingId, e.getMessage());
         }
@@ -297,13 +325,40 @@ public class PropertyEmbeddingService {
         return combined;
     }
 
+    private Set<String> getSupportedPgHnswSettings() {
+        Set<String> cached = supportedPgHnswSettings;
+        if (cached != null) {
+            return cached;
+        }
+        Set<String> found = Set.of();
+        if (jdbcTemplate != null) {
+            try {
+                List<String> names = jdbcTemplate.queryForList(
+                    "SELECT name FROM pg_settings WHERE name IN ('hnsw.iterative_scan', 'hnsw.ef_search')",
+                    String.class
+                );
+                found = names != null ? Set.copyOf(names) : Set.of();
+            } catch (Exception e) {
+                log.debug("Could not probe pg_settings for pgvector HNSW options: {}", e.getMessage());
+                found = Set.of();
+            }
+        }
+        supportedPgHnswSettings = found;
+        return found;
+    }
+
     private <T> T executeWithHnswScan(Supplier<T> queryAction) {
-        if (transactionTemplate != null) {
-            return transactionTemplate.execute(status -> {
-                try {
+        TransactionTemplate roTemplate = this.readOnlyTransactionTemplate != null
+            ? this.readOnlyTransactionTemplate
+            : this.transactionTemplate;
+        if (roTemplate != null) {
+            Set<String> supported = getSupportedPgHnswSettings();
+            return roTemplate.execute(status -> {
+                if (supported.contains("hnsw.iterative_scan")) {
                     jdbcTemplate.execute("SET LOCAL hnsw.iterative_scan = relaxed_order");
+                }
+                if (supported.contains("hnsw.ef_search")) {
                     jdbcTemplate.execute("SET LOCAL hnsw.ef_search = 200");
-                } catch (Exception ignored) {
                 }
                 return queryAction.get();
             });
@@ -344,23 +399,30 @@ public class PropertyEmbeddingService {
             batchArgs.add(new Object[]{listingId, chunk.chunkType(), chunk.chunkText(), chunk.imageRef(), vectorToString(vec)});
         }
 
+        Object listingLock = embedLocks.computeIfAbsent(listingId, k -> new Object());
         try {
-            Runnable writeAction = () -> {
-                jdbcTemplate.update("DELETE FROM property_embeddings WHERE listing_id = ?", listingId);
-                String sql = "INSERT INTO property_embeddings (listing_id, chunk_type, chunk_text, image_ref, embedding, embedding_stale) VALUES (?, ?, ?, ?, ?::vector, FALSE)";
-                jdbcTemplate.batchUpdate(sql, batchArgs);
-            };
-            if (transactionTemplate != null) {
-                transactionTemplate.executeWithoutResult(status -> writeAction.run());
-            } else {
-                writeAction.run();
+            synchronized (listingLock) {
+                Runnable writeAction = () -> {
+                    jdbcTemplate.update("DELETE FROM property_embeddings WHERE listing_id = ?", listingId);
+                    String sql = "INSERT INTO property_embeddings (listing_id, chunk_type, chunk_text, image_ref, embedding, embedding_stale) VALUES (?, ?, ?, ?, ?::vector, FALSE)";
+                    jdbcTemplate.batchUpdate(sql, batchArgs);
+                };
+                if (transactionTemplate != null) {
+                    transactionTemplate.executeWithoutResult(status -> writeAction.run());
+                } else {
+                    writeAction.run();
+                }
             }
-            clearCriteriaBatchCache();
+            if (!embeddingInProgress.get()) {
+                clearCriteriaBatchCache();
+            }
             log.info("[{}] Successfully indexed {} vector chunks into pgvector", listingId, chunks.size());
             return chunks.size();
         } catch (Exception e) {
             log.error("[{}] Error inserting embeddings into PostgreSQL: {}", listingId, e.getMessage(), e);
             return 0;
+        } finally {
+            embedLocks.remove(listingId, listingLock);
         }
     }
 

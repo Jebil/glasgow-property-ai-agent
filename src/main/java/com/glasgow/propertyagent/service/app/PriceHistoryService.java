@@ -148,19 +148,15 @@ public class PriceHistoryService {
             Instant recordedAt) {
         String safeQual = PropertyIngestionPipeline.safeTruncate(qualifier, 64);
         if (repository != null) {
-            try {
-                PropertyPriceHistoryEntity entity = new PropertyPriceHistoryEntity();
-                entity.setListingId(listingId);
-                entity.setPriceGbp(priceGbp);
-                entity.setPreviousPriceGbp(previousPriceGbp);
-                entity.setPriceQualifier(safeQual);
-                entity.setEventType(eventType);
-                entity.setRecordedAt(recordedAt);
-                repository.save(entity);
-                return;
-            } catch (Exception e) {
-                log.debug("Persisting price history event in memory for {}: {}", listingId, e.getMessage());
-            }
+            PropertyPriceHistoryEntity entity = new PropertyPriceHistoryEntity();
+            entity.setListingId(listingId);
+            entity.setPriceGbp(priceGbp);
+            entity.setPreviousPriceGbp(previousPriceGbp);
+            entity.setPriceQualifier(safeQual);
+            entity.setEventType(eventType);
+            entity.setRecordedAt(recordedAt);
+            repository.save(entity);
+            return;
         }
         int delta = (previousPriceGbp != null && previousPriceGbp > 0) ? (priceGbp - previousPriceGbp) : 0;
         PriceHistoryEvent ev = new PriceHistoryEvent(priceGbp, previousPriceGbp, delta, safeQual, eventType, recordedAt);

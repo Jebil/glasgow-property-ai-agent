@@ -26,7 +26,10 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -51,12 +54,27 @@ public class OllamaAgentService {
     private final PropertyScoringEngine scoringEngine;
     private final String visionModel;
     private final String rankingModel;
+    private volatile String embeddingModel = "nomic-embed-text";
+    private volatile String chatModel = "";
     private final int floorplanMaxDimension;
     private final int photoMaxDimension;
     private final int photoBatchSize;
+
+    @Autowired(required = false)
+    public void setWarmupModels(
+            @Value("${property-agent.ollama.embedding-model:nomic-embed-text}") String embeddingModel,
+            @Value("${property-agent.ollama.chat-model:}") String chatModel) {
+        if (embeddingModel != null && !embeddingModel.isBlank()) {
+            this.embeddingModel = embeddingModel.trim();
+        }
+        if (chatModel != null && !chatModel.isBlank()) {
+            this.chatModel = chatModel.trim();
+        }
+    }
     private final Set<String> singleImageOnlyModels = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Semaphore visionEncodeSemaphore = new Semaphore(Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
     private final ExecutorService visionEncodeExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ThreadLocal<BooleanSupplier> scopedCancellationCheck = new ThreadLocal<>();
 
     private record EncodedPhotoBatch(
         List<Path> originalBatch,
@@ -171,9 +189,17 @@ public class OllamaAgentService {
                         : findBestTextModel(status.installedModels());
                     if (model != null && !model.isBlank()) {
                         boolean embedOnCpu = ollamaClient.getEmbeddingNumGpu() == 0;
+                        String targetEmbed = this.embeddingModel != null ? this.embeddingModel.toLowerCase(Locale.ROOT) : "";
+                        String targetChat = this.chatModel != null ? this.chatModel.toLowerCase(Locale.ROOT) : "";
+                        String targetRank = this.rankingModel != null ? this.rankingModel.toLowerCase(Locale.ROOT) : "";
                         for (String running : ollamaClient.fetchRunningModels()) {
                             String lower = running.toLowerCase(Locale.ROOT);
-                            if (!running.equalsIgnoreCase(model) && (embedOnCpu || !isEmbeddingModelName(lower))) {
+                            boolean keep = running.equalsIgnoreCase(model)
+                                || (!targetChat.isBlank() && lower.equals(targetChat))
+                                || (!targetRank.isBlank() && lower.equals(targetRank))
+                                || (!embedOnCpu && isEmbeddingModelName(lower))
+                                || (!targetEmbed.isBlank() && (lower.equals(targetEmbed) || lower.startsWith(targetEmbed + ":")));
+                            if (!keep) {
                                 ollamaClient.unloadModel(running);
                             }
                         }
@@ -185,9 +211,18 @@ public class OllamaAgentService {
                         log.info("P7: No non-embedding chat/vision model installed yet; skipping chat warmup.");
                     }
 
+                    String configuredEmbedLower = this.embeddingModel != null ? this.embeddingModel.toLowerCase(Locale.ROOT) : "";
                     status.installedModels().stream()
-                        .filter(m -> isEmbeddingModelName(m.toLowerCase(Locale.ROOT)))
+                        .filter(m -> {
+                            String ml = m.toLowerCase(Locale.ROOT);
+                            return !configuredEmbedLower.isBlank()
+                                ? (ml.equals(configuredEmbedLower) || ml.startsWith(configuredEmbedLower + ":"))
+                                : isEmbeddingModelName(ml);
+                        })
                         .findFirst()
+                        .or(() -> status.installedModels().stream()
+                            .filter(m -> isEmbeddingModelName(m.toLowerCase(Locale.ROOT)))
+                            .findFirst())
                         .ifPresent(embedModel -> {
                             ollamaClient.embedBatch(embedModel, List.of("warmup"));
                             log.info("P7: Embedding model '{}' pre-pinned with keep_alive=30m (num_gpu={}).",
@@ -260,11 +295,11 @@ public class OllamaAgentService {
         String configuredLower = visionModel != null ? visionModel.toLowerCase(Locale.ROOT) : "gemma4:e2b";
         String configuredFamily = configuredLower.split(":")[0];
 
-        // Pass 1: Exact or tag-prefix match for configured visionModel (e.g. gemma4:e4b)
+        // Pass 1: Exact or tag-prefix match for configured visionModel (e.g. gemma4:e2b)
         for (String m : installed) {
             String lower = m.toLowerCase(Locale.ROOT);
             if (isEmbeddingModelName(lower)) continue;
-            if (lower.equals(configuredLower) || lower.contains(configuredLower)) {
+            if (lower.equals(configuredLower) || lower.startsWith(configuredLower + "-")) {
                 return m;
             }
         }
@@ -272,7 +307,7 @@ public class OllamaAgentService {
         for (String m : installed) {
             String lower = m.toLowerCase(Locale.ROOT);
             if (isEmbeddingModelName(lower)) continue;
-            if (!configuredFamily.isBlank() && lower.contains(configuredFamily)) {
+            if (!configuredFamily.isBlank() && (lower.equals(configuredFamily) || lower.startsWith(configuredFamily + ":"))) {
                 return m;
             }
         }
@@ -451,14 +486,47 @@ public class OllamaAgentService {
         return extractMetadataWithTranscript(listingId, description, media, null, progressListener);
     }
 
+    public <T> T withExtractionCancellation(BooleanSupplier cancelledCheck, Supplier<T> action) {
+        BooleanSupplier prev = scopedCancellationCheck.get();
+        scopedCancellationCheck.set(cancelledCheck);
+        try {
+            return action.get();
+        } finally {
+            if (prev != null) {
+                scopedCancellationCheck.set(prev);
+            } else {
+                scopedCancellationCheck.remove();
+            }
+        }
+    }
+
     public LlmExtractionResult extractMetadataWithTranscript(
             String listingId,
             String description,
             PropertyMediaService.DownloadedMediaBundle media,
             List<Path> prefilteredPhotos,
             ExtractionProgressListener progressListener) {
+        BooleanSupplier threadScoped = scopedCancellationCheck.get();
+        return extractMetadataWithTranscript(
+            listingId, description, media, prefilteredPhotos, progressListener,
+            threadScoped != null ? threadScoped : () -> false
+        );
+    }
 
+    public LlmExtractionResult extractMetadataWithTranscript(
+            String listingId,
+            String description,
+            PropertyMediaService.DownloadedMediaBundle media,
+            List<Path> prefilteredPhotos,
+            ExtractionProgressListener progressListener,
+            BooleanSupplier cancelledCheck) {
+
+        BooleanSupplier isCancelled = cancelledCheck != null ? cancelledCheck : () -> false;
         ExtractionProgressListener listener = progressListener != null ? progressListener : (c, t, m) -> {};
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            ExtractedPropertyMetadata fallback = heuristicExtractor.extract(description);
+            return new LlmExtractionResult(fallback, "Extraction skipped due to job cancellation.", "HEURISTIC", "cancelled");
+        }
         LlmStatusReport status = getLlmStatus(false);
         if (!status.ollamaOnline() || status.installedModels().isEmpty()) {
             log.info("[{}] Downloaded {} images locally ({} floorplans, {} photos). Ollama unavailable/0 models ({}); using heuristic parser.",
@@ -486,12 +554,15 @@ public class OllamaAgentService {
             boolean canBatch = activeVlm != null
                 && !activeVlm.toLowerCase(Locale.ROOT).contains("moondream")
                 && !singleImageOnlyModels.contains(activeVlm);
-            CompletableFuture<EncodedPhotoBatch> nextBatchFuture = !informativePhotos.isEmpty()
+            Future<EncodedPhotoBatch> nextBatchFuture = !informativePhotos.isEmpty()
                 ? startAsyncBatchEncode(informativePhotos.subList(0, Math.min(batchSize, informativePhotos.size())), canBatch)
                 : null;
 
             try {
                 for (Path fpFile : media.floorplanFiles()) {
+                    if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
                     currentIdx++;
                     listener.onProgress(currentIdx, totalFiles,
                         "Analyzing floorplan " + currentIdx + "/" + totalFiles + " (" + fpFile.getFileName() + ") with " + activeVlm + "...");
@@ -510,15 +581,18 @@ public class OllamaAgentService {
                 }
 
                 for (int i = 0; i < informativePhotos.size(); i += batchSize) {
+                    if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
                     int end = Math.min(i + batchSize, informativePhotos.size());
                     List<Path> batch = informativePhotos.subList(i, end);
                     int batchStartIdx = currentIdx;
                     currentIdx += batch.size();
 
-                    CompletableFuture<EncodedPhotoBatch> currentBatchFuture = nextBatchFuture;
+                    Future<EncodedPhotoBatch> currentBatchFuture = nextBatchFuture;
                     nextBatchFuture = null;
                     int nextStart = i + batchSize;
-                    if (nextStart < informativePhotos.size()) {
+                    if (nextStart < informativePhotos.size() && !isCancelled.getAsBoolean()) {
                         int nextEnd = Math.min(nextStart + batchSize, informativePhotos.size());
                         boolean batchSupported = canBatch && !singleImageOnlyModels.contains(activeVlm);
                         nextBatchFuture = startAsyncBatchEncode(informativePhotos.subList(nextStart, nextEnd), batchSupported);
@@ -530,10 +604,17 @@ public class OllamaAgentService {
                     EncodedPhotoBatch preEncoded = null;
                     if (currentBatchFuture != null) {
                         try {
-                            preEncoded = currentBatchFuture.join();
+                            preEncoded = currentBatchFuture.get();
+                        } catch (InterruptedException ie) {
+                            currentBatchFuture.cancel(true);
+                            Thread.currentThread().interrupt();
+                            break;
                         } catch (Exception encodeEx) {
                             log.debug("Async batch encode failed ({}); falling back to sync encode", encodeEx.getMessage());
                         }
+                    }
+                    if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                        break;
                     }
                     List<String> batchNotes = inspectEncodedBatchLocalImages(activeVlm, batch, preEncoded, batchStartIdx, totalFiles);
                     for (String bn : batchNotes) {
@@ -545,6 +626,11 @@ public class OllamaAgentService {
                 if (nextBatchFuture != null) {
                     nextBatchFuture.cancel(true);
                 }
+            }
+
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                ExtractedPropertyMetadata fallback = heuristicExtractor.extract(description);
+                return new LlmExtractionResult(fallback, "Extraction stopped due to job cancellation.", "HEURISTIC", "cancelled");
             }
 
             String combinedEvidence = buildSynthesisEvidence(description, visualNotes);
@@ -560,11 +646,16 @@ public class OllamaAgentService {
                 listingId,
                 synthesisModel,
                 combinedEvidence,
+                description,
                 visualNotes,
                 "Verified by Ollama Vision (" + visualNotes.size() + "/" + totalFiles + " images & floorplans analyzed)"
             );
         }
 
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            ExtractedPropertyMetadata fallback = heuristicExtractor.extract(description);
+            return new LlmExtractionResult(fallback, "Extraction stopped due to job cancellation.", "HEURISTIC", "cancelled");
+        }
         String textModel = findBestTextModel(status.installedModels());
         if (textModel == null || textModel.isBlank()) {
             log.info("[{}] Only embedding models found; falling back to local heuristic metadata parser.", listingId);
@@ -580,6 +671,7 @@ public class OllamaAgentService {
             listingId,
             textModel,
             budgetedDescription,
+            description,
             List.of(),
             "Verified by Ollama Text LLM (" + textModel + "; " + media.totalDownloadedFiles() + " images downloaded)"
         );
@@ -620,32 +712,43 @@ public class OllamaAgentService {
         }
     }
 
-    private CompletableFuture<EncodedPhotoBatch> startAsyncBatchEncode(List<Path> batch, boolean batchSupported) {
+    private Future<EncodedPhotoBatch> startAsyncBatchEncode(List<Path> batch, boolean batchSupported) {
         if (!batchSupported || batch == null || batch.size() <= 1) {
             return null;
         }
-        return CompletableFuture.supplyAsync(() -> encodePhotoBatch(batch), visionEncodeExecutor);
+        return visionEncodeExecutor.submit(() -> encodePhotoBatch(batch));
     }
 
     private EncodedPhotoBatch encodePhotoBatch(List<Path> batch) {
         int maxDim = this.photoMaxDimension;
-        List<CompletableFuture<byte[]>> encodeFutures = new ArrayList<>(batch.size());
+        List<Future<byte[]>> encodeFutures = new ArrayList<>(batch.size());
         for (Path img : batch) {
-            encodeFutures.add(CompletableFuture.supplyAsync(() -> {
-                visionEncodeSemaphore.acquireUninterruptibly();
+            encodeFutures.add(visionEncodeExecutor.submit(() -> {
+                visionEncodeSemaphore.acquire();
                 try {
                     return VisionImagePreprocessor.prepareImageBytesForVision(img, maxDim, 0.82f);
                 } finally {
                     visionEncodeSemaphore.release();
                 }
-            }, visionEncodeExecutor));
+            }));
         }
         List<String> b64List = new ArrayList<>();
         List<Path> validPaths = new ArrayList<>();
         List<Integer> validOriginalIndices = new ArrayList<>();
         for (int idx = 0; idx < batch.size(); idx++) {
             Path img = batch.get(idx);
-            byte[] bytes = encodeFutures.get(idx).join();
+            byte[] bytes = null;
+            try {
+                bytes = encodeFutures.get(idx).get();
+            } catch (InterruptedException ie) {
+                for (Future<byte[]> f : encodeFutures) {
+                    f.cancel(true);
+                }
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                log.debug("Photo encode failed for {}: {}", img.getFileName(), e.getMessage());
+            }
             if (bytes != null && bytes.length >= 500) {
                 b64List.add(Base64.getEncoder().encodeToString(bytes));
                 validPaths.add(img);
@@ -716,8 +819,14 @@ public class OllamaAgentService {
                         int num = Integer.parseInt(numStr);
                         if (num >= 1 && num <= validPaths.size()) {
                             currentTarget = num;
-                            accumulator.computeIfAbsent(currentTarget, k -> new StringBuilder())
-                                .append(m.group(4).trim());
+                            StringBuilder targetSb = accumulator.computeIfAbsent(currentTarget, k -> new StringBuilder());
+                            String fragment = m.group(4).trim();
+                            if (!fragment.isEmpty()) {
+                                if (targetSb.length() > 0 && !targetSb.toString().endsWith(" ")) {
+                                    targetSb.append(" ");
+                                }
+                                targetSb.append(fragment);
+                            }
                             continue;
                         }
                     } catch (Exception e) {
@@ -833,6 +942,7 @@ public class OllamaAgentService {
             String listingId,
             String modelToUse,
             String fullEvidenceText,
+            String rawDescription,
             List<String> visualNotes,
             String verificationBadge) {
 
@@ -901,7 +1011,8 @@ public class OllamaAgentService {
                 highlights
             );
             String visualNotesJoined = visualNotes != null ? String.join("\n", visualNotes) : "";
-            finalMeta = heuristicExtractor.reconcileLlmMetadata(finalMeta, fullEvidenceText, visualNotesJoined);
+            String reconciliationDesc = rawDescription != null ? rawDescription : fullEvidenceText;
+            finalMeta = heuristicExtractor.reconcileLlmMetadata(finalMeta, reconciliationDesc, visualNotesJoined);
             String reconciledJsonForLog = objectMapper.writeValueAsString(finalMeta);
 
             StringBuilder transcript = new StringBuilder();
@@ -913,7 +1024,7 @@ public class OllamaAgentService {
                 transcript.append("\n");
             }
             if (!thinking.isBlank()) {
-                transcript.append("=== ARCHITECTURAL REASONING / THINKING (").append(modelToUse).append(", think=true) ===\n");
+                transcript.append("=== ARCHITECTURAL REASONING / THINKING (").append(modelToUse).append(", think=false) ===\n");
                 transcript.append(thinking).append("\n\n");
             }
             transcript.append("=== FINAL SYNTHESIZED LLM JSON (").append(modelToUse).append(") ===\n");

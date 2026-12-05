@@ -105,6 +105,20 @@ window.PropertyAgentState = (function () {
 
     const CHAT_MESSAGES_STORAGE_KEY = 'glasgow_property_chat_messages_v1';
     const CHAT_DETAILS_STORAGE_KEY = 'glasgow_property_chat_show_details_v1';
+    const THEME_STORAGE_KEY = 'glasgow_property_theme_v1';
+    const PAGE_SIZE_STORAGE_KEY = 'glasgow_property_page_size_v1';
+    const ALLOWED_PAGE_SIZES = [10, 20, 50, 100];
+    const FILTERS_STORAGE_KEY = 'glasgow_property_filters_v1';
+    const PANES_STORAGE_KEY = 'glasgow_property_panes_v1';
+    const DEFAULT_PANE_STATE = {
+        sidebarCollapsed: false,
+        showCriteriaPane: true,
+        showSuggestedChips: false,
+        showScottishFinance: false,
+        showTransitSection: true,
+        showScrapeSection: false,
+        compactCards: false
+    };
     const MAX_PERSISTED_CHAT_MESSAGES = 20;
 
     function loadPersistedChatMessages() {
@@ -169,10 +183,165 @@ window.PropertyAgentState = (function () {
         } catch (e) {}
     }
 
+    function loadPersistedTheme() {
+        try {
+            const saved = window.localStorage && window.localStorage.getItem(THEME_STORAGE_KEY);
+            if (saved === 'dark' || saved === 'light') {
+                return saved;
+            }
+        } catch (e) {}
+        try {
+            if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+                return 'dark';
+            }
+        } catch (e) {}
+        return 'light';
+    }
+
+    function savePersistedTheme(theme) {
+        try {
+            if (!window.localStorage) return;
+            if (theme === 'dark' || theme === 'light') {
+                window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+            }
+        } catch (e) {}
+    }
+
+    function loadPersistedPageSize() {
+        try {
+            const raw = window.localStorage && window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY);
+            const parsed = parseInt(raw, 10);
+            if (ALLOWED_PAGE_SIZES.includes(parsed)) {
+                return parsed;
+            }
+        } catch (e) {}
+        return 20;
+    }
+
+    function savePersistedPageSize(size) {
+        try {
+            if (!window.localStorage) return;
+            const parsed = parseInt(size, 10);
+            if (ALLOWED_PAGE_SIZES.includes(parsed)) {
+                window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(parsed));
+            }
+        } catch (e) {}
+    }
+
+    function loadPersistedPaneState() {
+        const result = Object.assign({}, DEFAULT_PANE_STATE);
+        try {
+            const raw = window.localStorage && window.localStorage.getItem(PANES_STORAGE_KEY);
+            if (!raw) return result;
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                for (const key of Object.keys(DEFAULT_PANE_STATE)) {
+                    if (typeof parsed[key] === 'boolean') {
+                        result[key] = parsed[key];
+                    }
+                }
+            }
+        } catch (e) {}
+        return result;
+    }
+
+    function savePersistedPaneState(panes) {
+        try {
+            if (!window.localStorage || !panes || typeof panes !== 'object') return;
+            const sanitized = {};
+            for (const key of Object.keys(DEFAULT_PANE_STATE)) {
+                sanitized[key] = typeof panes[key] === 'boolean' ? panes[key] : DEFAULT_PANE_STATE[key];
+            }
+            window.localStorage.setItem(PANES_STORAGE_KEY, JSON.stringify(sanitized));
+        } catch (e) {}
+    }
+
+    function loadPersistedFilters() {
+        const defaults = createInitialFilters();
+        try {
+            const raw = window.localStorage && window.localStorage.getItem(FILTERS_STORAGE_KEY);
+            if (!raw) return defaults;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return defaults;
+            const merged = Object.assign({}, defaults);
+            const strKeys = ['portalProvider', 'centerLocation', 'secondCenterLocation', 'workflowFilter'];
+            for (const k of strKeys) {
+                if (typeof parsed[k] === 'string') merged[k] = parsed[k];
+            }
+            if (!['rightmove', 'onthemarket', 'all'].includes(merged.portalProvider)) {
+                merged.portalProvider = defaults.portalProvider;
+            }
+            if (!['ALL', 'SHORTLISTED', 'HIDDEN'].includes(merged.workflowFilter)) {
+                merged.workflowFilter = defaults.workflowFilter;
+            }
+            const numBounds = {
+                radiusMiles: [0.5, 50],
+                minServicesPerHour: [0, 60],
+                maxPrice: [0, 10000000],
+                minBedrooms: [0, 15],
+                maxDoorToCentralCommuteMins: [5, 240],
+                maxSecondCommuteMins: [5, 240],
+                depositPct: [0, 100],
+                maxUpfrontCashGbp: [0, 10000000]
+            };
+            for (const [k, [minV, maxV]] of Object.entries(numBounds)) {
+                if (typeof parsed[k] === 'number' && Number.isFinite(parsed[k])) {
+                    merged[k] = Math.min(maxV, Math.max(minV, parsed[k]));
+                }
+            }
+            if (parsed.offersOverPremiumPct === null) {
+                merged.offersOverPremiumPct = null;
+            } else if (typeof parsed.offersOverPremiumPct === 'number' && Number.isFinite(parsed.offersOverPremiumPct)) {
+                merged.offersOverPremiumPct = Math.min(50, Math.max(-20, parsed.offersOverPremiumPct));
+            }
+            const boolKeys = ['requireFreeStationParking', 'requireStepFreeCategoryA', 'firstTimeBuyer', 'additionalDwelling'];
+            for (const k of boolKeys) {
+                if (typeof parsed[k] === 'boolean') merged[k] = parsed[k];
+            }
+            if (merged.additionalDwelling) merged.firstTimeBuyer = false;
+            if (Array.isArray(parsed.propertyTypes)) {
+                merged.propertyTypes = parsed.propertyTypes.filter(t => ALL_PROPERTY_TYPES.includes(t));
+            }
+            if (Array.isArray(parsed.transportModes)) {
+                const validModes = ALL_TRANSPORT_MODES.map(m => m.id);
+                merged.transportModes = parsed.transportModes.filter(m => validModes.includes(m));
+            }
+            if (Array.isArray(parsed.dynamicCriteria)) {
+                merged.dynamicCriteria = parsed.dynamicCriteria
+                    .filter(c => c && typeof c.rule === 'string' && c.rule.trim())
+                    .map(c => ({
+                        rule: c.rule.trim(),
+                        priority: ['MUST_HAVE', 'HIGH', 'MEDIUM', 'NICE_TO_HAVE'].includes(c.priority) ? c.priority : 'HIGH'
+                    }));
+            }
+            merged.bypassHardFilters = false;
+            return merged;
+        } catch (e) {
+            return defaults;
+        }
+    }
+
+    function savePersistedFilters(filters) {
+        try {
+            if (!window.localStorage || !filters || typeof filters !== 'object') return;
+            const copy = Object.assign({}, filters, { bypassHardFilters: false });
+            window.localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(copy));
+        } catch (e) {}
+    }
+
+    function clearPersistedFilters() {
+        try {
+            if (window.localStorage) {
+                window.localStorage.removeItem(FILTERS_STORAGE_KEY);
+            }
+        } catch (e) {}
+    }
+
     return {
         ALL_PROPERTY_TYPES: ALL_PROPERTY_TYPES,
         ALL_TRANSPORT_MODES: ALL_TRANSPORT_MODES,
         VIEWING_STATUS_OPTIONS: VIEWING_STATUS_OPTIONS,
+        ALLOWED_PAGE_SIZES: ALLOWED_PAGE_SIZES,
         createInitialCriteria: createInitialCriteria,
         createResetCriteria: createResetCriteria,
         createDefaultScrapeJob: createDefaultScrapeJob,
@@ -180,6 +349,15 @@ window.PropertyAgentState = (function () {
         loadPersistedChatMessages: loadPersistedChatMessages,
         savePersistedChatMessages: savePersistedChatMessages,
         loadPersistedChatShowDetails: loadPersistedChatShowDetails,
-        savePersistedChatShowDetails: savePersistedChatShowDetails
+        savePersistedChatShowDetails: savePersistedChatShowDetails,
+        loadPersistedTheme: loadPersistedTheme,
+        savePersistedTheme: savePersistedTheme,
+        loadPersistedPageSize: loadPersistedPageSize,
+        savePersistedPageSize: savePersistedPageSize,
+        loadPersistedPaneState: loadPersistedPaneState,
+        savePersistedPaneState: savePersistedPaneState,
+        loadPersistedFilters: loadPersistedFilters,
+        savePersistedFilters: savePersistedFilters,
+        clearPersistedFilters: clearPersistedFilters
     };
 })();

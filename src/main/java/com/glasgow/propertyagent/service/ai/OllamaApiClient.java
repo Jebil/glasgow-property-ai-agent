@@ -35,9 +35,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -54,6 +58,7 @@ public class OllamaApiClient {
 
     private static final Logger log = LoggerFactory.getLogger(OllamaApiClient.class);
     private static final long MODEL_CACHE_TTL_MS = 5_000L;
+    private static final long MODEL_OFFLINE_CACHE_TTL_MS = 4_000L;
 
     private record CachedModels(List<String> models, long fetchedAtMs) {}
 
@@ -66,6 +71,11 @@ public class OllamaApiClient {
     private final AtomicLong lastOllamaAutoStartEpochMs = new AtomicLong(0);
     private final AtomicReference<CachedModels> installedModelsCache = new AtomicReference<>();
     private final Set<String> noThinkModels = ConcurrentHashMap.newKeySet();
+    private final ScheduledExecutorService streamTimeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "ollama-stream-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
 
     private volatile HttpClient httpClient;
     private volatile ExecutorService httpExecutor;
@@ -184,6 +194,7 @@ public class OllamaApiClient {
 
     @PreDestroy
     public void shutdown() {
+        streamTimeoutScheduler.shutdownNow();
         if (httpClient != null) {
             try {
                 httpClient.close();
@@ -203,15 +214,21 @@ public class OllamaApiClient {
     public List<String> fetchInstalledModels() {
         long now = System.currentTimeMillis();
         CachedModels cached = installedModelsCache.get();
-        if (cached != null && (now - cached.fetchedAtMs()) < MODEL_CACHE_TTL_MS) {
-            return cached.models();
+        if (cached != null) {
+            long ttl = cached.models() != null ? MODEL_CACHE_TTL_MS : MODEL_OFFLINE_CACHE_TTL_MS;
+            if ((now - cached.fetchedAtMs()) < ttl) {
+                return cached.models();
+            }
         }
         try {
             String raw = getMetadataRestClient().get()
                 .uri("/api/tags")
                 .retrieve()
                 .body(String.class);
-            if (raw == null || raw.isBlank()) return null;
+            if (raw == null || raw.isBlank()) {
+                installedModelsCache.set(new CachedModels(null, System.currentTimeMillis()));
+                return null;
+            }
             JsonNode root = objectMapper.readTree(raw);
             List<String> names = new ArrayList<>();
             JsonNode arr = root.path("models");
@@ -225,6 +242,7 @@ public class OllamaApiClient {
             installedModelsCache.set(new CachedModels(immutable, System.currentTimeMillis()));
             return immutable;
         } catch (Exception e) {
+            installedModelsCache.set(new CachedModels(null, System.currentTimeMillis()));
             return null;
         }
     }
@@ -255,8 +273,15 @@ public class OllamaApiClient {
         if (modelPrefix == null || modelPrefix.isBlank()) return false;
         List<String> models = fetchInstalledModels();
         if (models == null) return false;
-        String lower = modelPrefix.toLowerCase(Locale.ROOT);
-        return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).contains(lower));
+        String lower = modelPrefix.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains(":")) {
+            return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).equals(lower)
+                || m.toLowerCase(Locale.ROOT).startsWith(lower + "-"));
+        }
+        return models.stream().anyMatch(m -> {
+            String ml = m.toLowerCase(Locale.ROOT);
+            return ml.equals(lower) || ml.startsWith(lower + ":");
+        });
     }
 
     private Map<String, Object> sanitizeThinkOption(Map<String, Object> requestBody) {
@@ -343,7 +368,14 @@ public class OllamaApiClient {
                     .timeout(Duration.ofSeconds(timeoutSeconds))
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
                     .build();
-                HttpResponse<InputStream> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                CompletableFuture<HttpResponse<InputStream>> future = httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
+                HttpResponse<InputStream> resp;
+                try {
+                    resp = future.get(timeoutSeconds, TimeUnit.SECONDS);
+                } catch (Exception connectOrWaitEx) {
+                    future.cancel(true);
+                    throw connectOrWaitEx;
+                }
                 try (InputStream bodyStream = resp.body()) {
                     if (resp.statusCode() >= 400) {
                         byte[] errBytes = bodyStream != null ? bodyStream.readNBytes(2048) : new byte[0];
@@ -357,7 +389,29 @@ public class OllamaApiClient {
                         }
                         throw new IllegalStateException("Ollama /api/chat stream failed (HTTP " + resp.statusCode() + "): " + errText);
                     }
-                    return aggregateNdjsonStream(bodyStream, consumer, cancelledCheck);
+                    final AtomicLong lastChunkAt = new AtomicLong(System.currentTimeMillis());
+                    final long idleTimeoutMs = Math.max(30_000L, timeoutSeconds * 1000L);
+                    ScheduledFuture<?> streamWatchdog = streamTimeoutScheduler.scheduleAtFixedRate(() -> {
+                        boolean isCancelled = cancelledCheck != null && cancelledCheck.getAsBoolean();
+                        boolean idleExpired = (System.currentTimeMillis() - lastChunkAt.get()) > idleTimeoutMs;
+                        if ((isCancelled || idleExpired) && bodyStream != null) {
+                            try {
+                                bodyStream.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }, 500L, 500L, TimeUnit.MILLISECONDS);
+                    try {
+                        StreamTokenConsumer trackingConsumer = (contentDelta, thinkingDelta) -> {
+                            lastChunkAt.set(System.currentTimeMillis());
+                            if (consumer != null) {
+                                consumer.onChunk(contentDelta, thinkingDelta);
+                            }
+                        };
+                        return aggregateNdjsonStream(bodyStream, trackingConsumer, cancelledCheck);
+                    } finally {
+                        streamWatchdog.cancel(false);
+                    }
                 }
             }
             throw new IllegalStateException("Ollama /api/chat stream exhausted attempts");

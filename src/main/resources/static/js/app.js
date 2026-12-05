@@ -5,6 +5,8 @@ window.propertyAgentApp = function propertyAgentApp() {
     const State = window.PropertyAgentState;
     const Api = window.PropertyAgentApi;
     const MapEngine = window.GlasgowTransitMap;
+    const initialPanes = State.loadPersistedPaneState();
+    const initialFilters = State.loadPersistedFilters();
 
     function clampNum(val, fallback, min, max) {
         const n = (val === '' || val === null || val === undefined) ? NaN : Number(val);
@@ -66,7 +68,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         commuteReports: {},
         commuteAbortControllers: {},
         commuteSeqByListing: {},
-        filters: State.createInitialFilters(),
+        filters: initialFilters,
 
         // AI chat assistant
         chatOpen: false,
@@ -89,9 +91,31 @@ window.propertyAgentApp = function propertyAgentApp() {
         ],
 
         // Phase 3 UI & Domain State (FEAT-01 .. FEAT-07)
-        showSecondCommuter: false,
-        showScottishFinance: true,
-        offersOverSelectValue: 'AUTO',
+        darkMode: State.loadPersistedTheme() === 'dark',
+        mobileFiltersOpen: false,
+        mobileToolsOpen: false,
+        sidebarCollapsed: initialPanes.sidebarCollapsed,
+        showCriteriaPane: initialPanes.showCriteriaPane,
+        showSuggestedChips: initialPanes.showSuggestedChips,
+        compactCards: initialPanes.compactCards,
+        expandedCards: {},
+        quickSearch: '',
+        sortBy: 'score',
+        onlyPriceDrops: false,
+        onlyVerifiedHr: false,
+        toasts: [],
+        nextToastId: 1,
+        pageSizeOptions: State.ALLOWED_PAGE_SIZES,
+        pageSize: State.loadPersistedPageSize(),
+        currentPage: 1,
+        lastRankFilterKey: '',
+        showSecondCommuter: Boolean(initialFilters.secondCenterLocation && String(initialFilters.secondCenterLocation).trim()),
+        showScottishFinance: initialPanes.showScottishFinance,
+        showTransitSection: initialPanes.showTransitSection,
+        showScrapeSection: initialPanes.showScrapeSection,
+        offersOverSelectValue: (initialFilters.offersOverPremiumPct !== null && initialFilters.offersOverPremiumPct !== undefined)
+            ? String(initialFilters.offersOverPremiumPct)
+            : 'AUTO',
         viewMode: 'LIST', // 'LIST', 'SPLIT', 'MAP'
         transitMapData: null,
         transitAbortController: null,
@@ -104,14 +128,27 @@ window.propertyAgentApp = function propertyAgentApp() {
         compareIds: [],
         compareCache: {},
         showCompareModal: false,
+        showModalVisionLog: false,
+        showModalDescription: true,
+        hasRankedOnce: false,
         modalViewingStatus: 'NONE',
         modalViewingNotes: '',
         savingWorkflow: false,
+        savingWorkflowByListing: {},
         workflowSavedMsg: '',
         hrRawText: '',
         hrAnalyzing: false,
+        hrAnalyzingByListing: {},
         hrStatusMsg: '',
         hrErrorMsg: '',
+        suggestionDebounceTimer: null,
+        pageshowBound: false,
+        modalWatchersBound: false,
+        _modalPreviousFocus: null,
+        _bodyOverflowBeforeModal: null,
+        _filteredSortCache: null,
+        _modalPhotosCache: null,
+        _activeFilterChipsCache: null,
 
         safeExternalUrl(url) {
             if (typeof url !== 'string') return '#';
@@ -166,10 +203,19 @@ window.propertyAgentApp = function propertyAgentApp() {
                 clearTimeout(this.embedPollTimer);
                 this.embedPollTimer = null;
             }
+            if (this.suggestionDebounceTimer) {
+                clearTimeout(this.suggestionDebounceTimer);
+                this.suggestionDebounceTimer = null;
+            }
             if (this.sseReconnectTimer) {
                 clearTimeout(this.sseReconnectTimer);
                 this.sseReconnectTimer = null;
             }
+            if (this._bodyOverflowBeforeModal !== null && document.body) {
+                document.body.style.overflow = this._bodyOverflowBeforeModal;
+                this._bodyOverflowBeforeModal = null;
+            }
+            this._modalPreviousFocus = null;
             if (this.scrapeEventSource) {
                 try { this.scrapeEventSource.close(); } catch (e) {}
                 this.scrapeEventSource = null;
@@ -191,9 +237,46 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async initApp() {
+            this.applyTheme(this.darkMode);
             if (!this.pagehideBound) {
                 this.pagehideBound = true;
                 window.addEventListener('pagehide', () => this.cleanupResources());
+            }
+            if (!this.pageshowBound) {
+                this.pageshowBound = true;
+                window.addEventListener('pageshow', (e) => {
+                    if (e && e.persisted) {
+                        this.loadScrapeStatus(true);
+                        this.initSse();
+                        this.refreshMap(false);
+                    }
+                });
+            }
+            if (!this.modalWatchersBound && typeof this.$watch === 'function') {
+                this.modalWatchersBound = true;
+                const syncModalUiState = (isOpen, wasOpen) => {
+                    if (isOpen && !wasOpen) {
+                        if (!this._modalPreviousFocus && document.activeElement) {
+                            this._modalPreviousFocus = document.activeElement;
+                        }
+                        if (this._bodyOverflowBeforeModal === null && document.body) {
+                            this._bodyOverflowBeforeModal = document.body.style.overflow || '';
+                            document.body.style.overflow = 'hidden';
+                        }
+                    } else if (!isOpen && !this.selectedProperty && !this.showCompareModal) {
+                        if (this._bodyOverflowBeforeModal !== null && document.body) {
+                            document.body.style.overflow = this._bodyOverflowBeforeModal;
+                            this._bodyOverflowBeforeModal = null;
+                        }
+                        const prev = this._modalPreviousFocus;
+                        this._modalPreviousFocus = null;
+                        if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+                            this.$nextTick(() => { try { prev.focus(); } catch (err) {} });
+                        }
+                    }
+                };
+                this.$watch('selectedProperty', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
+                this.$watch('showCompareModal', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
             }
             await this.loadScrapeStatus(true);
             this.initSse();
@@ -268,7 +351,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             if (this.viewMode !== 'SPLIT' && this.viewMode !== 'MAP') return;
             this.ensureMapInitialized();
             if (!this.mapController) return;
-            this.mapController.updateData(this.transitMapData, this.results, this.filters, !!autoFit);
+            this.mapController.updateData(this.transitMapData, this.filteredAndSortedResults(), this.filters, !!autoFit);
         },
 
         toggleMapLayer(layerKey) {
@@ -329,6 +412,7 @@ window.propertyAgentApp = function propertyAgentApp() {
 
         setWorkflowTab(tab) {
             this.filters.workflowFilter = tab;
+            this.currentPage = 1;
             this.runRanker();
         },
 
@@ -456,22 +540,31 @@ window.propertyAgentApp = function propertyAgentApp() {
             }
         },
 
-        clearSemanticSearch() {
+        abortSemanticSearchState(removeDynamicRule = false) {
             if (this.semanticAbortController) {
                 try { this.semanticAbortController.abort(); } catch (e) {}
+                this.semanticAbortController = null;
             }
             this.semanticSequenceId++;
             this.searchingSemantic = false;
-            const q = (this.semanticQueryActive || '').toLowerCase();
+            const q = (this.semanticQueryActive || '').trim().toLowerCase();
             this.semanticResults = null;
             this.semanticQuery = '';
             this.semanticQueryActive = '';
-            if (q) {
+            if (removeDynamicRule && q) {
                 const idx = this.filters.dynamicCriteria.findIndex(c => c.rule.toLowerCase() === q);
                 if (idx !== -1) {
                     this.filters.dynamicCriteria.splice(idx, 1);
-                    this.runRanker();
+                    return true;
                 }
+            }
+            return false;
+        },
+
+        clearSemanticSearch() {
+            const removed = this.abortSemanticSearchState(true);
+            if (removed) {
+                this.runRanker();
             }
         },
 
@@ -536,6 +629,14 @@ window.propertyAgentApp = function propertyAgentApp() {
             } catch (e) {}
         },
 
+        scheduleLoadSuggestions(delayMs = 1500) {
+            if (this.suggestionDebounceTimer) return;
+            this.suggestionDebounceTimer = setTimeout(() => {
+                this.suggestionDebounceTimer = null;
+                void this.loadSuggestions();
+            }, delayMs);
+        },
+
         stopFallbackPolling() {
             if (this.scrapePollTimer) {
                 clearInterval(this.scrapePollTimer);
@@ -580,7 +681,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                         }
 
                         if ((data.newlyIndexedCount || 0) > prevNewly || data.totalIndexedCount !== prevTotal) {
-                            await this.loadSuggestions();
+                            this.scheduleLoadSuggestions(1500);
                             this.triggerRanker(150);
                         }
                         if (wasRunning && !data.running) {
@@ -697,18 +798,20 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.hrRawText = '';
             this.modalDetailLoading = false;
             this.modalDetailError = '';
+            this.showModalVisionLog = false;
             const validPhotos = Array.isArray(prop.allImageUrls)
                 ? prop.allImageUrls.filter(u => this.isRealMediaUrl(u))
                 : [];
             this.activeModalPhoto = validPhotos.length > 0
                 ? validPhotos[0]
                 : (this.isRealMediaUrl(prop.thumbnailUrl) ? prop.thumbnailUrl : this.placeholderImageUrl);
-            if (!prop.rawDescription || !prop.llmResponseLog) {
+            if (!prop._detailLoaded && (!prop.rawDescription || !prop.llmResponseLog)) {
                 this.modalDetailLoading = true;
                 try {
                     const detail = await Api.getPropertyDetail(listingId);
                     prop.rawDescription = detail.rawDescription || '';
                     prop.llmResponseLog = detail.llmResponseLog || '';
+                    prop._detailLoaded = true;
                     if (this.selectedProperty && this.selectedProperty.listingId === listingId) {
                         this.selectedProperty.rawDescription = prop.rawDescription;
                         this.selectedProperty.llmResponseLog = prop.llmResponseLog;
@@ -727,7 +830,12 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         isRealMediaUrl(url) {
-            return typeof url === 'string' && url.trim() !== '' && !url.endsWith('/placeholder.jpg');
+            if (typeof url !== 'string') return false;
+            const trimmed = url.trim();
+            return trimmed !== ''
+                && trimmed !== this.placeholderImageUrl
+                && !trimmed.endsWith('/img/placeholder.svg')
+                && !trimmed.endsWith('/placeholder.jpg');
         },
 
         realPhotoCount(prop) {
@@ -835,9 +943,9 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         getCommuteButtonLabel(listingId) {
-            if (this.isCommuteLoading(listingId)) return 'Generating ScotRail/OSM + Gemma Research...';
-            if (this.hasCommuteReport(listingId)) return 'Refresh LLM Commute Breakdown';
-            return 'LLM Commute Breakdown';
+            if (this.isCommuteLoading(listingId)) return 'Generating Commute...';
+            if (this.hasCommuteReport(listingId)) return 'Refresh Commute AI';
+            return 'Commute AI';
         },
 
         toggleThinking(listingId) {
@@ -917,9 +1025,19 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         addCriterion() {
-            if (!this.newRuleText.trim()) return;
+            const rule = this.newRuleText.trim();
+            if (!rule) return;
+            const existing = this.filters.dynamicCriteria.find(
+                c => c && c.rule && c.rule.toLowerCase() === rule.toLowerCase()
+            );
+            if (existing) {
+                existing.priority = this.newRulePriority;
+                this.newRuleText = '';
+                this.runRanker();
+                return;
+            }
             this.filters.dynamicCriteria.push({
-                rule: this.newRuleText.trim(),
+                rule: rule,
                 priority: this.newRulePriority
             });
             this.newRuleText = '';
@@ -935,18 +1053,14 @@ window.propertyAgentApp = function propertyAgentApp() {
             const removed = this.filters.dynamicCriteria[idx];
             this.filters.dynamicCriteria.splice(idx, 1);
             if (removed && this.semanticQueryActive && removed.rule.toLowerCase() === this.semanticQueryActive.toLowerCase()) {
-                this.semanticResults = null;
-                this.semanticQuery = '';
-                this.semanticQueryActive = '';
+                this.abortSemanticSearchState(false);
             }
             this.runRanker();
         },
 
         clearAllCriteria() {
             this.filters.dynamicCriteria = [];
-            this.semanticResults = null;
-            this.semanticQuery = '';
-            this.semanticQueryActive = '';
+            this.abortSemanticSearchState(false);
             this.runRanker();
         },
 
@@ -1012,9 +1126,17 @@ window.propertyAgentApp = function propertyAgentApp() {
             void this.loadTransitMapData();
             try {
                 const payload = this.buildSanitizedFilters();
+                State.savePersistedFilters(payload);
+                const filterKey = JSON.stringify(payload);
                 const data = await Api.rankProperties(payload, signal);
                 if (seq === this.rankSequenceId) {
                     this.results = data;
+                    if (filterKey !== this.lastRankFilterKey) {
+                        this.lastRankFilterKey = filterKey;
+                        this.currentPage = 1;
+                    } else {
+                        this.currentPage = Math.min(Math.max(1, this.currentPage), this.totalPages());
+                    }
                     for (const p of data) {
                         if (this.compareIds.includes(p.listingId)) {
                             this.compareCache[p.listingId] = p;
@@ -1044,6 +1166,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             } finally {
                 if (seq === this.rankSequenceId) {
                     this.ranking = false;
+                    this.hasRankedOnce = true;
                 }
             }
         },
@@ -1094,21 +1217,33 @@ window.propertyAgentApp = function propertyAgentApp() {
                     await this.loadScrapeStatus();
                     return;
                 }
+                if (this.rankDebounceTimer) {
+                    clearTimeout(this.rankDebounceTimer);
+                    this.rankDebounceTimer = null;
+                }
+                if (this.rankAbortController) {
+                    try { this.rankAbortController.abort(); } catch (err) {}
+                    this.rankAbortController = null;
+                }
                 if (this.embedPollTimer) {
                     clearTimeout(this.embedPollTimer);
                     this.embedPollTimer = null;
+                }
+                if (this.suggestionDebounceTimer) {
+                    clearTimeout(this.suggestionDebounceTimer);
+                    this.suggestionDebounceTimer = null;
                 }
                 for (const k of Object.keys(this.commuteAbortControllers || {})) {
                     try { this.commuteAbortControllers[k].abort(); } catch (err) {}
                 }
                 this.commuteAbortControllers = {};
+                this.abortSemanticSearchState(false);
                 this.totalIndexedCount = 0;
                 this.results = [];
+                this.currentPage = 1;
                 this.mapPreviewProperty = null;
                 this.commuteReports = {};
-                this.semanticResults = null;
-                this.semanticQuery = '';
-                this.semanticQueryActive = '';
+                this.workflowSummary = { shortlistedCount: 0, hiddenCount: 0, homeReportsCount: 0 };
                 this.selectedProperty = null;
                 this.compareIds = [];
                 this.compareCache = {};
@@ -1210,6 +1345,438 @@ window.propertyAgentApp = function propertyAgentApp() {
 
         isCustomDepositPct() {
             return Number.isFinite(Number(this.filters?.depositPct)) && ![5, 10, 15, 20, 25, 35].includes(Number(this.filters.depositPct));
+        },
+
+        mobileFilterSummary() {
+            const center = (this.filters && this.filters.centerLocation) || 'Glasgow Central';
+            const radius = (this.filters && this.filters.radiusMiles) || 15;
+            const maxPrice = Number(this.filters && this.filters.maxPrice);
+            const priceStr = (Number.isFinite(maxPrice) && maxPrice > 0)
+                ? ('≤£' + (maxPrice >= 1000 ? Math.round(maxPrice / 1000) + 'k' : maxPrice))
+                : 'Any £';
+            const beds = Number(this.filters && this.filters.minBedrooms) || 1;
+            return `${center} • ${radius} mi • ${priceStr} • ${beds}+ beds`;
+        },
+
+        applyTheme(isDark) {
+            if (typeof document !== 'undefined' && document.documentElement) {
+                document.documentElement.classList.toggle('dark', !!isDark);
+                const themeMeta = document.querySelector('meta[name="theme-color"]');
+                if (themeMeta) {
+                    themeMeta.setAttribute('content', isDark ? '#020617' : '#0f172a');
+                }
+            }
+        },
+
+        toggleDarkMode() {
+            this.darkMode = !this.darkMode;
+            this.applyTheme(this.darkMode);
+            State.savePersistedTheme(this.darkMode ? 'dark' : 'light');
+        },
+
+        totalPages() {
+            const total = this.filteredAndSortedResults().length;
+            const size = Math.max(1, Number(this.pageSize) || 20);
+            return Math.max(1, Math.ceil(total / size));
+        },
+
+        pageStartIndex() {
+            const size = Math.max(1, Number(this.pageSize) || 20);
+            const page = Math.min(Math.max(1, Number(this.currentPage) || 1), this.totalPages());
+            return (page - 1) * size;
+        },
+
+        pageEndIndex() {
+            const total = this.filteredAndSortedResults().length;
+            const size = Math.max(1, Number(this.pageSize) || 20);
+            return Math.min(total, this.pageStartIndex() + size);
+        },
+
+        paginatedResults() {
+            const list = this.filteredAndSortedResults();
+            if (list.length === 0) return [];
+            return list.slice(this.pageStartIndex(), this.pageEndIndex());
+        },
+
+        visiblePageNumbers() {
+            const total = this.totalPages();
+            if (total <= 7) {
+                const all = [];
+                for (let i = 1; i <= total; i++) {
+                    all.push({ key: 'p-' + i, isEllipsis: false, num: i });
+                }
+                return all;
+            }
+            const cur = Math.min(Math.max(1, Number(this.currentPage) || 1), total);
+            const raw = new Set([1, total, cur - 1, cur, cur + 1]);
+            const sorted = Array.from(raw)
+                .filter(n => n >= 1 && n <= total)
+                .sort((a, b) => a - b);
+            const items = [];
+            let prev = null;
+            for (const p of sorted) {
+                if (prev !== null) {
+                    if (p - prev === 2) {
+                        items.push({ key: 'p-' + (prev + 1), isEllipsis: false, num: prev + 1 });
+                    } else if (p - prev > 2) {
+                        items.push({ key: 'el-' + prev, isEllipsis: true });
+                    }
+                }
+                items.push({ key: 'p-' + p, isEllipsis: false, num: p });
+                prev = p;
+            }
+            return items;
+        },
+
+        goToPage(page, scrollToTop = false) {
+            const target = Math.min(Math.max(1, Number(page) || 1), this.totalPages());
+            this.currentPage = target;
+            if (scrollToTop && this.$refs && this.$refs.resultsTop && typeof this.$refs.resultsTop.scrollIntoView === 'function') {
+                this.$nextTick(() => {
+                    this.$refs.resultsTop.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                });
+            }
+        },
+
+        onPageSizeChange() {
+            const allowed = Array.isArray(this.pageSizeOptions) ? this.pageSizeOptions : [10, 20, 50, 100];
+            const parsed = parseInt(this.pageSize, 10);
+            this.pageSize = allowed.includes(parsed) ? parsed : 20;
+            State.savePersistedPageSize(this.pageSize);
+            this.currentPage = 1;
+        },
+
+        persistPaneState() {
+            State.savePersistedPaneState({
+                sidebarCollapsed: !!this.sidebarCollapsed,
+                showCriteriaPane: !!this.showCriteriaPane,
+                showSuggestedChips: !!this.showSuggestedChips,
+                showScottishFinance: !!this.showScottishFinance,
+                showTransitSection: !!this.showTransitSection,
+                showScrapeSection: !!this.showScrapeSection,
+                compactCards: !!this.compactCards
+            });
+        },
+
+        togglePane(key) {
+            if (!key || typeof this[key] !== 'boolean') return;
+            this[key] = !this[key];
+            this.persistPaneState();
+            if (key === 'sidebarCollapsed') {
+                this.$nextTick(() => this.refreshMap(false));
+            }
+        },
+
+        scottishFinanceSummary() {
+            const uplift = (this.offersOverSelectValue && this.offersOverSelectValue !== 'AUTO')
+                ? ((Number(this.offersOverSelectValue) >= 0 ? '+' : '') + this.offersOverSelectValue + '%')
+                : 'Auto uplift';
+            const dep = (this.filters && this.filters.depositPct !== undefined) ? (this.filters.depositPct + '% dep') : '15% dep';
+            const parts = [uplift, dep];
+            if (this.filters && this.filters.additionalDwelling) parts.push('+8% ADS');
+            else if (this.filters && this.filters.firstTimeBuyer) parts.push('FTB');
+            const maxCash = Number(this.filters && this.filters.maxUpfrontCashGbp);
+            if (Number.isFinite(maxCash) && maxCash > 0) {
+                parts.push('Cash ≤£' + (maxCash >= 1000 ? Math.round(maxCash / 1000) + 'k' : maxCash));
+            }
+            return parts.join(' • ');
+        },
+
+        transitSummary() {
+            const maxMins = (this.filters && this.filters.maxDoorToCentralCommuteMins) || 45;
+            const modes = Array.isArray(this.filters && this.filters.transportModes) && this.filters.transportModes.length > 0
+                ? this.filters.transportModes.join(', ')
+                : 'Any mode';
+            let summary = `≤${maxMins}m • ${modes}`;
+            if (this.showSecondCommuter && this.filters && this.filters.secondCenterLocation) {
+                summary += ' • 2nd commuter';
+            }
+            return summary;
+        },
+
+        scrapeSectionSummary() {
+            if (this.scrapeJob && this.scrapeJob.running) {
+                return 'Job running (' + (this.scrapeJob.elapsedSeconds || 0) + 's)...';
+            }
+            const provider = (this.filters && this.filters.portalProvider) || 'rightmove';
+            const label = provider === 'all' ? 'All Portals' : (provider === 'onthemarket' ? 'OnTheMarket' : 'Rightmove');
+            return `${label} • ${this.totalIndexedCount || 0} in DB`;
+        },
+
+        filteredAndSortedResults() {
+            const raw = Array.isArray(this.results) ? this.results : [];
+            const q = (this.quickSearch || '').trim().toLowerCase();
+            const sortBy = this.sortBy || 'score';
+            const drops = !!this.onlyPriceDrops;
+            const hr = !!this.onlyVerifiedHr;
+            const c = this._filteredSortCache;
+            if (c && c.raw === raw && c.q === q && c.sortBy === sortBy && c.drops === drops && c.hr === hr) {
+                return c.value;
+            }
+            let list = raw.filter(p => {
+                if (!p) return false;
+                if (drops && !(Number(p.priceDropGbp || 0) > 0)) return false;
+                if (hr && !(p.costBreakdown && p.costBreakdown.homeReportVerified)) return false;
+                if (q) {
+                    const haystack = [
+                        p.title,
+                        p.address,
+                        p.nearestStationName,
+                        p.propertyType,
+                        p.schoolAndArea && p.schoolAndArea.nonDenomSecondary,
+                        p.schoolAndArea && p.schoolAndArea.neighbourhoodName
+                    ].filter(Boolean).join(' ').toLowerCase();
+                    if (!haystack.includes(q)) return false;
+                }
+                return true;
+            });
+
+            if (sortBy !== 'score') {
+                list = list.slice().sort((a, b) => {
+                    switch (sortBy) {
+                        case 'price_asc':
+                            return (a.priceGbp || 0) - (b.priceGbp || 0);
+                        case 'cash_asc': {
+                            const ca = a.costBreakdown ? a.costBreakdown.totalUpfrontCashGbp : Number.MAX_SAFE_INTEGER;
+                            const cb = b.costBreakdown ? b.costBreakdown.totalUpfrontCashGbp : Number.MAX_SAFE_INTEGER;
+                            return ca - cb;
+                        }
+                        case 'commute_asc':
+                            return (a.doorToTargetMins || 999) - (b.doorToTargetMins || 999);
+                        case 'value_asc': {
+                            const va = (a.costBreakdown && a.costBreakdown.pricePerSqmGbp) ? a.costBreakdown.pricePerSqmGbp : Number.MAX_SAFE_INTEGER;
+                            const vb = (b.costBreakdown && b.costBreakdown.pricePerSqmGbp) ? b.costBreakdown.pricePerSqmGbp : Number.MAX_SAFE_INTEGER;
+                            return va - vb;
+                        }
+                        case 'drop_desc':
+                            return (b.priceDropGbp || 0) - (a.priceDropGbp || 0);
+                        case 'beds_desc':
+                            return (b.bedrooms || 0) - (a.bedrooms || 0);
+                        default:
+                            return (b.overallScore || 0) - (a.overallScore || 0);
+                    }
+                });
+            }
+            this._filteredSortCache = { raw, q, sortBy, drops, hr, value: list };
+            return list;
+        },
+
+        clearQuickFilters() {
+            this.quickSearch = '';
+            this.sortBy = 'score';
+            this.onlyPriceDrops = false;
+            this.onlyVerifiedHr = false;
+            this.currentPage = 1;
+            this.refreshMap(false);
+        },
+
+        resetAllFilters() {
+            if (this.scrapeJob && this.scrapeJob.running) {
+                this.showToast('Cannot reset scope while background scrape is running.');
+                return;
+            }
+            this.filters = State.createInitialFilters();
+            this.offersOverSelectValue = 'AUTO';
+            this.showSecondCommuter = false;
+            this.abortSemanticSearchState(false);
+            this.clearQuickFilters();
+            State.clearPersistedFilters();
+            this.runRanker();
+            this.showToast('Filters reset to defaults');
+        },
+
+        isCardExpanded(listingId) {
+            return !this.compactCards || !!(this.expandedCards && this.expandedCards[listingId]);
+        },
+
+        toggleCardExpanded(listingId) {
+            if (!listingId) return;
+            this.expandedCards = {
+                ...this.expandedCards,
+                [listingId]: !this.expandedCards[listingId]
+            };
+        },
+
+        showToast(message, options = {}) {
+            if (!message) return;
+            const id = this.nextToastId++;
+            const durationMs = Number(options.durationMs) || 4500;
+            const toast = {
+                id,
+                message,
+                actionLabel: options.actionLabel || '',
+                onAction: typeof options.onAction === 'function' ? options.onAction : null,
+                timer: null
+            };
+            toast.timer = setTimeout(() => this.dismissToast(id), durationMs);
+            const next = [...(this.toasts || []), toast];
+            while (next.length > 3) {
+                const dropped = next.shift();
+                if (dropped && dropped.timer) clearTimeout(dropped.timer);
+            }
+            this.toasts = next;
+        },
+
+        dismissToast(id) {
+            const list = this.toasts || [];
+            const found = list.find(t => t.id === id);
+            if (found && found.timer) clearTimeout(found.timer);
+            this.toasts = list.filter(t => t.id !== id);
+        },
+
+        async triggerToastAction(toast) {
+            if (!toast) return;
+            const fn = toast.onAction;
+            this.dismissToast(toast.id);
+            if (typeof fn === 'function') {
+                try {
+                    await fn();
+                } catch (e) {
+                    this.showToast('Action failed: ' + (e.message || 'error'));
+                }
+            }
+        },
+
+        modalPhotos() {
+            const prop = this.selectedProperty;
+            if (!prop) return [];
+            const imgs = prop.allImageUrls;
+            const thumb = prop.thumbnailUrl;
+            const c = this._modalPhotosCache;
+            if (c && c.prop === prop && c.imgs === imgs && c.thumb === thumb) {
+                return c.value;
+            }
+            const arr = Array.isArray(imgs)
+                ? imgs.filter(u => this.isRealMediaUrl(u))
+                : [];
+            const value = arr.length > 0
+                ? arr
+                : (this.isRealMediaUrl(thumb) ? [thumb] : []);
+            this._modalPhotosCache = { prop, imgs, thumb, value };
+            return value;
+        },
+
+        activeModalPhotoIndex() {
+            const photos = this.modalPhotos();
+            if (photos.length === 0) return -1;
+            const idx = photos.indexOf(this.activeModalPhoto);
+            return idx >= 0 ? idx : 0;
+        },
+
+        stepModalPhoto(delta) {
+            const photos = this.modalPhotos();
+            if (photos.length <= 1) return;
+            const cur = this.activeModalPhotoIndex();
+            const next = ((cur < 0 ? 0 : cur) + delta + photos.length) % photos.length;
+            this.activeModalPhoto = photos[next];
+        },
+
+        handleModalKeydown(event) {
+            if (!this.selectedProperty) return;
+            if (event && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return;
+            const tag = event && event.target && event.target.tagName ? event.target.tagName.toUpperCase() : '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+            if (event.key === 'ArrowLeft') {
+                event.preventDefault();
+                this.stepModalPhoto(-1);
+            } else if (event.key === 'ArrowRight') {
+                event.preventDefault();
+                this.stepModalPhoto(1);
+            }
+        },
+
+        activeFilterChips() {
+            const f = this.filters || {};
+            const chipKey = JSON.stringify([
+                !!f.bypassHardFilters,
+                Number(f.maxUpfrontCashGbp || 0),
+                !!f.requireFreeStationParking,
+                !!f.requireStepFreeCategoryA,
+                !!this.showSecondCommuter,
+                String(f.secondCenterLocation || '').trim(),
+                Number(f.maxSecondCommuteMins || 45),
+                !!this.onlyPriceDrops,
+                !!this.onlyVerifiedHr,
+                String(this.quickSearch || '').trim(),
+                this.sortBy || 'score'
+            ]);
+            if (this._activeFilterChipsCache && this._activeFilterChipsCache.key === chipKey) {
+                return this._activeFilterChipsCache.value;
+            }
+            const chips = [];
+            if (f.bypassHardFilters) {
+                chips.push({
+                    id: 'bypass',
+                    label: '🔓 Cutoff Bypass Active',
+                    clear: () => { this.filters.bypassHardFilters = false; this.runRanker(); }
+                });
+            }
+            if (Number(f.maxUpfrontCashGbp || 0) > 0) {
+                chips.push({
+                    id: 'cash',
+                    label: 'Cash ≤£' + Number(f.maxUpfrontCashGbp).toLocaleString(),
+                    clear: () => { this.filters.maxUpfrontCashGbp = 0; this.runRanker(); }
+                });
+            }
+            if (f.requireFreeStationParking) {
+                chips.push({
+                    id: 'pr',
+                    label: '🅿️ Free P&R Only',
+                    clear: () => { this.filters.requireFreeStationParking = false; this.runRanker(); }
+                });
+            }
+            if (f.requireStepFreeCategoryA) {
+                chips.push({
+                    id: 'cata',
+                    label: '♿ Cat A Step-Free',
+                    clear: () => { this.filters.requireStepFreeCategoryA = false; this.runRanker(); }
+                });
+            }
+            if (this.showSecondCommuter && f.secondCenterLocation && String(f.secondCenterLocation).trim()) {
+                chips.push({
+                    id: 'partnerb',
+                    label: '👥 Partner B: ' + String(f.secondCenterLocation).trim() + ' (≤' + (f.maxSecondCommuteMins || 45) + 'm)',
+                    clear: () => { this.filters.secondCenterLocation = ''; this.showSecondCommuter = false; this.runRanker(); }
+                });
+            }
+            if (this.onlyPriceDrops) {
+                chips.push({
+                    id: 'drops',
+                    label: '📉 Price Drops Only',
+                    clear: () => { this.onlyPriceDrops = false; this.currentPage = 1; this.refreshMap(false); }
+                });
+            }
+            if (this.onlyVerifiedHr) {
+                chips.push({
+                    id: 'hr',
+                    label: '📑 Verified HR Only',
+                    clear: () => { this.onlyVerifiedHr = false; this.currentPage = 1; this.refreshMap(false); }
+                });
+            }
+            if (this.quickSearch && this.quickSearch.trim()) {
+                chips.push({
+                    id: 'qsearch',
+                    label: 'Search: "' + this.quickSearch.trim() + '"',
+                    clear: () => { this.quickSearch = ''; this.currentPage = 1; this.refreshMap(false); }
+                });
+            }
+            if (this.sortBy && this.sortBy !== 'score') {
+                const sortNames = {
+                    price_asc: 'Sort: Lowest Asking',
+                    cash_asc: 'Sort: Lowest Cash',
+                    commute_asc: 'Sort: Fastest Commute',
+                    value_asc: 'Sort: Best £/m²',
+                    drop_desc: 'Sort: Biggest Drop',
+                    beds_desc: 'Sort: Most Beds'
+                };
+                chips.push({
+                    id: 'sort',
+                    label: sortNames[this.sortBy] || ('Sort: ' + this.sortBy),
+                    clear: () => { this.sortBy = 'score'; this.currentPage = 1; }
+                });
+            }
+            this._activeFilterChipsCache = { key: chipKey, value: chips };
+            return chips;
         }
     };
 };

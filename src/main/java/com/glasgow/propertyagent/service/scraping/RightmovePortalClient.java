@@ -83,6 +83,10 @@ public class RightmovePortalClient {
         .maximumSize(500)
         .expireAfterWrite(Duration.ofHours(24))
         .build();
+    private final Cache<String, Boolean> typeaheadNegativeCache = Caffeine.newBuilder()
+        .maximumSize(256)
+        .expireAfterWrite(Duration.ofMinutes(15))
+        .build();
 
     public RightmovePortalClient(
             HeadlessChromeService headlessChromeService,
@@ -129,8 +133,8 @@ public class RightmovePortalClient {
 
     public String buildRightmoveQueryParams(List<String> propertyTypes, int maxPrice, int minBedrooms) {
         StringBuilder sb = new StringBuilder();
-        if (propertyTypes != null && !propertyTypes.isEmpty() && propertyTypes.size() < 5) {
-            List<String> tokens = new ArrayList<>();
+        if (propertyTypes != null && !propertyTypes.isEmpty()) {
+            Set<String> tokens = new LinkedHashSet<>();
             for (String pt : propertyTypes) {
                 if (pt == null || pt.isBlank()) continue;
                 String lower = pt.trim().toLowerCase(Locale.ROOT);
@@ -146,7 +150,7 @@ public class RightmovePortalClient {
                     tokens.add("flat");
                 }
             }
-            if (!tokens.isEmpty()) {
+            if (!tokens.isEmpty() && tokens.size() < 5) {
                 sb.append("&propertyTypes=").append(String.join("%2C", tokens));
             }
         }
@@ -201,12 +205,12 @@ public class RightmovePortalClient {
             new RightmoveCorridor("REGION^550", "Greater Glasgow", 55.8609, -4.2514, 7.5, baseRmRadius),
             new RightmoveCorridor("REGION^1021", "Paisley & Renfrewshire", 55.8456, -4.4239, 7.5, baseRmRadius),
             new RightmoveCorridor("REGION^61413", "South Lanarkshire", 55.7780, -4.1100, 12.0, baseRmRadius),
+            new RightmoveCorridor("REGION^61412", "North Lanarkshire", 55.8650, -3.9800, 10.0, baseRmRadius),
             new RightmoveCorridor("REGION^462", "East Kilbride", 55.7644, -4.1769, 4.5, baseRmRadius)
         ));
 
         record OuterHub(String queryName, double lat, double lon, double spanMiles) {}
         List<OuterHub> outerHubs = List.of(
-            new OuterHub("North Lanarkshire", 55.8650, -3.9800, 10.0),
             new OuterHub("East Dunbartonshire", 55.9350, -4.2300, 6.5),
             new OuterHub("East Renfrewshire", 55.7850, -4.3350, 6.0),
             new OuterHub("West Dunbartonshire", 55.9450, -4.5300, 7.5),
@@ -218,11 +222,14 @@ public class RightmovePortalClient {
         for (OuterHub hub : outerHubs) {
             double dist = stationService.calculateDistanceFromCenterMiles(locTrimmed, hub.lat(), hub.lon());
             if (dist - hub.spanMiles() <= radiusMiles) {
+                boolean wasNegativeCached = typeaheadNegativeCache.getIfPresent(hub.queryName().toLowerCase(Locale.ROOT)) != null;
                 RightmoveCorridor resolved = lookupRightmoveTypeahead(hub.queryName(), baseRmRadius);
                 if (resolved != null) {
                     regionalDefaults.add(new RightmoveCorridor(
                         resolved.code(), resolved.displayName(), hub.lat(), hub.lon(), hub.spanMiles(), baseRmRadius
                     ));
+                } else if (wasNegativeCached) {
+                    log.debug("Skipping outer corridor hub '{}' (cached typeahead miss)", hub.queryName());
                 } else {
                     log.warn("Rightmove typeahead resolution returned null for corridor hub '{}'", hub.queryName());
                 }
@@ -247,14 +254,18 @@ public class RightmovePortalClient {
         return selected;
     }
 
-    private RightmoveCorridor lookupRightmoveTypeahead(String rawLocation, double queryRadiusMiles) {
+    protected RightmoveCorridor lookupRightmoveTypeahead(String rawLocation, double queryRadiusMiles) {
         if (rawLocation == null || rawLocation.isBlank()) return null;
         String clean = rawLocation.replaceAll("\\(.*?\\)", "").replace("&", " ").replaceAll("\\s+", " ").trim();
         if (clean.isEmpty()) return null;
 
-        RightmoveCorridor cached = typeaheadCorridorCache.getIfPresent(clean.toLowerCase(Locale.ROOT));
+        String cleanLower = clean.toLowerCase(Locale.ROOT);
+        RightmoveCorridor cached = typeaheadCorridorCache.getIfPresent(cleanLower);
         if (cached != null) {
             return new RightmoveCorridor(cached.code(), cached.displayName(), cached.approxLat(), cached.approxLon(), cached.spanMiles(), queryRadiusMiles);
+        }
+        if (typeaheadNegativeCache.getIfPresent(cleanLower) != null) {
+            return null;
         }
 
         boolean looksLikePostcode = clean.matches("(?i)^(G|PA|ML|KA|FK|EH)\\d.*");
@@ -276,7 +287,9 @@ public class RightmovePortalClient {
                     .GET()
                     .build();
                 HttpResponse<String> resp = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() == 200 && resp.body() != null && !resp.body().isBlank()) {
+                if (resp.statusCode() != 200) {
+                    log.debug("Rightmove los typeahead returned HTTP {} for '{}'", resp.statusCode(), q);
+                } else if (resp.body() != null && !resp.body().isBlank()) {
                     JsonNode matches = objectMapper.readTree(resp.body()).path("matches");
                     if (matches.isArray()) {
                         for (JsonNode m : matches) {
@@ -292,7 +305,7 @@ public class RightmovePortalClient {
                                 RightmoveCorridor resolved = new RightmoveCorridor(
                                     type + "^" + id, displayName, 0.0, 0.0, 5.0, queryRadiusMiles
                                 );
-                                typeaheadCorridorCache.put(clean.toLowerCase(Locale.ROOT), resolved);
+                                typeaheadCorridorCache.put(cleanLower, resolved);
                                 log.info("Resolved Rightmove location '{}' -> {} ({})", rawLocation, resolved.code(), resolved.displayName());
                                 return resolved;
                             }
@@ -306,7 +319,74 @@ public class RightmovePortalClient {
                 log.debug("Rightmove typeahead lookup skipped for '{}': {}", q, e.getMessage());
             }
         }
+
+        // Classic Rightmove uknostreet typeahead fallback (when los.rightmove.co.uk blocks or returns empty)
+        for (String q : List.of(clean)) {
+            String path = buildClassicTypeaheadPath(q);
+            if (path.isEmpty()) continue;
+            try {
+                String url = "https://www.rightmove.co.uk/typeAhead/uknostreet/" + path + "/";
+                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .header("User-Agent", userAgent)
+                    .header("Accept", "application/json")
+                    .header("Referer", "https://www.rightmove.co.uk/")
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+                HttpResponse<String> resp = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() != 200) {
+                    log.debug("Rightmove classic typeahead returned HTTP {} for '{}'", resp.statusCode(), q);
+                } else if (resp.body() != null && !resp.body().isBlank()) {
+                    JsonNode locs = objectMapper.readTree(resp.body()).path("typeAheadLocations");
+                    if (locs.isArray()) {
+                        for (JsonNode m : locs) {
+                            String identifier = m.path("locationIdentifier").asString("");
+                            String displayName = m.path("displayName").asString(clean);
+                            if (identifier.isBlank()) continue;
+                            String dispLower = displayName.toLowerCase(Locale.ROOT);
+                            boolean scottishMatch = looksLikePostcode
+                                || scottishHints.stream().anyMatch(dispLower::contains);
+                            if (scottishMatch) {
+                                RightmoveCorridor resolved = new RightmoveCorridor(
+                                    identifier, displayName, 0.0, 0.0, 5.0, queryRadiusMiles
+                                );
+                                typeaheadCorridorCache.put(cleanLower, resolved);
+                                log.info("Resolved Rightmove location via classic typeahead '{}' -> {} ({})", rawLocation, resolved.code(), resolved.displayName());
+                                return resolved;
+                            }
+                        }
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (Exception e) {
+                log.debug("Rightmove classic typeahead fallback skipped for '{}': {}", q, e.getMessage());
+            }
+        }
+
+        typeaheadNegativeCache.put(cleanLower, Boolean.TRUE);
         return null;
+    }
+
+    public static String buildClassicTypeaheadPath(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return "";
+        }
+        String normalized = rawQuery.toUpperCase(Locale.ROOT)
+            .replaceAll("[^A-Z0-9 ]", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        if (normalized.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < normalized.length(); i += 2) {
+            if (i > 0) sb.append('/');
+            String chunk = normalized.substring(i, Math.min(normalized.length(), i + 2));
+            sb.append(chunk.replace(" ", "%20"));
+        }
+        return sb.toString();
     }
 
     public String buildSearchUrl(RightmoveCorridor corridor, int pageIdx, String queryFilters) {
@@ -397,7 +477,7 @@ public class RightmovePortalClient {
             }
             String qualifier = item.path("price").path("displayPrices").path(0).path("displayPriceQualifier").asString("").trim();
 
-            String address = item.path("displayAddress").asString("Greater Glasgow")
+            String address = nonBlankText(item.path("displayAddress"), "Greater Glasgow")
                 .replace("\r\n", ", ").replace("\n", ", ").trim();
             String fullTypeDesc = item.path("propertyTypeFullDescription").asString("");
             String rawType = item.path("propertySubType").asString("");
@@ -433,11 +513,13 @@ public class RightmovePortalClient {
             double lat = item.path("location").path("latitude").asDouble(0.0);
             double lon = item.path("location").path("longitude").asDouble(0.0);
 
-            String propUrl = item.path("propertyUrl").asString("").trim();
+            String propUrl = nonBlankText(item.path("propertyUrl"), "").trim();
             if (propUrl.isBlank()) {
                 propUrl = "/properties/" + rawId;
             }
-            String listingUrl = propUrl.startsWith("http") ? propUrl : "https://www.rightmove.co.uk" + propUrl;
+            String listingUrl = propUrl.startsWith("http")
+                ? propUrl
+                : "https://www.rightmove.co.uk" + (propUrl.startsWith("/") ? propUrl : "/" + propUrl);
 
             List<String> galleryImages = new ArrayList<>();
             JsonNode imgArray = item.path("propertyImages").path("images");
@@ -467,9 +549,10 @@ public class RightmovePortalClient {
             }
 
             String propTitle = !fullTypeDesc.isBlank() ? fullTypeDesc : (bedrooms + " bed " + normalizedType);
-            String agentName = item.path("customer").path("branchDisplayName").asString(
-                item.path("customer").path("brandTradingName").asString("Estate Agent")
-            );
+            String agentName = nonBlankText(item.path("customer").path("branchDisplayName"), null);
+            if (agentName == null) {
+                agentName = nonBlankText(item.path("customer").path("brandTradingName"), "Estate Agent");
+            }
 
             candidates.add(new PortalListingCandidate(
                 "RIGHTMOVE",
@@ -548,7 +631,7 @@ public class RightmovePortalClient {
                                     int descIdx = textObj.path("description").asInt(-1);
                                     if (descIdx >= 0 && descIdx < arr.size()) {
                                         String rawHtmlDesc = arr.get(descIdx).asString("");
-                                        fullDescription = Jsoup.parse(rawHtmlDesc.replace("<br/>", "\n").replace("<br>", "\n")).text();
+                                        fullDescription = extractParagraphText(rawHtmlDesc);
                                     }
                                 }
                                 for (String fpUrl : extractPageModelMediaUrls(arr, propData, "floorplans")) {
@@ -663,9 +746,9 @@ public class RightmovePortalClient {
         for (JsonNode entryRef : mediaListNode) {
             JsonNode entry = resolvePageModelNode(arr, entryRef);
             if (entry.isString()) {
-                String s = entry.asString("");
-                if (s.startsWith("http")) {
-                    urls.add(s);
+                String normalized = normalizeRightmoveMediaUrl(entry.asString(""));
+                if (normalized != null) {
+                    urls.add(normalized);
                 }
                 continue;
             }
@@ -673,9 +756,9 @@ public class RightmovePortalClient {
                 for (String key : List.of("url", "srcUrl", "imageUrl")) {
                     JsonNode urlNode = resolvePageModelNode(arr, entry.path(key));
                     if (urlNode.isString()) {
-                        String u = urlNode.asString("");
-                        if (u.startsWith("http")) {
-                            urls.add(u);
+                        String normalized = normalizeRightmoveMediaUrl(urlNode.asString(""));
+                        if (normalized != null) {
+                            urls.add(normalized);
                             break;
                         }
                     }
@@ -719,5 +802,37 @@ public class RightmovePortalClient {
         return !imgUrl.contains("_max_135x")
             && !imgUrl.contains("company-logo")
             && !imgUrl.contains("branch-logo");
+    }
+
+    private static String normalizeRightmoveMediaUrl(String rawUrl) {
+        if (rawUrl == null) return null;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return null;
+        if (trimmed.startsWith("http")) return trimmed;
+        if (trimmed.startsWith("//")) return "https:" + trimmed;
+        return "https://media.rightmove.co.uk/" + (trimmed.startsWith("/") ? trimmed.substring(1) : trimmed);
+    }
+
+    private static String extractParagraphText(String rawHtmlDesc) {
+        if (rawHtmlDesc == null || rawHtmlDesc.isBlank()) return "";
+        String marked = rawHtmlDesc
+            .replaceAll("(?i)<br\\s*/?>", "\n")
+            .replaceAll("(?i)</(?:p|div|li|h[1-6])>", "\n\n")
+            .replaceAll("(?i)<li[^>]*>", "\n• ");
+        org.jsoup.nodes.Document doc = Jsoup.parse(marked);
+        doc.outputSettings(new org.jsoup.nodes.Document.OutputSettings().prettyPrint(false));
+        String whole = doc.body() != null ? doc.body().wholeText() : doc.wholeText();
+        return whole.replaceAll("[ \\t\\r]+", " ")
+            .replaceAll(" *\\n *", "\n")
+            .replaceAll("\\n{3,}", "\n\n")
+            .trim();
+    }
+
+    private static String nonBlankText(JsonNode node, String fallback) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return fallback;
+        }
+        String text = node.asString("");
+        return text.isBlank() ? fallback : text;
     }
 }

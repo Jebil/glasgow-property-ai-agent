@@ -190,7 +190,7 @@ public class PropertyScoringEngine {
         int missedMustHaveCount = 0;
         int dynamicScore;
         int bypassPenalty = Boolean.TRUE.equals(filterRequest.bypassHardFilters())
-            ? computeBypassFilterPenalty(filterRequest, entity, transit, costBreakdown, compromised)
+            ? computeBypassFilterPenalty(filterRequest, entity, station, transit, secondTransit, costBreakdown, compromised)
             : 0;
         if (criteria.isEmpty()) {
             int basePoints = 38;
@@ -267,7 +267,7 @@ public class PropertyScoringEngine {
                 matched.add("Strong budget headroom (£" + String.format("%,d", filterRequest.maxPrice() - entity.getPriceGbp()) + " below max)");
             }
         }
-        if (entity.getBedrooms() > filterRequest.minBedrooms()) {
+        if (filterRequest.minBedrooms() > 0 && entity.getBedrooms() > filterRequest.minBedrooms()) {
             valueScore = Math.min(15, valueScore + 2);
             matched.add("Extra bedroom capacity (" + entity.getBedrooms() + " beds)");
         }
@@ -368,7 +368,9 @@ public class PropertyScoringEngine {
     private static int computeBypassFilterPenalty(
             SearchFilterRequest filterRequest,
             IndexedPropertyEntity entity,
+            StationProfile station,
             StationCommuteService.TransitEvaluation transit,
+            StationCommuteService.TransitEvaluation secondTransit,
             ScottishCostBreakdown costBreakdown,
             List<String> compromised) {
         int penalty = 0;
@@ -377,6 +379,10 @@ public class PropertyScoringEngine {
             penalty += 8;
             compromised.add("Property type is " + entity.getPropertyType() + " (sidebar prefers " + String.join("/", preferredTypes) + ")");
         }
+        if (filterRequest.minBedrooms() > 0 && entity.getBedrooms() < filterRequest.minBedrooms()) {
+            penalty += 8;
+            compromised.add(entity.getBedrooms() + " bedrooms below " + filterRequest.minBedrooms() + "-bed sidebar minimum");
+        }
         if (filterRequest.radiusMiles() > 0 && transit.distanceFromTargetMiles() > filterRequest.radiusMiles()) {
             penalty += 6;
             compromised.add("Distance " + transit.distanceFromTargetMiles() + " mi exceeds " + filterRequest.radiusMiles() + " mi sidebar radius");
@@ -384,6 +390,26 @@ public class PropertyScoringEngine {
         if (filterRequest.maxDoorToCentralCommuteMins() > 0 && transit.doorToTargetMins() > filterRequest.maxDoorToCentralCommuteMins()) {
             penalty += 6;
             compromised.add("Transit " + transit.doorToTargetMins() + "m exceeds " + filterRequest.maxDoorToCentralCommuteMins() + "m sidebar limit");
+        }
+        if (filterRequest.minServicesPerHour() > 0 && transit.servicesPerHourPeak() < filterRequest.minServicesPerHour()) {
+            penalty += 5;
+            compromised.add("Transit frequency " + transit.servicesPerHourPeak() + "/hr below " + filterRequest.minServicesPerHour() + "/hr sidebar minimum");
+        }
+        if (secondTransit != null && filterRequest.maxSecondCommuteMins() != null && filterRequest.maxSecondCommuteMins() > 0
+                && secondTransit.doorToTargetMins() > filterRequest.maxSecondCommuteMins()) {
+            penalty += 5;
+        }
+        if (filterRequest.requireFreeStationParking()
+                && !entity.isStationFreeParking()
+                && (station == null || !station.freeParkAndRide())) {
+            penalty += 4;
+            compromised.add("Nearest station lacks free Park & Ride");
+        }
+        if (filterRequest.requireStepFreeCategoryA()
+                && !"A".equalsIgnoreCase(entity.getStationAccessibilityCategory())
+                && (station == null || !"A".equalsIgnoreCase(station.accessibilityCategory()))) {
+            penalty += 4;
+            compromised.add("Nearest station lacks Category A step-free access");
         }
         if (filterRequest.maxPrice() > 0 && entity.getPriceGbp() > filterRequest.maxPrice()) {
             penalty += 8;

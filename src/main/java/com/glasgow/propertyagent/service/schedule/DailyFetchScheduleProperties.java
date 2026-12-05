@@ -4,7 +4,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Type-safe ConfigurationProperties binding for daily scheduled property fetches (B4-01).
@@ -55,8 +57,12 @@ public class DailyFetchScheduleProperties {
         return radiusMiles;
     }
 
+    private static final Set<String> VALID_PROVIDERS = Set.of("all", "rightmove", "onthemarket");
+
     public void setRadiusMiles(double radiusMiles) {
-        this.radiusMiles = radiusMiles;
+        if (Double.isFinite(radiusMiles) && radiusMiles > 0.0) {
+            this.radiusMiles = Math.max(0.5, Math.min(50.0, radiusMiles));
+        }
     }
 
     public String getPortalProvider() {
@@ -65,7 +71,10 @@ public class DailyFetchScheduleProperties {
 
     public void setPortalProvider(String portalProvider) {
         if (portalProvider != null && !portalProvider.isBlank()) {
-            this.portalProvider = portalProvider.trim();
+            String normalized = portalProvider.trim().toLowerCase(Locale.ROOT);
+            if (VALID_PROVIDERS.contains(normalized)) {
+                this.portalProvider = normalized;
+            }
         }
     }
 

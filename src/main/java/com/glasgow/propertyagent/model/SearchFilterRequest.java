@@ -9,6 +9,7 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 import java.util.List;
 
@@ -23,7 +24,7 @@ public record SearchFilterRequest(
     @JsonSetter(nulls = Nulls.AS_EMPTY) @Min(5) @Max(240) int maxDoorToCentralCommuteMins,
     @JsonSetter(nulls = Nulls.AS_EMPTY) boolean requireFreeStationParking,
     @JsonSetter(nulls = Nulls.AS_EMPTY) boolean requireStepFreeCategoryA,
-    List<@Valid CriterionWeight> dynamicCriteria,
+    @Size(max = 25, message = "At most 25 dynamic criteria are allowed") List<@Valid CriterionWeight> dynamicCriteria,
     String portalProvider,
     Boolean bypassHardFilters,
     // FEAT-04: Dual-Commuter Household Mode (Partner B)

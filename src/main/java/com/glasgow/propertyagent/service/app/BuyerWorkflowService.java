@@ -66,6 +66,26 @@ public class BuyerWorkflowService {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
     }
 
+    public List<String> getShortlistedListingIds() {
+        if (repository != null) {
+            return repository.findShortlistedListingIds();
+        }
+        return fallbackMemoryStore.values().stream()
+            .filter(e -> e.isShortlisted() && !e.isHidden())
+            .map(UserPropertyStateEntity::getListingId)
+            .toList();
+    }
+
+    public List<String> getHiddenListingIds() {
+        if (repository != null) {
+            return repository.findHiddenListingIds();
+        }
+        return fallbackMemoryStore.values().stream()
+            .filter(UserPropertyStateEntity::isHidden)
+            .map(UserPropertyStateEntity::getListingId)
+            .toList();
+    }
+
     public Map<String, BuyerWorkflowState> loadStatesForListings(Collection<String> listingIds) {
         if (listingIds == null || listingIds.isEmpty()) {
             return Map.of();
@@ -141,27 +161,23 @@ public class BuyerWorkflowService {
         Instant now = Instant.now();
 
         if (repository != null) {
-            try {
-                int affected = repository.upsertWorkflowStateAtomic(
-                    listingId,
-                    effShortlisted,
-                    effHidden,
-                    effViewingStatus,
-                    req.viewingNotes() != null,
-                    req.viewingNotes(),
-                    req.homeReportValuationGbp() != null,
-                    effHrVal,
-                    req.floorAreaSqm() != null,
-                    effFloorSqm,
-                    req.councilTaxBand() != null,
-                    effTaxBand,
-                    now
-                );
-                if (affected > 0) {
-                    return repository.findById(listingId).map(this::toDto).orElse(BuyerWorkflowState.empty());
-                }
-            } catch (Exception upsertEx) {
-                log.debug("Atomic workflow upsert fell back to JPA read-modify-save for {}: {}", listingId, upsertEx.getMessage());
+            int affected = repository.upsertWorkflowStateAtomic(
+                listingId,
+                effShortlisted,
+                effHidden,
+                effViewingStatus,
+                req.viewingNotes() != null,
+                req.viewingNotes(),
+                req.homeReportValuationGbp() != null,
+                effHrVal,
+                req.floorAreaSqm() != null,
+                effFloorSqm,
+                req.councilTaxBand() != null,
+                effTaxBand,
+                now
+            );
+            if (affected > 0) {
+                return repository.findById(listingId).map(this::toDto).orElse(BuyerWorkflowState.empty());
             }
         }
 
@@ -181,6 +197,36 @@ public class BuyerWorkflowService {
     public BuyerWorkflowState saveHomeReportAnalysis(
             String listingId,
             HomeReportAnalyzerService.HomeReportAnalysis analysis) {
+        if (listingId == null || listingId.isBlank() || listingId.length() > 128) {
+            throw new IllegalArgumentException("Invalid listingId for Home Report analysis.");
+        }
+        String warningsJson;
+        try {
+            warningsJson = objectMapper.writeValueAsString(
+                analysis.repairWarnings() != null ? analysis.repairWarnings() : List.of()
+            );
+        } catch (Exception e) {
+            log.debug("Failed serializing Home Report repair warnings for {}: {}", listingId, e.getMessage());
+            warningsJson = "[]";
+        }
+        Instant now = Instant.now();
+        if (repository != null) {
+            repository.upsertHomeReportAnalysisAtomic(
+                listingId,
+                analysis.homeReportValuationGbp(),
+                analysis.floorAreaSqm(),
+                analysis.councilTaxBand(),
+                analysis.energyBand(),
+                analysis.category1Count(),
+                analysis.category2Count(),
+                analysis.category3Count(),
+                warningsJson,
+                analysis.summary(),
+                now
+            );
+            return toDto(findOrCreate(listingId));
+        }
+
         UserPropertyStateEntity entity = findOrCreate(listingId);
         if (analysis.homeReportValuationGbp() != null) {
             entity.setHomeReportValuationGbp(analysis.homeReportValuationGbp());
@@ -197,16 +243,9 @@ public class BuyerWorkflowService {
         entity.setHrCategory1Count(analysis.category1Count());
         entity.setHrCategory2Count(analysis.category2Count());
         entity.setHrCategory3Count(analysis.category3Count());
-        try {
-            entity.setHrRepairWarningsJson(objectMapper.writeValueAsString(
-                analysis.repairWarnings() != null ? analysis.repairWarnings() : List.of()
-            ));
-        } catch (Exception e) {
-            log.debug("Failed serializing Home Report repair warnings for {}: {}", listingId, e.getMessage());
-            entity.setHrRepairWarningsJson("[]");
-        }
+        entity.setHrRepairWarningsJson(warningsJson);
         entity.setHrSummary(analysis.summary());
-        entity.setUpdatedAt(Instant.now());
+        entity.setUpdatedAt(now);
         return toDto(saveEntity(entity));
     }
 

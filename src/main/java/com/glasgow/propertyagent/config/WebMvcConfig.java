@@ -23,7 +23,7 @@ public class WebMvcConfig implements WebMvcConfigurer {
 
         registry.addResourceHandler("/vendor/**")
                 .addResourceLocations("classpath:/static/vendor/")
-                .setCacheControl(CacheControl.maxAge(30, TimeUnit.DAYS).cachePublic().immutable());
+                .setCacheControl(CacheControl.noCache().mustRevalidate());
 
         registry.addResourceHandler("/**")
                 .addResourceLocations("classpath:/static/")

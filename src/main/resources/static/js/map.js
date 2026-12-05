@@ -83,6 +83,7 @@ window.GlasgowTransitMap = (function () {
         let hitTargets = [];
         const activePointers = new Map();
         let lastPinchDist = null;
+        let lastPointerType = 'mouse';
         let destroyed = false;
 
         if (canvas && canvas.style) {
@@ -118,7 +119,7 @@ window.GlasgowTransitMap = (function () {
         function canvasSize() {
             const rect = canvas.getBoundingClientRect();
             return {
-                width: Math.max(300, Math.floor(rect.width || 680)),
+                width: Math.max(260, Math.floor(rect.width || 680)),
                 height: Math.max(260, Math.floor(rect.height || 420))
             };
         }
@@ -181,7 +182,7 @@ window.GlasgowTransitMap = (function () {
         function render() {
             if (!canvas || destroyed) return;
             const rect = canvas.getBoundingClientRect();
-            const width = Math.max(300, Math.floor(rect.width || 680));
+            const width = Math.max(260, Math.floor(rect.width || 680));
             const height = Math.max(260, Math.floor(rect.height || 420));
             const dpr = window.devicePixelRatio || 1;
             if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
@@ -563,13 +564,23 @@ window.GlasgowTransitMap = (function () {
             ctx.fillText(miles + ' mi', x + 4, y - 5);
         }
 
-        function findHit(mx, my) {
+        function hitKey(h) {
+            if (!h) return '';
+            if (h.kind === 'property' && h.prop && h.prop.listingId) {
+                return 'property:' + h.prop.listingId;
+            }
+            return String(h.kind || '') + ':' + String(h.title || '');
+        }
+
+        function findHit(mx, my, extraPad) {
+            const pad = Number(extraPad) || 0;
             // Prioritize properties first (drawn last -> check from end of hitTargets)
             for (let i = hitTargets.length - 1; i >= 0; i--) {
                 const t = hitTargets[i];
                 const dx = mx - t.x;
                 const dy = my - t.y;
-                if (dx * dx + dy * dy <= t.r * t.r) {
+                const r = t.r + pad;
+                if (dx * dx + dy * dy <= r * r) {
                     return t;
                 }
             }
@@ -590,6 +601,7 @@ window.GlasgowTransitMap = (function () {
 
         function onPointerDown(e) {
             if (destroyed) return;
+            lastPointerType = e.pointerType || 'mouse';
             activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
 
@@ -673,7 +685,7 @@ window.GlasgowTransitMap = (function () {
 
             const hit = findHit(mx, my);
             canvas.style.cursor = hit && hit.kind === 'property' ? 'pointer' : 'grab';
-            if (hit !== state.hoverItem) {
+            if (hitKey(hit) !== hitKey(state.hoverItem)) {
                 state.hoverItem = hit;
                 render();
             }
@@ -692,13 +704,20 @@ window.GlasgowTransitMap = (function () {
                 return;
             }
             const rect = canvas.getBoundingClientRect();
-            const hit = findHit(e.clientX - rect.left, e.clientY - rect.top);
+            const touchPad = lastPointerType === 'touch' ? 10 : 0;
+            const hit = findHit(e.clientX - rect.left, e.clientY - rect.top, touchPad);
             if (hit && hit.kind === 'property' && hit.prop) {
                 state.selectedListingId = hit.prop.listingId;
                 render();
                 if (callbacks && typeof callbacks.onSelectProperty === 'function') {
                     callbacks.onSelectProperty(hit.prop);
                 }
+            } else if (hit && (hit.kind === 'station' || hit.kind === 'subway')) {
+                state.hoverItem = hit;
+                render();
+            } else if (state.hoverItem) {
+                state.hoverItem = null;
+                render();
             }
         }
 

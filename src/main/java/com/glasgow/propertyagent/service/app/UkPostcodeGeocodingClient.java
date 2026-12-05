@@ -55,7 +55,7 @@ public class UkPostcodeGeocodingClient {
     private static final int MAX_POSITIVE_CACHE = 4_000;
     private static final int MAX_NEGATIVE_CACHE = 1_000;
 
-    private record FetchOutcome(Optional<PostcodeLookupResult> result, boolean definiteNotFound) {}
+    private record FetchOutcome(Optional<PostcodeLookupResult> result, boolean definiteNotFound, boolean transportOffline) {}
 
     public record PostcodeLookupResult(
         String normalizedPostcode,
@@ -82,6 +82,11 @@ public class UkPostcodeGeocodingClient {
     private final Cache<String, Boolean> negativeCache = Caffeine.newBuilder()
         .maximumSize(MAX_NEGATIVE_CACHE)
         .expireAfterWrite(Duration.ofMinutes(30))
+        .build();
+
+    private final Cache<String, Boolean> transientFailureCache = Caffeine.newBuilder()
+        .maximumSize(500)
+        .expireAfterWrite(Duration.ofSeconds(45))
         .build();
 
     private final ScheduledExecutorService diskFlushExecutor;
@@ -196,7 +201,9 @@ public class UkPostcodeGeocodingClient {
         if (cached != null) {
             return Optional.of(cached);
         }
-        if (!enabled || Boolean.TRUE.equals(negativeCache.getIfPresent(cacheKey))) {
+        if (!enabled
+                || Boolean.TRUE.equals(negativeCache.getIfPresent(cacheKey))
+                || Boolean.TRUE.equals(transientFailureCache.getIfPresent(cacheKey))) {
             return Optional.empty();
         }
 
@@ -209,6 +216,8 @@ public class UkPostcodeGeocodingClient {
         }
         if (outcome.definiteNotFound()) {
             negativeCache.put(cacheKey, Boolean.TRUE);
+        } else if (outcome.transportOffline()) {
+            transientFailureCache.put(cacheKey, Boolean.TRUE);
         }
         return Optional.empty();
     }
@@ -229,7 +238,9 @@ public class UkPostcodeGeocodingClient {
         if (cached != null) {
             return Optional.of(cached);
         }
-        if (!enabled || Boolean.TRUE.equals(negativeCache.getIfPresent(cacheKey))) {
+        if (!enabled
+                || Boolean.TRUE.equals(negativeCache.getIfPresent(cacheKey))
+                || Boolean.TRUE.equals(transientFailureCache.getIfPresent(cacheKey))) {
             return Optional.empty();
         }
 
@@ -242,6 +253,8 @@ public class UkPostcodeGeocodingClient {
         }
         if (outcome.definiteNotFound()) {
             negativeCache.put(cacheKey, Boolean.TRUE);
+        } else if (outcome.transportOffline()) {
+            transientFailureCache.put(cacheKey, Boolean.TRUE);
         }
         return Optional.empty();
     }
@@ -256,20 +269,20 @@ public class UkPostcodeGeocodingClient {
             HttpResponse<String> resp = getHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() == 404) {
                 log.debug("postcodes.io lookup {} returned HTTP 404 (not found)", url);
-                return new FetchOutcome(Optional.empty(), true);
+                return new FetchOutcome(Optional.empty(), true, false);
             }
             if (resp.statusCode() != 200 || resp.body() == null || resp.body().isBlank()) {
                 log.debug("postcodes.io lookup {} returned HTTP {}", url, resp.statusCode());
-                return new FetchOutcome(Optional.empty(), false);
+                return new FetchOutcome(Optional.empty(), false, false);
             }
             Optional<PostcodeLookupResult> parsed = fullPostcode ? parsePostcodeResponse(resp.body()) : parseOutcodeResponse(resp.body());
-            return new FetchOutcome(parsed, false);
+            return new FetchOutcome(parsed, false, false);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return new FetchOutcome(Optional.empty(), false);
+            return new FetchOutcome(Optional.empty(), false, false);
         } catch (Exception e) {
             log.debug("postcodes.io lookup {} skipped offline/timeout: {}", url, e.getMessage());
-            return new FetchOutcome(Optional.empty(), false);
+            return new FetchOutcome(Optional.empty(), false, true);
         }
     }
 

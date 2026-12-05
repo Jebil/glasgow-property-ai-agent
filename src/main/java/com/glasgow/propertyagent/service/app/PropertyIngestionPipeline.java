@@ -210,6 +210,14 @@ public class PropertyIngestionPipeline {
         if (embeddingService == null || listingId == null || listingId.isBlank() || asyncEmbeddingExecutor.isShutdown()) {
             return;
         }
+        while (true) {
+            CompletableFuture<Void> head = pendingEmbeddings.peek();
+            if (head != null && head.isDone()) {
+                pendingEmbeddings.poll();
+            } else {
+                break;
+            }
+        }
         try {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
                 try {
@@ -221,6 +229,7 @@ public class PropertyIngestionPipeline {
             pendingEmbeddings.add(future);
         } catch (RejectedExecutionException rej) {
             log.debug("[{}] Overview price sync queue saturated; marking OVERVIEW stale", listingId);
+            embeddingService.markOverviewEmbeddingStale(listingId);
         }
     }
 
@@ -542,9 +551,11 @@ public class PropertyIngestionPipeline {
         private final Set<String> allowedTypes;
         private final BlockingQueue<PreparedListing> readyQueue = new ArrayBlockingQueue<>(PIPELINE_QUEUE_CAPACITY);
         private final AtomicBoolean producerDone = new AtomicBoolean(false);
+        private final AtomicBoolean consumerStopped = new AtomicBoolean(false);
         private final AtomicReference<Throwable> producerError = new AtomicReference<>();
         private final Set<String> savedListingIds = ConcurrentHashMap.newKeySet();
         private final Map<Integer, List<DedupeRecord>> dedupeBuckets = new ConcurrentHashMap<>();
+        private final double[] glasgowCentralCoords;
 
         private ScrapePipeline(
                 String centerLocation,
@@ -555,6 +566,9 @@ public class PropertyIngestionPipeline {
             this.maxRadiusMiles = maxRadiusMiles;
             this.existingSnapshots = existingSnapshots != null ? existingSnapshots : new ConcurrentHashMap<>();
             this.allowedTypes = allowedTypes;
+            this.glasgowCentralCoords = stationService != null
+                ? stationService.resolveCenterCoordinates("Glasgow Central")
+                : new double[]{55.8591, -4.2581};
             for (DedupeRecord rec : loadDedupeRecords()) {
                 dedupeBuckets.computeIfAbsent(Math.max(0, rec.bedrooms()), k -> new CopyOnWriteArrayList<>()).add(rec);
             }
@@ -562,6 +576,14 @@ public class PropertyIngestionPipeline {
 
         private void registerDedupeRecord(DedupeRecord rec) {
             dedupeBuckets.computeIfAbsent(Math.max(0, rec.bedrooms()), k -> new CopyOnWriteArrayList<>()).add(rec);
+        }
+
+        private void removeDedupeRecord(String listingId, int bedrooms) {
+            if (listingId == null) return;
+            List<DedupeRecord> bucket = dedupeBuckets.get(Math.max(0, bedrooms));
+            if (bucket != null) {
+                bucket.removeIf(r -> listingId.equals(r.listingId()));
+            }
         }
 
         private boolean isCancelled() {
@@ -717,14 +739,20 @@ public class PropertyIngestionPipeline {
                         corridorName, corridorIdx, totalCorridors, humanPage
                     );
 
+                    DedupeRecord tentativeRec = new DedupeRecord(
+                        listingId, item.address(), item.normalizedType(),
+                        item.bedrooms(), item.priceGbp(), item.latitude(), item.longitude()
+                    );
+                    registerDedupeRecord(tentativeRec);
                     boolean offered = false;
-                    while (!isCancelled()) {
+                    while (!isCancelled() && !consumerStopped.get()) {
                         if (readyQueue.offer(prepared, 200, TimeUnit.MILLISECONDS)) {
                             offered = true;
                             break;
                         }
                     }
                     if (!offered) {
+                        removeDedupeRecord(listingId, item.bedrooms());
                         cleanupUnpersistedMedia(listingId);
                         activeMediaListingId = null;
                         break;
@@ -805,13 +833,20 @@ public class PropertyIngestionPipeline {
                                 "Analyzing " + selectedMediaCount + " floorplans & gallery photos on local Ollama...");
                         }
 
-                        OllamaAgentService.LlmExtractionResult extraction = ollamaAgent.extractMetadataWithTranscript(
-                            listingId,
-                            combinedDescription + " " + String.join(" ", featuresList),
-                            media,
-                            informativePhotos,
-                            stateTracker != null ? stateTracker::updateMediaProgress : null
+                        OllamaAgentService.LlmExtractionResult extraction = ollamaAgent.withExtractionCancellation(
+                            this::isCancelled,
+                            () -> ollamaAgent.extractMetadataWithTranscript(
+                                listingId,
+                                combinedDescription + " " + String.join(" ", featuresList),
+                                media,
+                                informativePhotos,
+                                stateTracker != null ? stateTracker::updateMediaProgress : null
+                            )
                         );
+                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                            cleanupUnpersistedMedia(listingId);
+                            break;
+                        }
 
                         ExtractedPropertyMetadata metadata = assembleMetadata(extraction.metadata(), featuresList, item.bathrooms());
 
@@ -819,7 +854,8 @@ public class PropertyIngestionPipeline {
                         double distStation = stationMatch.distanceToStationMiles();
 
                         IndexedPropertyEntity entity = new IndexedPropertyEntity();
-                        entity.setListingId(safeTruncate(listingId, 64));
+                        final String persistedId = safeTruncate(listingId, 64);
+                        entity.setListingId(persistedId);
                         entity.setTitle(safeTruncate(item.bedrooms() + " Bed " + item.normalizedType() + " — " + item.address(), 255));
                         entity.setAddress(safeTruncate(item.address(), 255));
                         entity.setPropertyType(safeTruncate(item.normalizedType(), 64));
@@ -843,7 +879,22 @@ public class PropertyIngestionPipeline {
                         entity.setNearestStationName(safeTruncate(station.stationName(), 128));
                         entity.setDistanceToStationMiles(distStation);
                         entity.setFastestTrainMins(station.fastestTrainToGlasgowCentralMins());
-                        entity.setEstimatedDoorToCentralMins(stationService.calculateDoorToCentralMins(distStation, station));
+                        int doorToCentralMins = stationService.calculateDoorToCentralMins(distStation, station);
+                        try {
+                            StationCommuteService.ModeOption centralOpt = stationService.evaluateSingleStationTrainOption(
+                                station,
+                                distStation,
+                                new double[]{item.latitude(), item.longitude()},
+                                "Glasgow Central",
+                                "glasgow central",
+                                glasgowCentralCoords
+                            );
+                            if (centralOpt != null && centralOpt.doorToTargetMins() > 0) {
+                                doorToCentralMins = centralOpt.doorToTargetMins();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        entity.setEstimatedDoorToCentralMins(doorToCentralMins);
                         entity.setStationFreeParking(station.freeParkAndRide());
                         entity.setStationAccessibilityCategory(safeTruncate(station.accessibilityCategory(), 16));
                         entity.setHasDownstairsWc(Boolean.TRUE.equals(metadata.hasDownstairsWc()));
@@ -865,25 +916,29 @@ public class PropertyIngestionPipeline {
                         }
                         truncateEntityBusFields(entity);
 
-                        repository.save(entity);
-                        savedListingIds.add(entity.getListingId());
-                        registerDedupeRecord(new DedupeRecord(
-                            listingId, item.address(), item.normalizedType(),
-                            item.bedrooms(), item.priceGbp(), item.latitude(), item.longitude()
-                        ));
-                        if (priceHistoryService != null) {
-                            priceHistoryService.recordInitialListing(listingId, entity.getPriceGbp(), entity.getPriceQualifier(), now);
+                        Runnable persistListingTx = () -> {
+                            repository.save(entity);
+                            if (priceHistoryService != null) {
+                                priceHistoryService.recordInitialListing(persistedId, entity.getPriceGbp(), entity.getPriceQualifier(), now);
+                            }
+                        };
+                        if (transactionTemplate != null) {
+                            transactionTemplate.executeWithoutResult(status -> persistListingTx.run());
+                        } else {
+                            persistListingTx.run();
                         }
+                        savedListingIds.add(persistedId);
                         if (metadataCache != null) {
-                            metadataCache.put(listingId, metadata);
+                            metadataCache.put(persistedId, metadata);
                         }
-                        existingSnapshots.put(listingId, new InMemoryPriceSnapshot(listingId, item.priceGbp(), null, item.priceQualifier()));
+                        existingSnapshots.put(persistedId, new InMemoryPriceSnapshot(persistedId, item.priceGbp(), null, item.priceQualifier()));
                         submitAsyncEmbedding(entity);
                         savedCount++;
                         if (stateTracker != null) {
-                            stateTracker.onListingSaved(listingId, item.address());
+                            stateTracker.onListingSaved(persistedId, item.address());
                         }
                     } catch (Exception itemEx) {
+                        removeDedupeRecord(listingId, item.bedrooms());
                         if (stateTracker != null) stateTracker.incrementFailedItems();
                         cleanupUnpersistedMedia(listingId);
                         log.warn("Skipping malformed {} listing item (id={}) on corridor '{}' page {}: {}",
@@ -891,6 +946,7 @@ public class PropertyIngestionPipeline {
                     }
                 }
             } finally {
+                consumerStopped.set(true);
                 drainAndCleanupLeftovers();
                 awaitPendingEmbeddings();
             }
@@ -900,7 +956,9 @@ public class PropertyIngestionPipeline {
         public void drainAndCleanupLeftovers() {
             PreparedListing leftover;
             while ((leftover = readyQueue.poll()) != null) {
-                cleanupUnpersistedMedia(leftover.item().listingId());
+                String id = leftover.item().listingId();
+                removeDedupeRecord(id, leftover.item().bedrooms());
+                cleanupUnpersistedMedia(id);
             }
         }
 
@@ -1039,6 +1097,7 @@ public class PropertyIngestionPipeline {
                             if (readyQueue.offer(prepared, 200, TimeUnit.MILLISECONDS)) {
                                 break;
                             }
+                            if (producerDone.get()) break;
                         }
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
@@ -1077,16 +1136,21 @@ public class PropertyIngestionPipeline {
                     PortalListingCandidate.DetailEnrichment detail = work.detail();
                     PropertyMediaService.DownloadedMediaBundle media = work.media();
                     String descToAnalyze = work.descToAnalyze();
-                    String existingDesc = entity.getRawDescription() != null ? entity.getRawDescription() : "";
                     totalImagesDownloaded += media.totalDownloadedFiles();
 
-                    OllamaAgentService.LlmExtractionResult extraction = ollamaAgent.extractMetadataWithTranscript(
-                        entity.getListingId(),
-                        descToAnalyze,
-                        media,
-                        work.informativePhotos(),
-                        stateTracker != null ? stateTracker::updateMediaProgress : null
+                    OllamaAgentService.LlmExtractionResult extraction = ollamaAgent.withExtractionCancellation(
+                        () -> (stateTracker != null && stateTracker.isCancelRequested()) || Thread.currentThread().isInterrupted(),
+                        () -> ollamaAgent.extractMetadataWithTranscript(
+                            entity.getListingId(),
+                            descToAnalyze,
+                            media,
+                            work.informativePhotos(),
+                            stateTracker != null ? stateTracker::updateMediaProgress : null
+                        )
                     );
+                    if ((stateTracker != null && stateTracker.isCancelRequested()) || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
                     int knownBathrooms = extractKnownBathrooms(entity);
                     List<String> extraFeats = !detail.extraFeatures().isEmpty() ? detail.extraFeatures() : List.of();
                     ExtractedPropertyMetadata meta = assembleMetadata(extraction.metadata(), extraFeats, knownBathrooms);
@@ -1135,8 +1199,12 @@ public class PropertyIngestionPipeline {
                 stateTracker.setStatusMessage("Job cancelled by user.");
             }
         } finally {
+            producerDone.set(true);
             readyQueue.clear();
             try {
+                if (stateTracker != null && stateTracker.isCancelRequested()) {
+                    producerThread.interrupt();
+                }
                 producerThread.join(TimeUnit.SECONDS.toMillis(5));
                 if (producerThread.isAlive()) {
                     producerThread.interrupt();
@@ -1146,6 +1214,7 @@ public class PropertyIngestionPipeline {
                 Thread.currentThread().interrupt();
                 producerThread.interrupt();
             }
+            readyQueue.clear();
             awaitPendingEmbeddings();
         }
 

@@ -16,6 +16,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -60,10 +61,14 @@ public class OsmOverpassTransitClient {
     private final Cache<String, NearbyBusTransitInfo> cache = Caffeine.newBuilder()
         .maximumSize(5_000)
         .build();
-    private final Map<String, Long> fallbackRetryAfterMs = new ConcurrentHashMap<>();
+    private final Cache<String, Boolean> fallbackRetryCache = Caffeine.newBuilder()
+        .maximumSize(5_000)
+        .expireAfterWrite(Duration.ofSeconds(60))
+        .build();
     private final Map<String, Long> endpointCooldownUntilMs = new ConcurrentHashMap<>();
     private final AtomicLong nextAllowedRequestMs = new AtomicLong(0L);
     private final AtomicBoolean cacheDirty = new AtomicBoolean(false);
+    private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
     private final ScheduledExecutorService diskFlushScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "osm-cache-flusher");
         t.setDaemon(true);
@@ -135,20 +140,19 @@ public class OsmOverpassTransitClient {
         if (cached != null) {
             return cached;
         }
-        Long retryAt = fallbackRetryAfterMs.get(gridKey);
-        if (retryAt != null && System.currentTimeMillis() < retryAt) {
+        if (Boolean.TRUE.equals(fallbackRetryCache.getIfPresent(gridKey))) {
             return fallbackInfo(distToTargetMiles, fallbackCorridorName);
         }
 
         NearbyBusTransitInfo fetched = queryOverpass(lat, lon, distToTargetMiles, fallbackCorridorName);
         if (fetched != null && fetched.osmVerified()) {
-            fallbackRetryAfterMs.remove(gridKey);
+            fallbackRetryCache.invalidate(gridKey);
             cache.put(gridKey, fetched);
             scheduleDebouncedCacheFlush();
             return fetched;
         }
 
-        fallbackRetryAfterMs.put(gridKey, System.currentTimeMillis() + 60_000L);
+        fallbackRetryCache.put(gridKey, Boolean.TRUE);
         return fallbackInfo(distToTargetMiles, fallbackCorridorName);
     }
 
@@ -402,16 +406,22 @@ public class OsmOverpassTransitClient {
     }
 
     private void scheduleDebouncedCacheFlush() {
-        if (cacheDirty.compareAndSet(false, true)) {
+        cacheDirty.set(true);
+        if (diskFlushScheduler.isShutdown()) {
+            return;
+        }
+        if (flushScheduled.compareAndSet(false, true)) {
             try {
                 diskFlushScheduler.schedule(this::flushCacheIfDirty, 5, TimeUnit.SECONDS);
             } catch (Exception e) {
+                flushScheduled.set(false);
                 log.debug("Deferred OSM cache flush scheduling skipped: {}", e.getMessage());
             }
         }
     }
 
     private synchronized void flushCacheIfDirty() {
+        flushScheduled.set(false);
         if (!cacheDirty.compareAndSet(true, false)) {
             return;
         }
@@ -421,11 +431,18 @@ public class OsmOverpassTransitClient {
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), new TreeMap<>(cache.asMap()));
             try {
                 Files.move(tmp, CACHE_FILE, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ex) {
+            } catch (AtomicMoveNotSupportedException | AccessDeniedException ex) {
                 Files.move(tmp, CACHE_FILE, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Exception e) {
             cacheDirty.set(true);
+            if (!diskFlushScheduler.isShutdown() && flushScheduled.compareAndSet(false, true)) {
+                try {
+                    diskFlushScheduler.schedule(this::flushCacheIfDirty, 15, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    flushScheduled.set(false);
+                }
+            }
             log.debug("Could not persist OSM transit cache atomically: {}", e.getMessage());
         }
     }

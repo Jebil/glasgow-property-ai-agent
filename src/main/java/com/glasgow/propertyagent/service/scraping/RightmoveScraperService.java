@@ -143,12 +143,20 @@ public class RightmoveScraperService {
         return stateTracker.isJobRunning();
     }
 
+    public boolean isCancelRequested() {
+        return stateTracker.isCancelRequested();
+    }
+
     public void cancelJob() {
         stateTracker.cancelJob();
     }
 
     public boolean tryAcquireMaintenanceLock() {
         return stateTracker.tryAcquireJobLock();
+    }
+
+    public ScrapeJobStatus beginMaintenanceJob(String jobType, String stepMessage, String statusMessage) {
+        return stateTracker.beginMaintenanceJob(jobType, stepMessage, statusMessage);
     }
 
     public ScrapeJobStatus beginMaintenanceClearJob() {
@@ -208,8 +216,13 @@ public class RightmoveScraperService {
             int maxPrice,
             int minBedrooms) {
         String resolvedCenter = (centerLocation == null || centerLocation.isBlank()) ? "Glasgow Central" : centerLocation.trim();
-        double resolvedRadius = radiusMiles <= 0 ? 15.0 : radiusMiles;
-        String resolvedProvider = (provider == null || provider.isBlank()) ? "rightmove" : provider.trim().toLowerCase(Locale.ROOT);
+        double resolvedRadius = (!Double.isFinite(radiusMiles) || radiusMiles <= 0)
+            ? 15.0
+            : Math.max(0.5, Math.min(50.0, radiusMiles));
+        String rawProvider = (provider == null || provider.isBlank()) ? "rightmove" : provider.trim().toLowerCase(Locale.ROOT);
+        String resolvedProvider = ("all".equals(rawProvider) || "rightmove".equals(rawProvider) || "onthemarket".equals(rawProvider))
+            ? rawProvider
+            : "rightmove";
 
         if (!stateTracker.tryAcquireJobLock()) {
             String rejectMsg = String.format(Locale.ROOT,
@@ -221,9 +234,12 @@ public class RightmoveScraperService {
 
         boolean handedOffToWorker = false;
         try {
+            final List<String> fPropertyTypes = propertyTypes != null
+                ? propertyTypes.stream().filter(t -> t != null && !t.isBlank()).toList()
+                : null;
             StringBuilder filterDesc = new StringBuilder();
-            if (propertyTypes != null && !propertyTypes.isEmpty() && propertyTypes.size() < 5) {
-                filterDesc.append(" • types: ").append(String.join(", ", propertyTypes));
+            if (fPropertyTypes != null && !fPropertyTypes.isEmpty() && fPropertyTypes.size() < 5) {
+                filterDesc.append(" • types: ").append(String.join(", ", fPropertyTypes));
             }
             if (maxPrice > 0 && maxPrice < 5_000_000) {
                 filterDesc.append(String.format(Locale.ROOT, " • max: £%,d", maxPrice));
@@ -233,7 +249,6 @@ public class RightmoveScraperService {
             }
 
             ScrapeJobStatus initialSnapshot = stateTracker.beginScrapeJob(resolvedCenter, resolvedRadius, resolvedProvider, filterDesc.toString());
-            final List<String> fPropertyTypes = propertyTypes != null ? List.copyOf(propertyTypes) : null;
 
             Thread.ofVirtual().name("bg-property-scraper").start(() -> {
                 try {
@@ -377,7 +392,10 @@ public class RightmoveScraperService {
             newlyIndexed = pipeline.consumeUntilDone();
         } finally {
             try {
-                producerThread.join(TimeUnit.SECONDS.toMillis(10));
+                if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                    producerThread.interrupt();
+                }
+                producerThread.join(TimeUnit.SECONDS.toMillis(5));
                 if (producerThread.isAlive()) {
                     producerThread.interrupt();
                     producerThread.join(TimeUnit.SECONDS.toMillis(3));
@@ -439,6 +457,7 @@ public class RightmoveScraperService {
             int corridorQueued = 0;
             int oneBasedIdx = idx + 1;
 
+            int consecutivePageErrors = 0;
             for (int pageIdx = 0; pageIdx < MAX_PAGES_PER_CORRIDOR; pageIdx++) {
                 if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
                     log.info("Cancellation requested in Rightmove corridor '{}' page {}", corridor.displayName(), pageIdx + 1);
@@ -457,6 +476,7 @@ public class RightmoveScraperService {
                     if (nextDataJson == null) {
                         break;
                     }
+                    consecutivePageErrors = 0;
                     stateTracker.incrementPagesFetched();
 
                     PortalListingCandidate.PageCards pageCards = rightmoveClient.parseSearchCards(nextDataJson);
@@ -480,8 +500,12 @@ public class RightmoveScraperService {
                     break;
                 } catch (Exception e) {
                     stateTracker.incrementFailedItems();
-                    log.warn("Error scraping Rightmove corridor '{}' page {}: {}", corridor.displayName(), humanPage, e.getMessage());
-                    break;
+                    consecutivePageErrors++;
+                    log.warn("Error scraping Rightmove corridor '{}' page {} (consecutive error {}/2): {}",
+                        corridor.displayName(), humanPage, consecutivePageErrors, e.getMessage());
+                    if (consecutivePageErrors >= 2) {
+                        break;
+                    }
                 }
             }
 
@@ -512,6 +536,7 @@ public class RightmoveScraperService {
             int corridorQueued = 0;
             int oneBasedIdx = corridorOffset + idx + 1;
 
+            int consecutivePageErrors = 0;
             for (int pageIdx = 0; pageIdx < MAX_PAGES_PER_CORRIDOR; pageIdx++) {
                 if (stateTracker.isCancelRequested() || Thread.currentThread().isInterrupted()) {
                     break;
@@ -528,6 +553,7 @@ public class RightmoveScraperService {
                     if (nextDataJson == null) {
                         break;
                     }
+                    consecutivePageErrors = 0;
                     stateTracker.incrementPagesFetched();
 
                     PortalListingCandidate.PageCards pageCards = otmClient.parseSearchCards(nextDataJson);
@@ -551,8 +577,12 @@ public class RightmoveScraperService {
                     break;
                 } catch (Exception e) {
                     stateTracker.incrementFailedItems();
-                    log.warn("Error scraping OnTheMarket corridor '{}' page {}: {}", loc, humanPage, e.getMessage());
-                    break;
+                    consecutivePageErrors++;
+                    log.warn("Error scraping OnTheMarket corridor '{}' page {} (consecutive error {}/2): {}",
+                        loc, humanPage, consecutivePageErrors, e.getMessage());
+                    if (consecutivePageErrors >= 2) {
+                        break;
+                    }
                 }
             }
 

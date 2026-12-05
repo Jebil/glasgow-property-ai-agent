@@ -2,10 +2,32 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Glasgow Homes">
+    <link rel="manifest" href="/manifest.json">
+    <link rel="icon" type="image/svg+xml" href="/img/icon.svg">
+    <link rel="apple-touch-icon" href="/img/icon.svg">
     <title>Glasgow Commuter & Family Layout AI Property Ranker</title>
     <!-- UPG-04, REF-06 & Phase 3: Precompiled static Tailwind CSS + modular deferred JS + offline Map & Alpine.js -->
-    <link rel="stylesheet" href="/vendor/tailwind.min.css">
+    <link rel="stylesheet" href="/vendor/tailwind.min.css?v=4">
+    <link rel="stylesheet" href="/css/dark-mode.css?v=3">
+    <script>
+        (function () {
+            try {
+                var t = localStorage.getItem('glasgow_property_theme_v1');
+                var dark = (t === 'dark') || (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                if (dark) {
+                    document.documentElement.classList.add('dark');
+                    var meta = document.querySelector('meta[name="theme-color"]');
+                    if (meta) meta.setAttribute('content', '#020617');
+                }
+            } catch (e) {}
+        })();
+    </script>
     <script defer src="/js/state.js"></script>
     <script defer src="/js/api.js"></script>
     <script defer src="/js/map.js"></script>
@@ -14,26 +36,45 @@
     <script defer src="/js/app.js"></script>
     <script defer src="/vendor/alpine.min.js"></script>
 </head>
-<body class="bg-slate-100 text-slate-800 min-h-screen" x-data="propertyAgentApp()" x-init="initApp()" @keydown.escape.window="handleEscapeKey()">
+<body class="bg-slate-100 text-slate-800 min-h-screen" x-data="propertyAgentApp()" x-init="initApp()" @keydown.escape.window="handleEscapeKey()" @keydown.arrow-left.window="handleModalKeydown($event)" @keydown.arrow-right.window="handleModalKeydown($event)">
 
     <!-- Header -->
     <header class="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30">
-        <div class="max-w-7xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-            <div>
-                <h1 class="text-xl font-bold tracking-tight flex items-center gap-2">
-                    <span>🏡</span> Glasgow Commuter & Family Layout AI Agent
-                </h1>
-                <p class="text-xs text-slate-400 mt-0.5">
-                    Multimodal Vision Indexing • Dual-Commuter Transit • Scottish Offers-Over, Home Report &amp; LBTT • School Catchments
-                </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-2.5 text-xs">
-                <div class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5"
-                     :class="llmStatus.visionModelAvailable ? 'bg-emerald-950/60 border-emerald-600/50 text-emerald-300' : (llmStatus.ollamaOnline ? 'bg-amber-950/60 border-amber-600/50 text-amber-300' : 'bg-slate-800 border-slate-700 text-slate-300')"
-                     :title="llmStatus.setupHint">
-                    <span x-text="llmStatus.visionModelAvailable ? '🟢' : (llmStatus.ollamaOnline ? '🟡' : '⚪')"></span>
-                    <span x-text="llmStatus.modeDescription || 'Checking Local LLM...'"></span>
+        <div class="max-w-7xl mx-auto px-3 py-3 sm:px-6 sm:py-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h1 class="text-lg sm:text-xl font-bold tracking-tight flex items-center gap-2">
+                        <span>🏡</span> Glasgow Commuter & Family Layout AI Agent
+                    </h1>
+                    <p class="text-xs text-slate-400 mt-0.5 hidden sm:block">
+                        Multimodal Vision Indexing • Dual-Commuter Transit • Scottish Offers-Over, Home Report &amp; LBTT • School Catchments
+                    </p>
                 </div>
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <div class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg border font-medium flex items-center gap-1.5"
+                         :class="llmStatus.visionModelAvailable ? 'bg-emerald-950/60 border-emerald-600/50 text-emerald-300' : (llmStatus.ollamaOnline ? 'bg-amber-950/60 border-amber-600/50 text-amber-300' : 'bg-slate-800 border-slate-700 text-slate-300')"
+                         :title="llmStatus.setupHint">
+                        <span x-text="llmStatus.visionModelAvailable ? '🟢' : (llmStatus.ollamaOnline ? '🟡' : '⚪')"></span>
+                        <span x-text="llmStatus.modeDescription || 'Checking Local LLM...'"></span>
+                    </div>
+                    <span class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-medium"
+                          x-text="results.length + ' Shown (' + totalIndexedCount + ' in DB)'"></span>
+                    <button type="button" @click="toggleDarkMode()"
+                            :title="darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'"
+                            aria-label="Toggle dark mode"
+                            class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition flex items-center gap-1">
+                        <span x-text="darkMode ? '☀️' : '🌙'"></span>
+                        <span class="hidden sm:inline" x-text="darkMode ? 'Light' : 'Dark'"></span>
+                    </button>
+                    <button type="button" @click="mobileToolsOpen = !mobileToolsOpen"
+                            :aria-expanded="mobileToolsOpen"
+                            class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold flex items-center gap-1 transition">
+                        <span x-text="mobileToolsOpen ? '⚙️ Tools ▴' : '⚙️ Tools ▾'"></span>
+                    </button>
+                </div>
+            </div>
+            <div x-cloak x-show="mobileToolsOpen" x-transition
+                 class="flex flex-wrap items-center gap-2 text-xs mt-2 pt-2 border-t border-slate-800">
                 <button @click="reanalyzeLlm(false)" :disabled="scrapeJob.running"
                         class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold transition flex items-center gap-1.5"
                         title="Runs in background across all DB listings.">
@@ -51,15 +92,13 @@
                     <span>📋</span>
                     <span x-text="showLogs ? 'Hide Server Logs' : 'View Live Logs'"></span>
                 </button>
-                <span class="px-3 py-1.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-medium"
-                      x-text="results.length + ' Shown (' + totalIndexedCount + ' in DB)'"></span>
             </div>
         </div>
 
         <!-- Global Live Background Refetch & Local Indexing Status Strip -->
         <div x-cloak x-show="scrapeJob.running || (scrapeJob.state && scrapeJob.state !== 'IDLE' && !scrapeBannerDismissed)"
              x-transition
-             class="border-t px-6 py-2.5 text-xs"
+             class="border-t px-3 sm:px-6 py-2.5 text-xs"
              :class="scrapeBannerClasses()">
             <div class="max-w-7xl mx-auto space-y-1.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -148,7 +187,7 @@
     </header>
 
     <!-- Collapsible Live Server Log Drawer (outside sticky header so viewport remains scrollable) -->
-    <div x-cloak x-show="showLogs" x-transition class="bg-slate-950 border-b border-slate-800 px-6 py-4">
+    <div x-cloak x-show="showLogs" x-transition class="bg-slate-950 border-b border-slate-800 px-3 sm:px-6 py-4">
         <div class="max-w-7xl mx-auto space-y-2">
             <div class="flex items-center justify-between text-xs text-slate-400">
                 <div>
@@ -164,17 +203,40 @@
         </div>
     </div>
 
-    <main class="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <main class="max-w-7xl mx-auto p-3 sm:p-6 pb-20 sm:pb-8 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
 
         <!-- LEFT SIDEBAR: Search Area, Scottish Cash/LBTT, Dual-Commuter & Portal Controls -->
-        <aside class="lg:col-span-4 space-y-5">
-            <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 space-y-4">
-                <div class="flex items-center justify-between border-b pb-2">
+        <aside class="space-y-4 sm:space-y-5" :class="sidebarCollapsed ? 'lg:hidden' : 'lg:col-span-4'">
+            <button type="button"
+                    @click="mobileFiltersOpen = !mobileFiltersOpen"
+                    class="lg:hidden w-full bg-white p-3.5 rounded-xl shadow-sm border border-slate-200 flex items-center justify-between gap-2 text-left">
+                <div class="min-w-0">
+                    <div class="text-sm font-bold text-slate-900">🔍 Search Filters &amp; Scottish Budget</div>
+                    <div class="text-[11px] text-slate-500 truncate mt-0.5" x-text="mobileFilterSummary()"></div>
+                </div>
+                <span class="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold shrink-0"
+                      x-text="mobileFiltersOpen ? 'Hide' : 'Show'"></span>
+            </button>
+            <div class="bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-slate-200 space-y-4"
+                 :class="mobileFiltersOpen ? 'block' : 'hidden lg:block'">
+                <div class="flex items-center justify-between gap-2 border-b pb-2">
                     <h2 class="text-base font-bold text-slate-900">1. Search Scope &amp; Scottish Budget</h2>
-                    <span x-show="scrapeJob.running"
-                          class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold">
-                        🔒 Scope Locked
-                    </span>
+                    <div class="flex items-center gap-1.5">
+                        <span x-show="scrapeJob.running"
+                              class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold">
+                            🔒 Scope Locked
+                        </span>
+                        <button type="button" @click="resetAllFilters()"
+                                title="Reset all filters and criteria to defaults"
+                                class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-semibold transition">
+                            ↺ Reset
+                        </button>
+                        <button type="button" @click="togglePane('sidebarCollapsed')"
+                                title="Collapse filters sidebar for full-width results"
+                                class="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-semibold transition">
+                            ◀ Hide
+                        </button>
+                    </div>
                 </div>
 
                 <div class="space-y-1.5">
@@ -276,17 +338,19 @@
                 </div>
 
                 <!-- FEAT-01: Scottish Offers Over, Home Report LTV & LBTT Upfront Cash Calculator -->
-                <div class="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2.5">
-                    <div class="flex items-center justify-between">
-                        <button type="button" @click="showScottishFinance = !showScottishFinance"
-                                class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <div class="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
+                    <div class="flex items-center justify-between gap-2 cursor-pointer"
+                         @click="togglePane('showScottishFinance')">
+                        <button type="button" :aria-expanded="showScottishFinance"
+                                class="text-xs font-bold text-slate-800 flex items-center gap-1.5 text-left">
                             <span>🏴󠁧󠁢󠁳󠁣󠁴󠁿 Scottish Offers-Over &amp; LBTT Cash</span>
                         </button>
-                        <button type="button" @click="showScottishFinance = !showScottishFinance"
-                                class="text-[10px] font-semibold text-indigo-600 hover:underline"
-                                x-text="showScottishFinance ? 'Hide' : 'Configure'"></button>
+                        <span class="text-[10px] font-semibold text-indigo-600 shrink-0"
+                              x-text="showScottishFinance ? 'Hide ▴' : 'Configure ▾'"></span>
                     </div>
-                    <div x-show="showScottishFinance" class="space-y-2.5 pt-1 border-t border-slate-200/80 text-xs">
+                    <div x-show="!showScottishFinance" class="text-[11px] text-slate-500 font-medium"
+                         x-text="scottishFinanceSummary()"></div>
+                    <div x-show="showScottishFinance" x-transition class="space-y-2.5 pt-1 border-t border-slate-200/80 text-xs">
                         <div class="grid grid-cols-2 gap-2">
                             <div>
                                 <label class="block text-[10px] font-semibold uppercase text-slate-500">Offers-Over Uplift</label>
@@ -301,7 +365,7 @@
                                     <option value="15">+15% Over (Prime)</option>
                                     <option value="20">+20% Over (Hot)</option>
                                     <template x-if="isCustomOffersOver()">
-                                        <option :value="offersOverSelectValue" x-text="(Number(offersOverSelectValue) >= 0 ? '+' : '') + offersOverSelectValue + '% (Custom)'"></option>
+                                        <option :value="offersOverSelectValue" :selected="isCustomOffersOver()" x-text="(Number(offersOverSelectValue) >= 0 ? '+' : '') + offersOverSelectValue + '% (Custom)'"></option>
                                     </template>
                                 </select>
                             </div>
@@ -316,7 +380,7 @@
                                     <option :value="25">25% (75% LTV)</option>
                                     <option :value="35">35% (65% LTV)</option>
                                     <template x-if="isCustomDepositPct()">
-                                        <option :value="filters.depositPct" x-text="filters.depositPct + '% (' + (100 - Number(filters.depositPct)) + '% LTV)'"></option>
+                                        <option :value="filters.depositPct" :selected="isCustomDepositPct()" x-text="filters.depositPct + '% (' + (100 - Number(filters.depositPct)) + '% LTV)'"></option>
                                     </template>
                                 </select>
                             </div>
@@ -350,15 +414,24 @@
                     </div>
                 </div>
 
-                <div class="border-t pt-3 space-y-3">
-                    <div class="flex items-center justify-between">
-                        <h3 class="text-xs font-bold uppercase text-slate-500">Public Transport (Train / Subway / Bus)</h3>
+                <div class="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <button type="button" :aria-expanded="showTransitSection"
+                                @click="togglePane('showTransitSection')"
+                                class="flex-1 flex items-center justify-between gap-2 text-xs font-bold text-slate-800 text-left">
+                            <span class="flex items-center gap-1.5">🚆 Public Transport &amp; Commute</span>
+                            <span class="text-[10px] font-semibold text-indigo-600 shrink-0"
+                                  x-text="showTransitSection ? 'Hide ▴' : 'Show ▾'"></span>
+                        </button>
                         <button type="button" @click="toggleSecondCommuter()"
-                                class="px-2 py-0.5 rounded-md text-[10px] font-bold border transition"
+                                class="px-2 py-0.5 rounded-md text-[10px] font-bold border transition shrink-0"
                                 :class="showSecondCommuter ? 'bg-violet-600 text-white border-violet-600' : 'bg-violet-50 hover:bg-violet-100 text-violet-700 border-violet-200'"
-                                x-text="showSecondCommuter ? '👥 Partner B Active' : '+ 2nd Commuter'">
+                                x-text="showSecondCommuter ? '👥 Partner B' : '+ 2nd'">
                         </button>
                     </div>
+                    <div x-show="!showTransitSection" class="text-[11px] text-slate-500 font-medium"
+                         x-text="transitSummary()"></div>
+                    <div x-show="showTransitSection" x-transition class="space-y-3 pt-1 border-t border-slate-200/80">
 
                     <div>
                         <label class="block text-[11px] font-semibold text-slate-500 mb-1.5">Modes Considered (picks best by time &amp; frequency)</label>
@@ -429,13 +502,28 @@
                         <input type="checkbox" x-model="filters.requireFreeStationParking" @change="triggerRanker(100)" class="rounded text-indigo-600">
                     </label>
 
-                    <label class="flex items-center justify-between text-xs font-medium bg-slate-50 p-2.5 rounded-lg border border-slate-200 cursor-pointer">
+                    <label class="flex items-center justify-between text-xs font-medium bg-white p-2.5 rounded-lg border border-slate-200 cursor-pointer">
                         <span>Require Category A Step-Free Station</span>
                         <input type="checkbox" x-model="filters.requireStepFreeCategoryA" @change="triggerRanker(100)" class="rounded text-indigo-600">
                     </label>
+                    </div>
                 </div>
 
-                <div class="space-y-2 pt-1">
+                <div class="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
+                    <div class="flex items-center justify-between gap-2 cursor-pointer"
+                         @click="togglePane('showScrapeSection')">
+                        <button type="button" :aria-expanded="showScrapeSection"
+                                class="text-xs font-bold text-slate-800 flex items-center gap-1.5 text-left">
+                            <span>🔄 Portal Scraping &amp; Database</span>
+                        </button>
+                        <span class="text-[10px] font-semibold text-indigo-600 shrink-0"
+                              x-text="(showScrapeSection || scrapeJob.running || totalIndexedCount === 0) ? 'Hide ▴' : 'Open ▾'"></span>
+                    </div>
+                    <div x-show="!showScrapeSection && !scrapeJob.running && totalIndexedCount > 0"
+                         class="text-[11px] text-slate-500 font-medium"
+                         x-text="scrapeSectionSummary()"></div>
+                    <div x-show="showScrapeSection || scrapeJob.running || totalIndexedCount === 0" x-transition
+                         class="space-y-2 pt-1 border-t border-slate-200/80">
                     <div>
                         <label class="block text-xs font-semibold uppercase text-slate-500 mb-1">Scraping Portal Engine</label>
                         <select x-model="filters.portalProvider" :disabled="scrapeJob.running"
@@ -459,6 +547,7 @@
                         <span x-show="!clearingDb">🗑️ Clear Properties DB (<span x-text="totalIndexedCount"></span>)</span>
                         <span x-show="clearingDb">Clearing PostgreSQL Database...</span>
                     </button>
+                    </div>
                 </div>
 
                 <!-- Live Local Refetch & Indexing Status Card -->
@@ -504,21 +593,24 @@
         </aside>
 
         <!-- RIGHT PANEL: Dynamic Criteria Builder, Interactive Map, Workflow Tabs & Ranked Leaderboard -->
-        <section class="lg:col-span-8 space-y-5">
+        <section class="space-y-5" :class="sidebarCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'">
 
             <!-- Dynamic Criteria & AI Suggestion Box -->
-            <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 space-y-4">
-                <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+            <div class="bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-slate-200 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2"
+                     :class="showCriteriaPane ? 'border-b' : ''">
                     <div>
                         <h2 class="text-base font-bold text-slate-900">2. Dynamic Ranking Criteria &amp; AI Suggestions</h2>
-                        <p class="text-[11px] text-slate-500">Add, remove, or change priority weights — scores (60/100 pts) recalculate immediately.</p>
+                        <p x-show="showCriteriaPane" class="text-[11px] text-slate-500">Add, remove, or change priority weights — scores (60/100 pts) recalculate immediately.</p>
+                        <p x-show="!showCriteriaPane" class="text-[11px] text-slate-500 font-medium"
+                           x-text="filters.dynamicCriteria.length + ' active criteria • AI Semantic Search ready'"></p>
                     </div>
-                    <div class="flex items-center gap-2">
-                        <button @click="resetDefaultCriteria()"
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button x-show="showCriteriaPane" @click="resetDefaultCriteria()"
                                 class="bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg transition">
                             Reset Defaults
                         </button>
-                        <button x-show="filters.dynamicCriteria.length > 0"
+                        <button x-show="showCriteriaPane && filters.dynamicCriteria.length > 0"
                                 @click="clearAllCriteria()"
                                 class="bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg transition">
                             Clear All
@@ -527,6 +619,11 @@
                                 class="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold px-4 py-1.5 rounded-lg transition">
                             <span x-show="!ranking">⚡ Re-Rank Properties</span>
                             <span x-show="ranking">Ranking...</span>
+                        </button>
+                        <button type="button" @click="togglePane('showCriteriaPane')"
+                                :aria-expanded="showCriteriaPane"
+                                class="bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg transition"
+                                x-text="showCriteriaPane ? '▾ Collapse' : '▸ Expand'">
                         </button>
                     </div>
                 </div>
@@ -547,15 +644,17 @@
                 <div x-show="rankStatus" class="text-[11px] font-medium text-indigo-700 bg-indigo-50/80 border border-indigo-200 rounded-lg px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
                     <span x-text="rankStatus"></span>
                     <div class="flex items-center gap-2">
-                        <span x-show="filters.bypassHardFilters"
-                              @click="filters.bypassHardFilters = false; runRanker();"
-                              class="cursor-pointer px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-bold text-[10px]">
+                        <button type="button" x-show="filters.bypassHardFilters"
+                                @click="filters.bypassHardFilters = false; runRanker();"
+                                class="cursor-pointer px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-bold text-[10px]">
                             🔓 Showing All DB (Click to Re-Apply Sidebar Cutoffs)
-                        </span>
+                        </button>
                         <span class="font-bold" x-text="filters.dynamicCriteria.length + ' active criteria'"></span>
                     </div>
                 </div>
 
+                <!-- Collapsible Body of Pane 2 -->
+                <div x-show="showCriteriaPane" x-transition class="space-y-4">
                 <!-- AI Semantic Vector Search Bar (pgvector + nomic-embed-text) -->
                 <div class="bg-gradient-to-r from-indigo-50/80 via-slate-50 to-indigo-50/80 rounded-xl p-3 border border-indigo-100 space-y-2.5">
                     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -575,7 +674,7 @@
                         </button>
                     </div>
 
-                    <div class="flex gap-2">
+                    <div class="flex flex-col sm:flex-row gap-2">
                         <input type="text" x-model="semanticQuery" :disabled="searchingSemantic" @keydown.enter="runSemanticSearch()"
                                placeholder="Ask in natural language (e.g. 'fitted wardrobes in bedroom', 'room for kids trampoline', 'island breakfast bar')..."
                                class="flex-1 px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs focus:outline-none focus:border-indigo-500 shadow-inner">
@@ -609,7 +708,7 @@
                         <div class="max-h-64 overflow-y-auto space-y-1.5 pr-1">
                             <template x-for="res in (semanticResults || [])" :key="res.listingId + '-' + (res.imageRef || res.chunkType)">
                                 <div class="bg-white p-2.5 rounded-lg border border-indigo-200 hover:border-indigo-400 transition text-xs flex gap-3 items-start shadow-sm">
-                                    <img :src="res.thumbnailUrl || placeholderImageUrl" alt="Property thumbnail" class="w-16 h-14 object-cover rounded shrink-0 bg-slate-100 border border-slate-200" onerror="this.onerror=null;this.src='/img/placeholder.svg'">
+                                    <img :src="res.thumbnailUrl || placeholderImageUrl" alt="Property thumbnail" class="w-16 h-14 object-cover rounded shrink-0 bg-slate-100 border border-slate-200" @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }">
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center justify-between gap-1">
                                             <a :href="safeExternalUrl(res.rightmoveUrl)" target="_blank" rel="noopener noreferrer" class="font-bold text-indigo-700 hover:underline truncate" x-text="res.address"></a>
@@ -645,12 +744,17 @@
                     </button>
                 </div>
 
-                <!-- Clickable AI Suggestion Chips -->
-                <div>
-                    <p class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">
-                        💡 Suggested Criteria (Schools, SIMD, Transit &amp; Layout — Click to Add):
-                    </p>
-                    <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                <!-- Clickable AI Suggestion Chips (Collapsible) -->
+                <div class="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
+                    <div class="flex items-center justify-between gap-2 cursor-pointer"
+                         @click="togglePane('showSuggestedChips')">
+                        <span class="text-[11px] font-bold text-slate-500 uppercase tracking-wider"
+                              x-text="'💡 Suggested Criteria (' + availableSuggestions().length + ')'"></span>
+                        <button type="button" :aria-expanded="showSuggestedChips"
+                                class="text-[11px] font-semibold text-indigo-600 shrink-0"
+                                x-text="showSuggestedChips ? 'Hide ▴' : 'Show ▾'"></button>
+                    </div>
+                    <div x-show="showSuggestedChips" x-transition class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
                         <template x-for="sug in availableSuggestions()" :key="sug">
                             <button @click="addSuggestion(sug)"
                                     class="text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1 rounded-full border border-indigo-200 transition font-medium"
@@ -662,7 +766,7 @@
                 <!-- Active Criteria List -->
                 <div class="space-y-1.5 pt-1">
                     <template x-for="(item, idx) in filters.dynamicCriteria" :key="item.rule + '-' + idx">
-                        <div class="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg border border-slate-200 text-xs">
+                        <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200 text-xs">
                             <span class="font-medium text-slate-800" x-text="(idx + 1) + '. ' + item.rule"></span>
                             <div class="flex items-center gap-2">
                                 <select x-model="item.priority" @change="runRanker()"
@@ -687,11 +791,21 @@
                         All dynamic criteria cleared — ranking by Public Transport, Sidebar Fit &amp; Price Value.
                     </p>
                 </div>
+                </div>
             </div>
 
             <!-- FEAT-02 & FEAT-05: Buyer Workflow Filter Bar + View Switcher + Side-by-Side Compare Trigger -->
             <div class="bg-white px-4 py-3 rounded-xl shadow-sm border border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                    <button type="button" @click="togglePane('sidebarCollapsed')"
+                            class="hidden lg:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold border transition"
+                            :class="sidebarCollapsed ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'"
+                            :title="sidebarCollapsed ? 'Show Search Filters & Scottish Budget sidebar' : 'Hide sidebar for full-width results'">
+                        <span x-text="sidebarCollapsed ? '☰ Show Filters' : '◀ Hide Filters'"></span>
+                    </button>
+                    <span x-show="sidebarCollapsed"
+                          class="hidden lg:inline-flex items-center px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-semibold"
+                          x-text="mobileFilterSummary()"></span>
                     <button @click="setWorkflowTab('ALL')"
                             class="px-3 py-1.5 rounded-lg font-semibold border transition"
                             :class="filters.workflowFilter === 'ALL' ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'"
@@ -785,7 +899,7 @@
                 <template x-if="mapPreviewProperty">
                     <div class="p-3.5 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
                         <div class="flex items-center gap-3 min-w-0">
-                            <img :src="mapPreviewProperty.thumbnailUrl || placeholderImageUrl" alt="Selected property preview" onerror="this.onerror=null;this.src='/img/placeholder.svg'" class="w-16 h-12 object-cover rounded-lg border border-slate-700 shrink-0">
+                            <img :src="mapPreviewProperty.thumbnailUrl || placeholderImageUrl" alt="Selected property preview" @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }" class="w-16 h-12 object-cover rounded-lg border border-slate-700 shrink-0">
                             <div class="min-w-0">
                                 <div class="flex items-center gap-2">
                                     <span class="px-2 py-0.5 rounded text-white font-bold text-[11px]"
@@ -814,8 +928,125 @@
             </div>
 
             <!-- Ranked Results Leaderboard -->
-            <div x-show="viewMode !== 'MAP'" class="space-y-4">
-                <div x-show="results.length === 0" class="bg-white rounded-xl shadow-sm border border-slate-200 p-8 text-center space-y-3">
+            <div x-show="viewMode !== 'MAP'" x-ref="resultsTop" class="space-y-4">
+                <!-- Removable Active-Filter Chips Strip -->
+                <div x-show="activeFilterChips().length > 0"
+                     class="bg-white px-3.5 py-2 rounded-xl shadow-sm border border-slate-200 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="font-bold text-slate-500 uppercase text-[10px] pr-1">Active Filters:</span>
+                    <template x-for="chip in activeFilterChips()" :key="chip.id">
+                        <button type="button" @click="chip.clear()"
+                                class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold transition">
+                            <span x-text="chip.label"></span>
+                            <span class="font-bold text-indigo-600">×</span>
+                        </button>
+                    </template>
+                </div>
+
+                <!-- Initial Load Shimmer Skeleton -->
+                <div x-show="!hasRankedOnce && ranking" class="space-y-4">
+                    <template x-for="sk in [1, 2, 3]" :key="'sk-' + sk">
+                        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 animate-pulse space-y-3">
+                            <div class="flex items-center justify-between gap-4">
+                                <div class="space-y-2 flex-1">
+                                    <div class="h-5 w-48 bg-slate-200 rounded"></div>
+                                    <div class="h-4 w-64 bg-slate-100 rounded"></div>
+                                </div>
+                                <div class="w-16 h-16 bg-slate-200 rounded-xl shrink-0"></div>
+                            </div>
+                            <div class="flex gap-2">
+                                <div class="h-6 w-36 bg-slate-100 rounded-md"></div>
+                                <div class="h-6 w-44 bg-slate-100 rounded-md"></div>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+
+                <!-- Top Results Control, Sort, Quick Filter & Pagination Bar -->
+                <div x-show="results.length > 0"
+                     class="bg-white p-3 sm:px-4 sm:py-2.5 rounded-xl shadow-sm border border-slate-200 space-y-2 text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-slate-600 font-medium tabular-nums"
+                             x-text="filteredAndSortedResults().length === 0
+                                 ? ('0 of ' + results.length + ' match quick filter')
+                                 : ('Showing ' + (pageStartIndex() + 1) + '–' + pageEndIndex() + ' of ' + filteredAndSortedResults().length + (filteredAndSortedResults().length < results.length ? (' (filtered from ' + results.length + ')') : ' matching properties'))"></div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" @click="togglePane('compactCards')"
+                                    :aria-pressed="compactCards"
+                                    class="px-2.5 py-1 rounded-lg border font-semibold transition"
+                                    :class="compactCards ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'"
+                                    x-text="compactCards ? '▤ Detailed Cards' : '☰ Compact Cards'">
+                            </button>
+                            <label class="flex items-center gap-1.5 text-slate-500 font-medium">
+                                <span>Per page:</span>
+                                <select x-model.number="pageSize" @change="onPageSizeChange()"
+                                        aria-label="Properties per page"
+                                        class="px-2 py-1 border border-slate-200 rounded-lg text-xs font-semibold bg-slate-50 text-slate-800">
+                                    <option value="10">10</option>
+                                    <option value="20">20</option>
+                                    <option value="50">50</option>
+                                    <option value="100">100</option>
+                                </select>
+                            </label>
+                            <div x-show="totalPages() > 1" class="flex items-center gap-1.5 tabular-nums">
+                                <button type="button" @click="goToPage(currentPage - 1, false)" :disabled="currentPage <= 1"
+                                        class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 border border-slate-200 font-semibold transition">
+                                    ← Prev
+                                </button>
+                                <span class="px-2 py-1 text-slate-600 font-semibold"
+                                      x-text="'Page ' + currentPage + ' / ' + totalPages()"></span>
+                                <button type="button" @click="goToPage(currentPage + 1, false)" :disabled="currentPage >= totalPages()"
+                                        class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 border border-slate-200 font-semibold transition">
+                                    Next →
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                        <div class="relative flex-1 min-w-0">
+                            <input type="text" x-model="quickSearch" @input="currentPage = 1; refreshMap(false)"
+                                   placeholder="Quick filter by street, postcode (G72), station, or school..."
+                                   class="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-indigo-500">
+                            <button x-show="quickSearch" type="button" @click="quickSearch = ''; currentPage = 1; refreshMap(false)"
+                                    aria-label="Clear quick filter"
+                                    class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 font-bold px-1">✕</button>
+                        </div>
+                        <label class="flex items-center gap-1.5 text-slate-500 font-medium">
+                            <span>Sort:</span>
+                            <select x-model="sortBy" @change="currentPage = 1" aria-label="Sort properties"
+                                    class="px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs font-semibold bg-slate-50 text-slate-800">
+                                <option value="score">Best AI Score</option>
+                                <option value="price_asc">Lowest Asking (£)</option>
+                                <option value="cash_asc">Lowest Upfront Cash</option>
+                                <option value="commute_asc">Fastest Commute</option>
+                                <option value="value_asc">Best Value (£/m²)</option>
+                                <option value="drop_desc">Biggest Price Drop</option>
+                                <option value="beds_desc">Most Bedrooms</option>
+                            </select>
+                        </label>
+                        <button type="button" @click="onlyPriceDrops = !onlyPriceDrops; currentPage = 1; refreshMap(false)"
+                                class="px-2.5 py-1.5 rounded-lg border font-semibold transition"
+                                :class="onlyPriceDrops ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'">
+                            📉 Price Drops
+                        </button>
+                        <button type="button" @click="onlyVerifiedHr = !onlyVerifiedHr; currentPage = 1; refreshMap(false)"
+                                class="px-2.5 py-1.5 rounded-lg border font-semibold transition"
+                                :class="onlyVerifiedHr ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'">
+                            📑 Verified HR
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Quick Filter Empty Notice -->
+                <div x-show="results.length > 0 && filteredAndSortedResults().length === 0"
+                     class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 text-center space-y-2.5">
+                    <p class="text-sm font-bold text-slate-800">No properties in these results match your quick filter.</p>
+                    <button type="button" @click="clearQuickFilters()"
+                            class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition">
+                        Clear Quick Filters
+                    </button>
+                </div>
+                <div x-show="hasRankedOnce && results.length === 0" class="bg-white rounded-xl shadow-sm border border-slate-200 p-8 text-center space-y-3">
                     <div class="text-3xl" x-text="totalIndexedCount === 0 ? '🗄️' : (filters.workflowFilter === 'SHORTLISTED' ? '⭐' : '🔍')"></div>
                     <h3 class="text-base font-bold text-slate-900"
                         x-text="totalIndexedCount === 0
@@ -851,19 +1082,20 @@
                     </div>
                 </div>
 
-                <template x-for="(prop, index) in results" :key="prop.listingId">
+                <div class="space-y-4 transition" :class="ranking ? 'opacity-60' : ''">
+                <template x-for="(prop, index) in paginatedResults()" :key="prop.listingId">
                     <div class="bg-white rounded-xl shadow-sm border overflow-hidden hover:border-indigo-300 transition"
                          :class="prop.workflow?.shortlisted ? 'border-amber-400 ring-1 ring-amber-300' : 'border-slate-200'">
-                        <div class="p-5 space-y-4">
-                            <div class="flex flex-wrap items-start justify-between gap-4">
-                                <div class="flex items-start gap-3.5">
+                        <div class="p-3.5 sm:p-5 space-y-4">
+                            <div class="flex flex-col sm:flex-row items-start justify-between gap-4">
+                                <div class="flex flex-col sm:flex-row items-start gap-3.5 w-full sm:flex-1 sm:min-w-0">
                                     <img :src="prop.thumbnailUrl || placeholderImageUrl" alt="Property thumbnail"
-                                         onerror="this.onerror=null;this.src='/img/placeholder.svg'"
+                                         @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }"
                                          @click="openPropertyModal(prop)"
-                                         class="w-28 h-24 object-cover rounded-lg border border-slate-200 hidden sm:block shrink-0 cursor-pointer hover:opacity-90">
-                                    <div>
+                                         class="w-full h-44 sm:w-28 sm:h-24 object-cover rounded-lg border border-slate-200 block shrink-0 cursor-pointer hover:opacity-90">
+                                    <div class="flex-1 min-w-0 w-full sm:w-auto">
                                         <div class="flex flex-wrap items-center gap-2">
-                                            <span class="px-2.5 py-0.5 rounded-md bg-slate-900 text-white text-xs font-bold" x-text="'#' + (index + 1)"></span>
+                                            <span class="px-2.5 py-0.5 rounded-md bg-slate-900 text-white text-xs font-bold" x-text="'#' + (pageStartIndex() + index + 1)"></span>
                                             <a :href="safeExternalUrl(prop.rightmoveUrl)" target="_blank" rel="noopener noreferrer"
                                                class="text-base font-bold text-slate-900 hover:text-indigo-600 underline-offset-2 hover:underline"
                                                x-text="prop.title"></a>
@@ -878,7 +1110,7 @@
                                         <div class="flex flex-wrap items-center gap-1.5 mt-2">
                                             <button @click="openPropertyModal(prop)"
                                                     class="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition"
-                                                    x-text="'📐 Photos, Floorplans & Home Report (' + realMediaCount(prop) + ')'">
+                                                    x-text="'📐 Photos & HR (' + realMediaCount(prop) + ')'">
                                             </button>
                                             <button @click="runCommuteResearch(prop)"
                                                     :disabled="isCommuteLoading(prop.listingId)"
@@ -915,8 +1147,8 @@
                                 </div>
 
                                 <!-- Price + Scottish Closing & Upfront Cash Reality + 0-100 Score -->
-                                <div class="flex items-center gap-4">
-                                    <div class="text-right tabular-nums">
+                                <div class="w-full sm:w-auto shrink-0 flex items-center justify-between sm:justify-end gap-4 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                                    <div class="text-left sm:text-right tabular-nums">
                                         <div class="text-lg font-extrabold text-slate-900" x-text="'£' + prop.priceGbp.toLocaleString()"></div>
                                         <div x-show="prop.priceDropGbp > 0"
                                              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold mt-0.5"
@@ -968,7 +1200,7 @@
                                           x-text="'👥 Partner B: ' + prop.secondCommute.transitRouteSummary + ' • ' + prop.secondCommute.doorToTargetMins + 'm to ' + prop.secondCommute.targetDestination"></span>
                                 </template>
 
-                                <span class="px-2.5 py-1 rounded-md bg-violet-50 text-violet-800 border border-violet-200 font-semibold"
+                                <span x-show="isCardExpanded(prop.listingId)" class="px-2.5 py-1 rounded-md bg-violet-50 text-violet-800 border border-violet-200 font-semibold"
                                       x-text="'⏱️ Freq: ' + prop.frequencyLabel + ' • 📍 ' + prop.distanceFromTargetMiles + ' mi from ' + prop.targetDestination"></span>
 
                                 <template x-if="prop.schoolAndArea">
@@ -984,14 +1216,23 @@
                                           x-text="'📑 HR £' + prop.costBreakdown.estimatedHomeReportGbp.toLocaleString() + ((prop.workflow?.hrCategory3Count || 0) > 0 ? (' • ⚠ ' + prop.workflow.hrCategory3Count + ' Cat 3') : ' • Verified')"></span>
                                 </template>
 
-                                <span class="px-2.5 py-1 rounded-md font-semibold border"
+                                <span x-show="isCardExpanded(prop.listingId)" class="px-2.5 py-1 rounded-md font-semibold border"
                                       :class="prop.stationProfile?.freeParkAndRide ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : ((prop.stationProfile?.parkAndRideSpaces || 0) > 0 ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-slate-100 text-slate-700 border-slate-300')"
                                       :title="(prop.stationProfile?.parkingFeeSummary || '') + (prop.stationProfile?.parkingOperator && prop.stationProfile.parkingOperator !== 'None' ? ' • Operator: ' + prop.stationProfile.parkingOperator : '') + (prop.stationProfile?.parkingLocation ? ' • Location: ' + prop.stationProfile.parkingLocation : '') + (prop.stationProfile?.stationFacilities ? ' • ' + prop.stationProfile.stationFacilities : '') + (prop.stationProfile?.nearestPaidParking ? ' • Nearest Paid Parking: ' + prop.stationProfile.nearestPaidParking : '') + (prop.stationProfile?.nearestFreeParkAndRide ? ' • Nearest Free P&R: ' + prop.stationProfile.nearestFreeParkAndRide : '') + (prop.stationProfile?.accessibilityNotes ? ' • ' + prop.stationProfile.accessibilityNotes : '')"
                                       x-text="(prop.stationProfile?.freeParkAndRide ? ('🅿️ Free P&R (' + prop.nearestStationName + ')') : ((prop.stationProfile?.parkAndRideSpaces || 0) > 0 ? ('🅿️ Paid P&R (' + prop.nearestStationName + ': ' + (prop.stationProfile?.parkingFeeSummary || 'Paid').split('(')[0].trim() + ')') : ('🚆 No Station Car Park (' + prop.nearestStationName + ')'))) + ' • Cat ' + (prop.stationProfile?.accessibilityCategory || 'B')"></span>
 
-                                <span class="px-2.5 py-1 rounded-md font-semibold border"
+                                <span x-show="isCardExpanded(prop.listingId)" class="px-2.5 py-1 rounded-md font-semibold border"
                                       :class="prop.metadata?.directGardenAccessFromLiving ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'"
                                       x-text="'👀 Sightline: ' + (prop.metadata?.gardenSightlineFromSofa || 'Unknown')"></span>
+                            </div>
+
+                            <div x-show="compactCards" class="pt-0.5">
+                                <button type="button" @click="toggleCardExpanded(prop.listingId)"
+                                        class="text-[11px] font-semibold text-indigo-600 hover:underline flex items-center gap-1">
+                                    <span x-text="isCardExpanded(prop.listingId)
+                                        ? '▴ Hide Verdict, Parking & Criteria'
+                                        : ('▾ Show Verdict, Parking & Criteria (' + (prop.matchedCriteria ? prop.matchedCriteria.length : 0) + ' matched' + ((prop.compromisedCriteria && prop.compromisedCriteria.length) ? (', ' + prop.compromisedCriteria.length + ' notes') : '') + ')')"></span>
+                                </button>
                             </div>
 
                             <!-- Personal Viewing Notes Banner if present -->
@@ -1052,13 +1293,14 @@
                             </div>
 
                             <!-- AI Verdict Box -->
-                            <div class="bg-slate-50 p-3.5 rounded-lg border border-slate-200 text-xs text-slate-700 leading-relaxed">
+                            <div x-show="isCardExpanded(prop.listingId)"
+                                 class="bg-slate-50 p-3.5 rounded-lg border border-slate-200 text-xs text-slate-700 leading-relaxed">
                                 <span class="font-bold text-slate-900">🤖 AI Family Verdict: </span>
                                 <span x-text="prop.aiFamilyVerdict"></span>
                             </div>
 
                             <!-- Matched vs Compromised Criteria -->
-                            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                            <div x-show="isCardExpanded(prop.listingId)" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                                 <div class="space-y-1">
                                     <p class="font-bold text-emerald-700 uppercase text-[10px]">✅ Matched Criteria</p>
                                     <template x-for="(m, mIdx) in prop.matchedCriteria" :key="mIdx + '-' + m">
@@ -1082,6 +1324,33 @@
                         </div>
                     </div>
                 </template>
+                </div>
+
+                <!-- Bottom Pagination Bar -->
+                <div x-show="filteredAndSortedResults().length > 0 && totalPages() > 1"
+                     class="bg-white px-4 py-3 rounded-xl shadow-sm border border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs tabular-nums">
+                    <div class="text-slate-600 font-medium"
+                         x-text="'Showing ' + (pageStartIndex() + 1) + '–' + pageEndIndex() + ' of ' + filteredAndSortedResults().length + ' • Page ' + currentPage + ' of ' + totalPages()"></div>
+                    <div class="flex flex-wrap items-center gap-1">
+                        <button type="button" @click="goToPage(currentPage - 1, true)" :disabled="currentPage <= 1"
+                                class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 border border-slate-200 font-semibold transition">
+                            ← Prev
+                        </button>
+                        <template x-for="item in visiblePageNumbers()" :key="item.key">
+                            <span class="inline-flex">
+                                <span x-show="item.isEllipsis" class="px-1.5 py-1 text-slate-400 font-semibold select-none">…</span>
+                                <button x-show="!item.isEllipsis" type="button" @click="goToPage(item.num, true)"
+                                        class="px-2.5 py-1 rounded-lg border font-semibold transition"
+                                        :class="item.num === currentPage ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'"
+                                        x-text="item.num"></button>
+                            </span>
+                        </template>
+                        <button type="button" @click="goToPage(currentPage + 1, true)" :disabled="currentPage >= totalPages()"
+                                class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 border border-slate-200 font-semibold transition">
+                            Next →
+                        </button>
+                    </div>
+                </div>
             </div>
         </section>
     </main>
@@ -1089,12 +1358,12 @@
     <!-- In-App Floorplan, Scottish Home Report Inspector & Viewing Notes Modal -->
     <div x-cloak x-show="selectedProperty !== null" x-transition
          role="dialog" aria-modal="true" aria-label="Property details and Home Report inspector"
-         class="fixed inset-0 z-[70] bg-slate-900/75 flex items-center justify-center p-4"
+         class="fixed inset-0 z-[70] bg-slate-900/75 flex items-center justify-center p-2 sm:p-4"
          @click.self="selectedProperty = null">
-        <div class="bg-white rounded-2xl max-w-5xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-5">
+        <div class="bg-white rounded-2xl max-w-5xl w-full max-h-[94vh] sm:max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-3.5 sm:p-6 space-y-5">
             <template x-if="selectedProperty">
                 <div class="space-y-5">
-                    <div class="flex items-start justify-between gap-4 border-b pb-3">
+                    <div class="sticky top-0 z-10 bg-white flex items-start justify-between gap-4 border-b pb-3 pt-1">
                         <div>
                             <div class="flex flex-wrap items-center gap-2">
                                 <h2 class="text-lg font-bold text-slate-900" x-text="selectedProperty.title"></h2>
@@ -1181,14 +1450,34 @@
                         <div class="space-y-2">
                             <p class="text-xs font-bold uppercase text-slate-500"
                                x-text="'Downloaded Property Photos (' + realPhotoCount(selectedProperty) + ')'"></p>
-                            <img :src="activeModalPhoto || selectedProperty.thumbnailUrl || placeholderImageUrl" alt="Active Photo"
-                                 onerror="this.onerror=null;this.src='/img/placeholder.svg'"
-                                 class="w-full h-72 object-cover rounded-xl border border-slate-200 bg-slate-100">
-                            <div class="grid grid-cols-6 gap-1.5 max-h-36 overflow-y-auto pt-1"
+                            <div class="relative">
+                                <img :src="activeModalPhoto || selectedProperty.thumbnailUrl || placeholderImageUrl" alt="Active Photo"
+                                     @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }"
+                                     class="w-full h-56 sm:h-72 object-cover rounded-xl border border-slate-200 bg-slate-100">
+                                <button x-show="modalPhotos().length > 1" type="button" @click="stepModalPhoto(-1)"
+                                        aria-label="Previous photo"
+                                        class="absolute left-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white font-bold flex items-center justify-center transition">
+                                    ‹
+                                </button>
+                                <button x-show="modalPhotos().length > 1" type="button" @click="stepModalPhoto(1)"
+                                        aria-label="Next photo"
+                                        class="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white font-bold flex items-center justify-center transition">
+                                    ›
+                                </button>
+                                <span x-show="modalPhotos().length > 0"
+                                      class="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 text-white text-[11px] font-semibold tabular-nums"
+                                      x-text="(activeModalPhotoIndex() + 1) + ' / ' + modalPhotos().length"></span>
+                                <a x-show="activeModalPhoto && activeModalPhoto !== placeholderImageUrl"
+                                   :href="safeExternalUrl(activeModalPhoto)" target="_blank" rel="noopener noreferrer"
+                                   class="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/70 hover:bg-black/80 text-white text-[11px] font-semibold">
+                                    🔍 Full Size ↗
+                                </a>
+                            </div>
+                            <div class="grid grid-cols-4 sm:grid-cols-6 gap-1.5 max-h-36 overflow-y-auto pt-1"
                                  x-show="(selectedProperty.allImageUrls || []).filter(u => isRealMediaUrl(u)).length > 1">
                                 <template x-for="(imgUrl, i) in (selectedProperty.allImageUrls || []).filter(u => isRealMediaUrl(u))" :key="imgUrl + '-' + i">
                                     <img :src="imgUrl" :alt="'Photo ' + (i + 1)"
-                                         onerror="this.onerror=null;this.src='/img/placeholder.svg'"
+                                         @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }"
                                          @click="activeModalPhoto = imgUrl"
                                          class="w-full h-14 object-cover rounded-lg cursor-pointer border-2 transition"
                                          :class="activeModalPhoto === imgUrl ? 'border-indigo-600 ring-1 ring-indigo-400' : 'border-transparent opacity-80 hover:opacity-100'">
@@ -1207,6 +1496,7 @@
                                 <template x-for="(fpUrl, fIdx) in realFloorplanUrls(selectedProperty)" :key="fpUrl + '-' + fIdx">
                                     <a :href="safeExternalUrl(fpUrl)" target="_blank" rel="noopener noreferrer" title="Click to open full-resolution floorplan in new tab">
                                         <img :src="fpUrl" alt="Floorplan"
+                                             @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }"
                                              class="w-full h-72 object-contain bg-slate-50 rounded-xl border border-slate-200 p-2 hover:border-indigo-400 transition">
                                     </a>
                                 </template>
@@ -1222,7 +1512,7 @@
                                 <h3 class="text-xs font-bold uppercase text-amber-900">📅 Viewing Tracker &amp; Personal Notes</h3>
                                 <span x-show="workflowSavedMsg" class="text-[11px] font-semibold text-emerald-700" x-text="workflowSavedMsg"></span>
                             </div>
-                            <div class="flex gap-2">
+                            <div class="flex flex-col sm:flex-row gap-2">
                                 <select x-model="modalViewingStatus"
                                         class="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-800">
                                     <option value="NONE">No Viewing Yet</option>
@@ -1230,7 +1520,7 @@
                                     <option value="VISITED">✅ Visited</option>
                                     <option value="OFFER_PLACED">📝 Offer Placed</option>
                                 </select>
-                                <button @click="saveModalWorkflow()" :disabled="savingWorkflow"
+                                <button @click="saveModalWorkflow()" :disabled="isSavingWorkflow(selectedProperty?.listingId)"
                                         class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold transition">
                                     💾 Save Status &amp; Notes
                                 </button>
@@ -1242,22 +1532,22 @@
 
                         <!-- Scottish Home Report Inspector (PDF Upload or Single Survey Paste) -->
                         <div class="bg-emerald-50/60 p-4 rounded-xl border border-emerald-200 space-y-2.5">
-                            <div class="flex items-center justify-between">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
                                 <h3 class="text-xs font-bold uppercase text-emerald-900">📑 Scottish Home Report Inspector</h3>
                                 <label class="cursor-pointer px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
-                                    <span x-text="hrAnalyzing ? '⏳ Parsing...' : '📄 Upload Home Report PDF'"></span>
-                                    <input type="file" accept=".pdf,.txt" class="sr-only" @change="onHomeReportFileSelected($event)" :disabled="hrAnalyzing">
+                                    <span x-text="isHrAnalyzing(selectedProperty?.listingId) ? '⏳ Parsing...' : '📄 Upload Home Report PDF'"></span>
+                                    <input type="file" accept=".pdf,.txt" class="sr-only" @change="onHomeReportFileSelected($event)" :disabled="isHrAnalyzing(selectedProperty?.listingId)">
                                 </label>
                             </div>
 
-                            <div class="flex items-start gap-2">
+                            <div class="flex flex-col sm:flex-row items-stretch sm:items-start gap-2">
                                 <textarea rows="2" x-model="hrRawText"
-                                          :disabled="hrAnalyzing"
+                                          :disabled="isHrAnalyzing(selectedProperty?.listingId)"
                                           @keydown.ctrl.enter="analyzePastedHomeReport()"
                                           @keydown.meta.enter="analyzePastedHomeReport()"
                                           placeholder="Or paste multi-line Single Survey text (Valuation £..., m², Repair Category 2/3)..."
                                           class="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs focus:outline-none"></textarea>
-                                <button @click="analyzePastedHomeReport()" :disabled="hrAnalyzing || !hrRawText.trim()"
+                                <button @click="analyzePastedHomeReport()" :disabled="isHrAnalyzing(selectedProperty?.listingId) || !hrRawText.trim()"
                                         class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold">
                                     Analyze
                                 </button>
@@ -1378,17 +1668,32 @@
                     </div>
 
                     <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2">
-                        <div class="flex items-center justify-between">
-                            <p class="text-xs font-bold uppercase text-emerald-400">🤖 Local Vision LLM Response (Per-Image Notes &amp; Synthesized JSON)</p>
-                            <span class="text-[11px] font-mono text-slate-400" x-text="selectedProperty.listingId"></span>
-                        </div>
-                        <pre class="text-[11px] font-mono text-emerald-300 leading-relaxed whitespace-pre-wrap max-h-72 overflow-y-auto"
+                        <button type="button" :aria-expanded="showModalVisionLog"
+                                @click="showModalVisionLog = !showModalVisionLog"
+                                class="w-full flex items-center justify-between gap-2 text-left">
+                            <span class="text-xs font-bold uppercase text-emerald-400">🤖 Local Vision LLM Response (Per-Image Notes &amp; Synthesized JSON)</span>
+                            <span class="flex items-center gap-2 shrink-0">
+                                <span class="text-[11px] font-mono text-slate-400" x-text="selectedProperty.listingId"></span>
+                                <span class="text-[11px] font-semibold text-emerald-300"
+                                      x-text="showModalVisionLog ? 'Hide ▴' : 'Show ▾'"></span>
+                            </span>
+                        </button>
+                        <pre x-show="showModalVisionLog" x-transition
+                             class="text-[11px] font-mono text-emerald-300 leading-relaxed whitespace-pre-wrap max-h-72 overflow-y-auto pt-2 border-t border-slate-800"
                              x-text="selectedProperty.llmResponseLog ? selectedProperty.llmResponseLog : ('=== STORED LLM METADATA JSON ===\n' + JSON.stringify(selectedProperty.metadata, null, 2))"></pre>
                     </div>
 
                     <div class="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2">
-                        <p class="text-xs font-bold uppercase text-slate-500">Scraped Room-by-Room Description &amp; Dimensions</p>
-                        <p class="text-xs text-slate-700 leading-relaxed whitespace-pre-line" x-text="selectedProperty.rawDescription || (modalDetailLoading ? 'Loading detailed description from local database...' : (modalDetailError || 'No detailed description available for this listing.'))"></p>
+                        <button type="button" :aria-expanded="showModalDescription"
+                                @click="showModalDescription = !showModalDescription"
+                                class="w-full flex items-center justify-between gap-2 text-left">
+                            <span class="text-xs font-bold uppercase text-slate-500">Scraped Room-by-Room Description &amp; Dimensions</span>
+                            <span class="text-[11px] font-semibold text-indigo-600 shrink-0"
+                                  x-text="showModalDescription ? 'Hide ▴' : 'Show ▾'"></span>
+                        </button>
+                        <p x-show="showModalDescription" x-transition
+                           class="text-xs text-slate-700 leading-relaxed whitespace-pre-line pt-1 border-t border-slate-200/80"
+                           x-text="selectedProperty.rawDescription || (modalDetailLoading ? 'Loading detailed description from local database...' : (modalDetailError || 'No detailed description available for this listing.'))"></p>
                     </div>
 
                     <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t">
@@ -1415,9 +1720,9 @@
     <!-- FEAT-05: Side-by-Side Property Comparison Modal (Up to 4 Homes) -->
     <div x-cloak x-show="showCompareModal" x-transition
          role="dialog" aria-modal="true" aria-label="Side-by-side property comparison"
-         class="fixed inset-0 z-[70] bg-slate-900/80 flex items-center justify-center p-4"
+         class="fixed inset-0 z-[70] bg-slate-900/80 flex items-center justify-center p-2 sm:p-4"
          @click.self="showCompareModal = false">
-        <div class="bg-white rounded-2xl max-w-6xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-4">
+        <div class="bg-white rounded-2xl max-w-6xl w-full max-h-[94vh] sm:max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-3.5 sm:p-6 space-y-4">
             <div class="flex items-center justify-between border-b pb-3">
                 <div>
                     <h2 class="text-lg font-bold text-slate-900">⚖️ Side-by-Side Glasgow Family Home Comparison</h2>
@@ -1437,7 +1742,7 @@
                     <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3 flex flex-col justify-between">
                         <div class="space-y-2.5">
                             <div class="relative">
-                                <img :src="cp.thumbnailUrl || placeholderImageUrl" alt="Compared property thumbnail" onerror="this.onerror=null;this.src='/img/placeholder.svg'" class="w-full h-32 object-cover rounded-lg border border-slate-200 bg-white">
+                                <img :src="cp.thumbnailUrl || placeholderImageUrl" alt="Compared property thumbnail" @error="if (!$el.dataset.fb) { $el.dataset.fb = '1'; $el.src = placeholderImageUrl; }" class="w-full h-32 object-cover rounded-lg border border-slate-200 bg-white">
                                 <span class="absolute top-2 right-2 px-2 py-0.5 rounded-md text-white font-extrabold text-xs shadow"
                                       :class="cp.overallScore >= 85 ? 'bg-emerald-600' : (cp.overallScore >= 70 ? 'bg-indigo-600' : 'bg-amber-500')"
                                       x-text="cp.overallScore + '/100'"></span>
@@ -1519,7 +1824,7 @@
             background: #4f46e5; color: #fff; font-weight: 700; font-size: 14px; padding: 12px 18px;
             border-radius: 999px; box-shadow: 0 6px 20px rgba(79,70,229,.45); }
         .ai-chat-fab:hover { background: #4338ca; }
-        .ai-chat-panel { position: fixed; right: 20px; bottom: 76px; z-index: 60; width: 400px; max-width: calc(100vw - 24px);
+        .ai-chat-panel { position: fixed; right: 20px; bottom: 76px; z-index: 68; width: 400px; max-width: calc(100vw - 24px);
             height: 560px; max-height: calc(100vh - 100px); background: #fff; border: 1px solid #cbd5e1; border-radius: 14px;
             box-shadow: 0 12px 40px rgba(15,23,42,.28); display: flex; flex-direction: column; overflow: hidden; }
         .ai-chat-head { background: #4f46e5; color: #fff; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; }
@@ -1527,15 +1832,27 @@
         .ai-chat-head button { background: transparent; border: 0; color: #fff; cursor: pointer; font-size: 12px; margin-left: 10px; }
         .ai-chat-body { flex: 1; overflow-y: auto; padding: 12px; background: #f8fafc; }
         .ai-chat-msg { margin-bottom: 10px; max-width: 92%; padding: 8px 11px; border-radius: 10px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
-        .ai-chat-msg.user { margin-left: auto; background: #4f46e5; color: #fff; }
+        .ai-chat-msg.user, .ai-chat-msg.ai-chat-user { margin-left: auto; background: #4f46e5; color: #fff; }
         .ai-chat-msg.assistant { background: #fff; border: 1px solid #e2e8f0; color: #1e293b; }
         .ai-chat-tools { font-size: 10px; color: #64748b; margin: -4px 0 10px 4px; }
         .ai-chat-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
         .ai-chat-hints button { font-size: 11px; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 999px; padding: 3px 9px; cursor: pointer; }
+        .ai-chat-details-btn { background: #eef2ff; border: 1px solid #c7d2fe; color: #4338ca; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+        .ai-chat-live { color: #4338ca; display: flex; flex-direction: column; gap: 6px; }
+        .ai-chat-live-reply { white-space: pre-wrap; color: #0f172a; font-size: 13px; line-height: 1.45; }
         .ai-chat-foot { display: flex; gap: 6px; padding: 10px; border-top: 1px solid #e2e8f0; background: #fff; }
         .ai-chat-foot textarea { flex: 1; resize: none; border: 1px solid #cbd5e1; border-radius: 8px; padding: 7px 9px; font-size: 13px; font-family: inherit; }
         .ai-chat-foot button { background: #4f46e5; color: #fff; border: 0; border-radius: 8px; padding: 0 14px; font-weight: 600; cursor: pointer; }
         .ai-chat-foot button:disabled { background: #a5b4fc; cursor: not-allowed; }
+        @media (max-width: 639px) {
+            header.sticky { position: relative; }
+            .ai-chat-fab { right: 14px; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); padding: 11px 16px; }
+            .ai-chat-compare-bar,
+            .ai-chat-toast-stack { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
+            .ai-chat-panel { right: 0; left: 0; bottom: 0; top: 0; width: 100%; max-width: 100vw; height: 100vh; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; }
+            .ai-chat-foot { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+            input[type="text"], input[type="number"], select, textarea { font-size: 16px !important; }
+        }
     </style>
     <button class="ai-chat-fab" x-show="!chatOpen" @click="toggleChat()" x-cloak>💬 Ask AI</button>
     <div class="ai-chat-panel" x-show="chatOpen" x-cloak>
@@ -1563,13 +1880,13 @@
             </template>
             <template x-for="(m, i) in chatMessages" :key="i">
                 <div>
-                    <div class="ai-chat-msg" :class="m.role" x-text="m.content"></div>
+                    <div x-show="m.role === 'user'" class="ai-chat-msg ai-chat-user" x-text="m.content"></div>
+                    <div x-show="m.role === 'assistant'" class="ai-chat-msg assistant" x-html="formatChatMessage(m.content)"></div>
 
                     <!-- Collapsible Thinking & Actions block -->
                     <template x-if="m.role === 'assistant' && ((m.tools && m.tools.length) || (m.actions && m.actions.length) || m.thinking)">
                         <div style="margin: -4px 0 10px 4px;">
-                            <button @click="toggleMessageDetails(m)"
-                                    style="background: #eef2ff; border: 1px solid #c7d2fe; color: #4338ca; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
+                            <button @click="toggleMessageDetails(m)" class="ai-chat-details-btn">
                                 <span x-text="isMessageDetailsVisible(m) ? '▼' : '▶'"></span>
                                 <span x-text="isMessageDetailsVisible(m) ? 'Hide Thinking & Actions' : ('⚡ View Actions & Thinking (' + ((m.tools?.length || 0) + (m.actions?.length || 0)) + ')')"></span>
                             </button>
@@ -1607,13 +1924,13 @@
                     </template>
                 </div>
             </template>
-            <div class="ai-chat-msg assistant" x-show="chatBusy" style="color: #4338ca; display: flex; flex-direction: column; gap: 6px;">
+            <div class="ai-chat-msg assistant ai-chat-live" x-show="chatBusy">
                 <div style="display: flex; align-items: center; gap: 6px;">
                     <span>🧠</span>
                     <span style="font-weight: 600;" x-text="chatLiveStatus || 'AI is thinking & executing tools…'"></span>
                 </div>
                 <template x-if="chatLiveReply">
-                    <div style="white-space: pre-wrap; color: #0f172a; font-size: 13px; line-height: 1.45;" x-text="chatLiveReply"></div>
+                    <div class="ai-chat-live-reply" x-text="chatLiveReply"></div>
                 </template>
                 <template x-if="chatLiveTools && chatLiveTools.length > 0">
                     <div style="padding: 6px 8px; background: #0f172a; color: #7dd3fc; border-radius: 6px; font-size: 10px; font-family: monospace;">
@@ -1632,6 +1949,37 @@
                       @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); sendChat(); }"></textarea>
             <button @click="sendChat()" :disabled="chatBusy || !chatInput.trim()">Send</button>
         </div>
+    </div>
+
+    <!-- Floating Bottom-Center Compare Bar -->
+    <div x-cloak x-show="compareIds.length > 0 && !showCompareModal && !chatOpen" x-transition
+         class="ai-chat-compare-bar fixed bottom-5 left-1/2 -translate-x-1/2 z-[65] bg-slate-900 text-white px-3.5 py-2 rounded-full shadow-2xl border border-indigo-500/50 flex items-center gap-2.5 text-xs">
+        <span class="font-bold" x-text="'⚖️ Compare (' + compareIds.length + '/4)'"></span>
+        <button type="button" @click="showCompareModal = true"
+                class="px-3 py-1 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold transition">
+            Open Comparison
+        </button>
+        <button type="button" @click="clearComparison()" aria-label="Clear comparison"
+                class="px-2 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-semibold transition">
+            Clear
+        </button>
+    </div>
+
+    <!-- Bottom-Left Toast Stack -->
+    <div x-cloak x-show="toasts && toasts.length > 0"
+         class="ai-chat-toast-stack fixed bottom-5 left-4 z-[65] space-y-2 max-w-sm">
+        <template x-for="t in toasts" :key="t.id">
+            <div class="bg-slate-900 text-white px-3.5 py-2.5 rounded-xl shadow-xl border border-slate-700 text-xs flex items-center justify-between gap-3">
+                <span class="font-medium leading-snug" x-text="t.message"></span>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button x-show="t.actionLabel" type="button" @click="triggerToastAction(t)"
+                            class="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                            x-text="t.actionLabel"></button>
+                    <button type="button" @click="dismissToast(t.id)" aria-label="Dismiss notification"
+                            class="text-slate-400 hover:text-white font-bold">✕</button>
+                </div>
+            </div>
+        </template>
     </div>
 </body>
 </html>

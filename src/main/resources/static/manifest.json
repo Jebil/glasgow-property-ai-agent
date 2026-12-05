@@ -1,0 +1,17 @@
+{
+  "name": "Glasgow Property AI Agent",
+  "short_name": "Glasgow Homes",
+  "description": "Glasgow Commuter, Transit, Home Report & Family Layout AI Property Ranker",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/img/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

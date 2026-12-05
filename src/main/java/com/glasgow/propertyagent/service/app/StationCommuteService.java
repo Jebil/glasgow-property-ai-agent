@@ -1,6 +1,8 @@
 package com.glasgow.propertyagent.service.app;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.StationProfile;
 import org.slf4j.Logger;
@@ -60,7 +62,9 @@ public class StationCommuteService {
     private final Map<String, Boolean> stationTerminatesQueenStHigh = new LinkedHashMap<>();
     private final Map<String, double[]> centerLocationCoordinates = new LinkedHashMap<>();
     private final Map<String, SubwayHub> subwayRegistry = new LinkedHashMap<>();
-    private final Map<String, TargetTransitAnchor> targetAnchorCache = new ConcurrentHashMap<>();
+    private final Cache<String, TargetTransitAnchor> targetAnchorCache = Caffeine.newBuilder()
+        .maximumSize(MAX_TARGET_ANCHOR_CACHE_SIZE)
+        .build();
     private List<ScotRailStationConfig> scotrailStationConfigs = List.of();
     private List<SubwayHub> subwayHubList = List.of();
     private List<PublicPaidCarPark> publicPaidCarParks = List.of();
@@ -962,6 +966,15 @@ public class StationCommuteService {
             StationProfile nearestRail,
             String targetLocation,
             List<String> allowedModes) {
+        return evaluateBestPublicTransport(entity, nearestRail, targetLocation, allowedModes, null);
+    }
+
+    public TransitEvaluation evaluateBestPublicTransport(
+            IndexedPropertyEntity entity,
+            StationProfile nearestRail,
+            String targetLocation,
+            List<String> allowedModes,
+            double[] preResolvedTargetCoords) {
 
         String targetLabel = (targetLocation == null || targetLocation.isBlank())
             ? "Glasgow Central"
@@ -969,7 +982,10 @@ public class StationCommuteService {
         String targetLower = targetLabel.toLowerCase(Locale.ROOT);
 
         double[] propCoords = resolveEffectivePropertyCoords(entity, nearestRail);
-        double[] targetCoords = resolveCenterCoordinates(targetLabel);
+        double[] targetCoords = (preResolvedTargetCoords != null && preResolvedTargetCoords.length >= 2
+                && isValidCoordinates(preResolvedTargetCoords[0], preResolvedTargetCoords[1]))
+            ? preResolvedTargetCoords
+            : resolveCenterCoordinates(targetLabel);
         double distToTargetMiles = isValidCoordinates(propCoords[0], propCoords[1])
             ? roundOneDecimal(haversineMiles(propCoords[0], propCoords[1], targetCoords[0], targetCoords[1]))
             : 7.5;
@@ -1155,12 +1171,9 @@ public class StationCommuteService {
         long latBucket = Math.round(targetCoords[0] * 10_000.0);
         long lonBucket = Math.round(targetCoords[1] * 10_000.0);
         String cacheKey = normLower + "|" + latBucket + "," + lonBucket;
-        TargetTransitAnchor cached = targetAnchorCache.get(cacheKey);
+        TargetTransitAnchor cached = targetAnchorCache.getIfPresent(cacheKey);
         if (cached != null) {
             return cached;
-        }
-        if (targetAnchorCache.size() >= MAX_TARGET_ANCHOR_CACHE_SIZE) {
-            targetAnchorCache.clear();
         }
         NearestStationMatch nearestRail = resolveNearestStation(targetCoords[0], targetCoords[1], targetLabel);
         SubwayHub nearestSubway = null;
@@ -1259,7 +1272,6 @@ public class StationCommuteService {
             trainMins = 0;
             freq = Math.max(freq, 6);
             routeDesc = String.format(Locale.ROOT, "🚆 Local station %s (%s, %.1f mi)", railStation.stationName(), accessDesc, distToStation);
-            targetEgressMins = 0;
         } else {
             RailBranchGraph.RailJourney journey = RailBranchGraph.computeJourney(
                 originKey, railStation, originStationCoords,
@@ -1386,6 +1398,12 @@ public class StationCommuteService {
 
             double railDist = bestStationDist > 0 ? bestStationDist : entity.getDistanceToStationMiles();
             int railAccessMins = estimateStationAccessMins(railDist);
+            double[] railCoords = stationCoordinates.get(originRailKey);
+            if (propCoords != null && propCoords.length >= 2 && railCoords != null) {
+                railAccessMins += RiverClydeTopology.crossingPenaltyMins(
+                    propCoords[0], propCoords[1], railCoords[0], railCoords[1], railDist > WALKABLE_STATION_MAX_MILES
+                );
+            }
             int railPlusSubwayRide = nearestRail.typicalTrainToGlasgowCentralMins() + 4 + subwayLegFromRail;
             int railPlusSubwayDoorMins = railAccessMins + railPlusSubwayRide + targetEgressMins;
 
@@ -1576,6 +1594,19 @@ public class StationCommuteService {
             entity.getNearestStationName()
         );
         applyBusInfo(entity, bus);
+    }
+
+    /**
+     * Pure in-memory startup/offline bus metadata population using only the local OSM disk/memory cache.
+     * Guaranteed never to perform HTTP calls to Overpass API.
+     */
+    public void resolveCachedBusInfoOnly(IndexedPropertyEntity entity) {
+        if (entity == null || osmTransitClient == null) return;
+        OsmOverpassTransitClient.NearbyBusTransitInfo cached =
+            osmTransitClient.getCached(entity.getLatitude(), entity.getLongitude());
+        if (cached != null && cached.osmVerified()) {
+            applyBusInfo(entity, cached);
+        }
     }
 
     public boolean sameRailCorridor(String originKey, String targetStationKey) {

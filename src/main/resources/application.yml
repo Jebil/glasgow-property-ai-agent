@@ -1,6 +1,6 @@
 server:
   port: 8080
-  address: 127.0.0.1
+  address: ${SERVER_ADDRESS:0.0.0.0}
   compression:
     enabled: true
     mime-types: application/json,text/html,text/xml,text/plain,application/javascript,text/css
@@ -26,10 +26,14 @@ spring:
     virtual:
       enabled: true
   datasource:
-    url: jdbc:postgresql://localhost:5432/glasgow_property_db
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/glasgow_property_db}
     driver-class-name: org.postgresql.Driver
-    username: postgres
-    password: postgres
+    username: ${SPRING_DATASOURCE_USERNAME:postgres}
+    password: ${SPRING_DATASOURCE_PASSWORD:postgres}
+    hikari:
+      maximum-pool-size: 16
+      minimum-idle: 4
+      connection-timeout: 15000
   jpa:
     hibernate:
       ddl-auto: none
@@ -82,3 +86,6 @@ property-agent:
     postcodes-io:
       enabled: true
       base-url: https://api.postcodes.io
+  network:
+    allow-lan-access: ${ALLOW_LAN_ACCESS:true}
+    allowed-hosts: ${ALLOWED_HOSTS:}

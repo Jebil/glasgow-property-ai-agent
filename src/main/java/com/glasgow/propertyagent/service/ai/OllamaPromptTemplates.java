@@ -106,9 +106,9 @@ public final class OllamaPromptTemplates {
               "kitchenExtensionPotentialToRear": boolean,
               "hasUtilityRoom": boolean,
               "hasDedicatedStudyOrOffice": boolean,
-              "garageType": "Integral" | "Detached" | "Attached" | "Converted" | "None",
+              "garageType": "Integral" | "Detached" | "Attached" | "Double" | "Single" | "Tandem" | "Converted" | "None",
               "gardenEnclosedForKids": boolean,
-              "gardenOrientation": "South" | "South-West" | "West" | "East" | "North" | "Unknown",
+              "gardenOrientation": "South" | "South-West" | "South-East" | "West" | "East" | "North" | "North-West" | "North-East" | "Unknown",
               "drivewayCarCapacity": integer,
               "interiorCondition": "Walk-in / Modern" | "Good / Minor Cosmetic" | "Needs Renovation",
               "epcRating": string,
@@ -138,7 +138,7 @@ public final class OllamaPromptTemplates {
         props.put("kitchenExtensionPotentialToRear", bool);
         props.put("hasUtilityRoom", bool);
         props.put("hasDedicatedStudyOrOffice", bool);
-        props.put("garageType", Map.of("type", "string", "enum", List.of("Integral", "Detached", "Attached", "Double", "Single", "Converted", "None")));
+        props.put("garageType", Map.of("type", "string", "enum", List.of("Integral", "Detached", "Attached", "Double", "Single", "Tandem", "Converted", "None")));
         props.put("gardenEnclosedForKids", bool);
         props.put("gardenOrientation", Map.of("type", "string", "enum",
             List.of("South", "South-West", "South-East", "West", "East", "North", "North-West", "North-East", "Unknown")));
@@ -242,21 +242,22 @@ public final class OllamaPromptTemplates {
         int firstBrace = cleaned.indexOf('{');
         if (firstBrace < 0) return cleaned;
 
-        int lastBrace = cleaned.lastIndexOf('}');
-        if (lastBrace > firstBrace) {
-            String candidate = cleaned.substring(firstBrace, lastBrace + 1);
-            if (!hasUnclosedQuotes(candidate) && hasBalancedDelimiters(candidate)) {
-                return candidate;
+        int searchFrom = firstBrace;
+        while (searchFrom >= 0 && searchFrom < cleaned.length()) {
+            int endIdx = findMatchingBraceEnd(cleaned, searchFrom);
+            if (endIdx > searchFrom) {
+                return cleaned.substring(searchFrom, endIdx + 1);
             }
+            searchFrom = cleaned.indexOf('{', searchFrom + 1);
         }
         return repairTruncatedJson(cleaned.substring(firstBrace));
     }
 
-    private static boolean hasBalancedDelimiters(String s) {
+    private static int findMatchingBraceEnd(String s, int openIdx) {
         boolean inString = false;
         boolean escape = false;
         Deque<Character> stack = new ArrayDeque<>();
-        for (int i = 0; i < s.length(); i++) {
+        for (int i = openIdx; i < s.length(); i++) {
             char c = s.charAt(i);
             if (escape) {
                 escape = false;
@@ -273,32 +274,15 @@ public final class OllamaPromptTemplates {
                 else if (c == '[') stack.push(']');
                 else if (c == '}' || c == ']') {
                     if (stack.isEmpty() || stack.pop() != c) {
-                        return false;
+                        return -1;
+                    }
+                    if (stack.isEmpty()) {
+                        return i;
                     }
                 }
             }
         }
-        return !inString && stack.isEmpty();
-    }
-
-    private static boolean hasUnclosedQuotes(String s) {
-        boolean inString = false;
-        boolean escape = false;
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (escape) {
-                escape = false;
-                continue;
-            }
-            if (c == '\\') {
-                escape = true;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-            }
-        }
-        return inString;
+        return -1;
     }
 
     public static String repairTruncatedJson(String json) {
@@ -325,6 +309,24 @@ public final class OllamaPromptTemplates {
             sb.deleteCharAt(sb.length() - 1);
         }
         if (inString) {
+            // Strip incomplete unicode escape sequence before closing quote
+            int len = sb.length();
+            for (int back = 1; back <= Math.min(5, len); back++) {
+                if (sb.charAt(len - back) == '\\' && back < len && len - back + 1 < len && sb.charAt(len - back + 1) == 'u') {
+                    boolean allHex = true;
+                    for (int k = len - back + 2; k < len; k++) {
+                        char hc = sb.charAt(k);
+                        if (!((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F'))) {
+                            allHex = false;
+                            break;
+                        }
+                    }
+                    if (allHex && (len - (len - back + 2)) < 4) {
+                        sb.setLength(len - back);
+                    }
+                    break;
+                }
+            }
             sb.append('"');
         }
 

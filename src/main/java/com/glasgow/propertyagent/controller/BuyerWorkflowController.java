@@ -65,6 +65,8 @@ public class BuyerWorkflowController {
         return buyerWorkflowService.updateWorkflow(listingId, req);
     }
 
+    private static final int MAX_HOME_REPORT_TEXT_CHARS = 500_000;
+
     public record HomeReportTextRequest(String rawText) {}
 
     /**
@@ -96,7 +98,7 @@ public class BuyerWorkflowController {
         } catch (Exception e) {
             log.warn("Home Report upload parse error for {}: {}", listingId, e.getMessage());
             return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT)
-                .body(Map.of("error", "Failed to parse Home Report: " + e.getMessage()));
+                .body(Map.of("error", "Could not parse the uploaded Home Report file. Check that it is a valid, unencrypted PDF or text report."));
         }
     }
 
@@ -110,6 +112,9 @@ public class BuyerWorkflowController {
         try {
             if (req == null || req.rawText() == null || req.rawText().isBlank()) {
                 return ResponseEntity.badRequest().body(Map.of("error", "Paste Single Survey / Home Report text to analyze."));
+            }
+            if (req.rawText().length() > MAX_HOME_REPORT_TEXT_CHARS) {
+                return ResponseEntity.badRequest().body(Map.of("error", "Home Report text exceeds the 500,000 character limit."));
             }
             Integer askingHint = repository != null
                 ? repository.findPriceGbpByListingId(listingId).orElse(null)
@@ -128,7 +133,7 @@ public class BuyerWorkflowController {
         } catch (Exception e) {
             log.warn("Home Report text analysis error for {}: {}", listingId, e.getMessage());
             return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT)
-                .body(Map.of("error", "Failed to analyze Home Report text: " + e.getMessage()));
+                .body(Map.of("error", "Failed to analyze the submitted Home Report text."));
         }
     }
 }

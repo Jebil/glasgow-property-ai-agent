@@ -198,7 +198,7 @@ public class ChatAssistantService {
             }
         }
         long chatStartMs = System.currentTimeMillis();
-        int topCount = request.topResults() == null ? 0 : request.topResults().size();
+        int topCount = (request == null || request.topResults() == null) ? 0 : request.topResults().size();
         log.info("Chat start: model='{}', numCtx={}, historyMsgs={}, topResults={}, prompt='{}'",
             chatModel, chatNumCtx, convo.size() - 1, topCount, truncate(latestUserMessage.replaceAll("\\s+", " "), 200));
 
@@ -223,7 +223,7 @@ public class ChatAssistantService {
                 try {
                     resp = invokeChatRound(
                         convo, allowToolsThisRound, streamTokens, cancelledCheck,
-                        listener, accumulatedThinking, thinkingStreamedThisRound
+                        listener, accumulatedThinking, thinkingStreamedThisRound, notice
                     );
                 } catch (Exception e) {
                     if (allowToolsThisRound && looksLikeToolsUnsupported(e)) {
@@ -231,10 +231,13 @@ public class ChatAssistantService {
                         useTools = false;
                         allowToolsThisRound = false;
                         notice = "(This model build does not support tool calling, so I can't run app tools right now.)\n\n";
+                        if (streamTokens) {
+                            listener.onEvent("token", Map.of("delta", notice, "text", notice));
+                        }
                         thinkingStreamedThisRound[0] = false;
                         resp = invokeChatRound(
                             convo, false, streamTokens, cancelledCheck,
-                            listener, accumulatedThinking, thinkingStreamedThisRound
+                            listener, accumulatedThinking, thinkingStreamedThisRound, notice
                         );
                     } else {
                         throw e;
@@ -303,7 +306,7 @@ public class ChatAssistantService {
                     String traceEntry = name + " " + safeJson(args);
                     trace.add(traceEntry);
                     listener.onEvent("tool", Map.of("name", name, "trace", traceEntry, "tool", traceEntry));
-                    List<Map<String, Object>> top = request.topResults() == null ? List.of() : request.topResults();
+                    List<Map<String, Object>> top = (request == null || request.topResults() == null) ? List.of() : request.topResults();
                     long toolStartMs = System.currentTimeMillis();
                     String result = executeTool(name, args, actions, top, latestUserMessage);
                     long toolMs = System.currentTimeMillis() - toolStartMs;
@@ -351,11 +354,12 @@ public class ChatAssistantService {
             BooleanSupplier cancelledCheck,
             ChatStreamListener listener,
             StringBuilder accumulatedThinking,
-            boolean[] thinkingStreamedOut) {
+            boolean[] thinkingStreamedOut,
+            String prefixNotice) {
         if (!streamTokens) {
             return ollama.postChatJson(buildOllamaBody(convo, withTools, false));
         }
-        StringBuilder visibleReply = new StringBuilder();
+        StringBuilder visibleReply = new StringBuilder(prefixNotice != null ? prefixNotice : "");
         StringBuilder tagBuf = new StringBuilder();
         boolean[] inThink = new boolean[]{false};
 
@@ -602,10 +606,11 @@ public class ChatAssistantService {
             sb.append(sqlExecutor.describeSchema());
         }
 
+        Map<String, Object> currentFilters = (request != null && request.filters() != null) ? request.filters() : Map.of();
         sb.append("\nCURRENT UI FILTERS (what the user currently has applied):\n");
-        sb.append(truncate(safeJson(request.filters() == null ? Map.of() : request.filters()), 1800)).append('\n');
+        sb.append(truncate(safeJson(currentFilters), 1800)).append('\n');
 
-        List<Map<String, Object>> top = request.topResults() == null ? List.of() : request.topResults();
+        List<Map<String, Object>> top = (request == null || request.topResults() == null) ? List.of() : request.topResults();
         if (!top.isEmpty()) {
             sb.append("\nTOP RANKED RESULTS CURRENTLY SHOWN TO THE USER (best first):\n");
             int n = 1;
@@ -614,8 +619,8 @@ public class ChatAssistantService {
                 Object targetObj = r.get("targetDestination");
                 String targetLabel = !str(targetObj).isBlank()
                     ? str(targetObj)
-                    : (request.filters() != null && !str(request.filters().get("centerLocation")).isBlank()
-                        ? str(request.filters().get("centerLocation"))
+                    : (!currentFilters.isEmpty() && !str(currentFilters.get("centerLocation")).isBlank()
+                        ? str(currentFilters.get("centerLocation"))
                         : "Glasgow Central");
                 String mode = str(r.get("bestTransitMode"));
                 String stop = !str(r.get("transitStopName")).isBlank() ? str(r.get("transitStopName")) : str(r.get("station"));
@@ -700,7 +705,7 @@ public class ChatAssistantService {
             };
         } catch (Exception e) {
             log.warn("Chat tool '{}' failed: {}", name, e.getMessage());
-            return "{\"error\":" + safeJson(String.valueOf(e.getMessage())) + "}";
+            return errorJson(e.getMessage());
         }
     }
 
@@ -724,7 +729,8 @@ public class ChatAssistantService {
 
         StringBuilder sql = new StringBuilder("""
             SELECT listing_id, title, address, property_type, price_gbp, bedrooms,
-                   nearest_station_name, estimated_door_to_central_mins, rightmove_url
+                   nearest_station_name, estimated_door_to_central_mins, rightmove_url,
+                   COUNT(*) OVER() AS total_matches
             FROM indexed_properties WHERE 1 = 1
             """);
         List<Object> params = new ArrayList<>();
@@ -759,9 +765,19 @@ public class ChatAssistantService {
             sql.append(" AND LOWER(address) LIKE ? ESCAPE '\\'");
             params.add("%" + escapeSqlLike(area.toLowerCase(Locale.ROOT)) + "%");
         }
-        if (semanticIds.isEmpty()) sql.append(" ORDER BY price_gbp ASC");
+        if (semanticIds.isEmpty()) {
+            sql.append(" ORDER BY price_gbp ASC LIMIT ?");
+            params.add(limit);
+        }
 
+        final int[] totalMatchesRef = {0};
         List<Map<String, Object>> rows = jdbcClient.sql(sql.toString()).params(params).query((rs, i) -> {
+            if (i == 0) {
+                try {
+                    totalMatchesRef[0] = rs.getInt("total_matches");
+                } catch (Exception ignored) {
+                }
+            }
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("listingId", rs.getString("listing_id"));
             m.put("address", rs.getString("address"));
@@ -779,8 +795,9 @@ public class ChatAssistantService {
             rows.sort((a, b) -> Integer.compare(semanticIds.indexOf((String) a.get("listingId")), semanticIds.indexOf((String) b.get("listingId"))));
         }
         List<Map<String, Object>> limited = rows.size() > limit ? rows.subList(0, limit) : rows;
+        int totalMatches = totalMatchesRef[0] > 0 ? totalMatchesRef[0] : rows.size();
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("totalMatches", rows.size());
+        out.put("totalMatches", totalMatches);
         out.put("properties", limited);
         return safeJson(out);
     }
@@ -1051,16 +1068,24 @@ public class ChatAssistantService {
         }
         try {
             File file = path.toFile();
-            long fileLength = file.length();
-            if (fileLength == 0) return "{\"lines\":[]}";
-            long seekStart = Math.max(0, fileLength - 262144L); // last 256KB
-            int readLen = (int) (fileLength - seekStart);
-            byte[] buffer = new byte[readLen];
+            long seekStart;
+            byte[] buffer;
+            int bytesRead = 0;
             try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                long fileLength = raf.length();
+                if (fileLength <= 0) return "{\"lines\":[]}";
+                seekStart = Math.max(0L, fileLength - 262144L); // last 256KB
+                int targetLen = (int) (fileLength - seekStart);
+                buffer = new byte[targetLen];
                 raf.seek(seekStart);
-                raf.readFully(buffer);
+                while (bytesRead < targetLen) {
+                    int n = raf.read(buffer, bytesRead, targetLen - bytesRead);
+                    if (n < 0) break;
+                    bytesRead += n;
+                }
             }
-            String content = new String(buffer, StandardCharsets.UTF_8);
+            if (bytesRead == 0) return "{\"lines\":[]}";
+            String content = new String(buffer, 0, bytesRead, StandardCharsets.UTF_8);
             if (seekStart > 0) {
                 // Drop leading partial line cleanly so logs don't start mid-character/mid-timestamp
                 int firstNl = content.indexOf('\n');
@@ -1178,15 +1203,18 @@ public class ChatAssistantService {
                     return "{\"error\":" + safeJson("Listing ID not found in database: " + listingId) + "}";
                 }
             } catch (Exception dbEx) {
-                log.debug("Workflow listing existence check fallback ({}): {}", listingId, dbEx.getMessage());
+                log.warn("Workflow listing existence check failed for {}: {}", listingId, dbEx.getMessage());
+                return errorJson("Could not verify listing existence: " + dbEx.getMessage());
             }
         }
         Boolean shortlisted = parseOptionalBoolean(args.get("shortlisted"));
         Boolean hidden = parseOptionalBoolean(args.get("hidden"));
         String rawVs = str(args.get("viewing_status")).toUpperCase(Locale.ROOT);
         String viewingStatus = VALID_VIEWING_STATUSES.contains(rawVs) ? rawVs : null;
-        String notes = str(args.get("notes"));
-        if (notes.isBlank()) notes = str(args.get("buyer_notes"));
+        boolean hasNotesArg = args.containsKey("notes") || args.containsKey("buyer_notes");
+        String notesVal = args.containsKey("notes")
+            ? str(args.get("notes"))
+            : (args.containsKey("buyer_notes") ? str(args.get("buyer_notes")) : null);
         Integer hrValuation = parseOptionalInt(args.get("home_report_valuation_gbp"));
         Double floorArea = parseOptionalDouble(args.get("floor_area_sqm"));
 
@@ -1194,7 +1222,7 @@ public class ChatAssistantService {
             shortlisted,
             hidden,
             viewingStatus,
-            notes.isBlank() ? null : notes,
+            hasNotesArg ? notesVal : null,
             hrValuation,
             floorArea,
             councilTax.isBlank() ? null : councilTax
@@ -1498,11 +1526,20 @@ public class ChatAssistantService {
         return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
+    private String errorJson(String message) {
+        return safeJson(Map.of("error", message != null ? message : "Unknown error"));
+    }
+
     private String safeJson(Object o) {
         try {
             return objectMapper.writeValueAsString(o);
         } catch (Exception e) {
-            return String.valueOf(o);
+            String fallback = String.valueOf(o)
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n");
+            return "\"" + fallback + "\"";
         }
     }
 }

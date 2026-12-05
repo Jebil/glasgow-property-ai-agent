@@ -21,6 +21,7 @@ import com.glasgow.propertyagent.model.RankedPropertyResponse;
 import com.glasgow.propertyagent.model.SearchFilterRequest;
 import com.glasgow.propertyagent.model.StationProfile;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
+import jakarta.annotation.PreDestroy;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,9 +33,8 @@ import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.web.multipart.MultipartFile;
@@ -53,7 +53,12 @@ import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @RestController
@@ -97,12 +102,26 @@ public class PropertyAgentController {
     private final JdbcTemplate jdbcTemplate;
     private final JdbcClient jdbcClient;
 
+    private static final int MAX_SSE_EMITTERS = 64;
+
     // REF-05: Event-driven SSE subscriber pool (zero idle background timer polling)
     private final Set<SseEmitter> sseEmitters = ConcurrentHashMap.newKeySet();
+    private final Deque<SseEmitter> sseEmitterOrder = new ConcurrentLinkedDeque<>();
+    private final ExecutorService sseBroadcastExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "sse-status-broadcaster");
+        t.setDaemon(true);
+        return t;
+    });
 
     private PropertyDailyFetchScheduler scheduler;
     private volatile UkPostcodeGeocodingClient postcodeGeocodingClient;
     private volatile PriceHistoryService priceHistoryService;
+    private volatile TransactionTemplate transactionTemplate;
+
+    @Autowired(required = false)
+    public void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+    }
 
     @Autowired(required = false)
     public void setDailyFetchScheduler(PropertyDailyFetchScheduler scheduler) {
@@ -191,6 +210,11 @@ public class PropertyAgentController {
         }
     }
 
+    @PreDestroy
+    public void shutdownSseBroadcaster() {
+        sseBroadcastExecutor.shutdownNow();
+    }
+
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
     public void runStartupStationAndBusUpgrade() {
         boolean hasLock = scraperService != null;
@@ -199,13 +223,27 @@ public class PropertyAgentController {
             return;
         }
         try {
+            if (hasLock) {
+                scraperService.beginMaintenanceJob(
+                    "STARTUP_UPGRADE",
+                    "Checking cached station/bus profiles...",
+                    "Checking cached station/bus profiles..."
+                );
+            }
             Thread.ofVirtual().name("startup-station-bus-upgrade").start(() -> {
+                long startMs = System.currentTimeMillis();
                 try {
                     double[] centralCoords = stationService.resolveCenterCoordinates("Glasgow Central");
                     List<String> stationUpdatedIds = new ArrayList<>();
+                    List<Object[]> stationBatchArgs = new ArrayList<>();
+                    List<Object[]> busBatchArgs = new ArrayList<>();
                     List<IndexedPropertyRepository.StationUpgradeProjection> projections = repository.findAllStationUpgradeProjections();
                     int upgraded = 0;
                     for (IndexedPropertyRepository.StationUpgradeProjection p : projections) {
+                        if (scraperService != null && scraperService.isCancelRequested()) {
+                            log.info("Startup station/bus check cancelled early after {} ms.", System.currentTimeMillis() - startMs);
+                            break;
+                        }
                         if (p.getLatitude() == null || p.getLongitude() == null || p.getLatitude() == 0.0 || p.getLongitude() == 0.0) {
                             continue;
                         }
@@ -227,15 +265,27 @@ public class PropertyAgentController {
                                 || !Objects.equals(p.getStationAccessibilityCategory(), st.accessibilityCategory())
                                 || p.getFastestTrainMins() != st.fastestTrainToGlasgowCentralMins()
                                 || p.getEstimatedDoorToCentralMins() != doorToCentral) {
-                            repository.updateStationFields(
-                                p.getListingId(),
-                                st.stationName(),
-                                match.distanceToStationMiles(),
-                                st.fastestTrainToGlasgowCentralMins(),
-                                doorToCentral,
-                                st.freeParkAndRide(),
-                                st.accessibilityCategory()
-                            );
+                            if (jdbcTemplate != null) {
+                                stationBatchArgs.add(new Object[]{
+                                    st.stationName(),
+                                    match.distanceToStationMiles(),
+                                    st.fastestTrainToGlasgowCentralMins(),
+                                    doorToCentral,
+                                    st.freeParkAndRide(),
+                                    st.accessibilityCategory(),
+                                    p.getListingId()
+                                });
+                            } else {
+                                repository.updateStationFields(
+                                    p.getListingId(),
+                                    st.stationName(),
+                                    match.distanceToStationMiles(),
+                                    st.fastestTrainToGlasgowCentralMins(),
+                                    doorToCentral,
+                                    st.freeParkAndRide(),
+                                    st.accessibilityCategory()
+                                );
+                            }
                             stationUpdatedIds.add(p.getListingId());
                             changed = true;
                         }
@@ -247,18 +297,31 @@ public class PropertyAgentController {
                             stub.setLongitude(p.getLongitude());
                             stub.setDistanceFromGlasgowCentralMiles(p.getDistanceFromGlasgowCentralMiles());
                             stub.setNearestStationName(st.stationName());
-                            stationService.resolveAndPopulateBusInfo(stub);
+                            stationService.resolveCachedBusInfoOnly(stub);
                             if (stub.getNearestBusStopName() != null && !stub.getNearestBusStopName().isBlank()) {
-                                repository.updateBusFields(
-                                    p.getListingId(),
-                                    stub.getNearestBusStopName(),
-                                    stub.getDistanceToBusStopMiles(),
-                                    stub.getWalkToBusStopMins(),
-                                    stub.getBusFrequencyPeakPerHour(),
-                                    stub.getBusRouteRefs(),
-                                    stub.getBusPrimaryOperator(),
-                                    stub.getBusOsmVerified()
-                                );
+                                if (jdbcTemplate != null) {
+                                    busBatchArgs.add(new Object[]{
+                                        stub.getNearestBusStopName(),
+                                        stub.getDistanceToBusStopMiles(),
+                                        stub.getWalkToBusStopMins(),
+                                        stub.getBusFrequencyPeakPerHour(),
+                                        stub.getBusRouteRefs(),
+                                        stub.getBusPrimaryOperator(),
+                                        stub.getBusOsmVerified(),
+                                        p.getListingId()
+                                    });
+                                } else {
+                                    repository.updateBusFields(
+                                        p.getListingId(),
+                                        stub.getNearestBusStopName(),
+                                        stub.getDistanceToBusStopMiles(),
+                                        stub.getWalkToBusStopMins(),
+                                        stub.getBusFrequencyPeakPerHour(),
+                                        stub.getBusRouteRefs(),
+                                        stub.getBusPrimaryOperator(),
+                                        stub.getBusOsmVerified()
+                                    );
+                                }
                                 changed = true;
                             }
                         }
@@ -266,23 +329,46 @@ public class PropertyAgentController {
                             upgraded++;
                         }
                     }
-                    if (!stationUpdatedIds.isEmpty() && jdbcTemplate != null) {
-                        try {
-                            List<Object[]> batchIds = stationUpdatedIds.stream()
-                                .map(id -> new Object[]{id})
-                                .toList();
-                            jdbcTemplate.batchUpdate(
-                                "UPDATE property_embeddings SET embedding_stale = TRUE WHERE chunk_type = 'OVERVIEW' AND listing_id = ?",
-                                batchIds
-                            );
-                        } catch (Exception staleEx) {
-                            log.debug("Could not mark updated OVERVIEW chunks stale: {}", staleEx.getMessage());
+                    if (jdbcTemplate != null && (!stationBatchArgs.isEmpty() || !busBatchArgs.isEmpty() || !stationUpdatedIds.isEmpty())) {
+                        Runnable flushBatches = () -> {
+                            if (!stationBatchArgs.isEmpty()) {
+                                jdbcTemplate.batchUpdate(
+                                    "UPDATE indexed_properties SET nearest_station_name = ?, distance_to_station_miles = ?, "
+                                        + "fastest_train_mins = ?, estimated_door_to_central_mins = ?, station_free_parking = ?, "
+                                        + "station_accessibility_category = ? WHERE listing_id = ?",
+                                    stationBatchArgs
+                                );
+                            }
+                            if (!busBatchArgs.isEmpty()) {
+                                jdbcTemplate.batchUpdate(
+                                    "UPDATE indexed_properties SET nearest_bus_stop_name = ?, distance_to_bus_stop_miles = ?, "
+                                        + "walk_to_bus_stop_mins = ?, bus_frequency_peak_per_hour = ?, bus_route_refs = ?, "
+                                        + "bus_primary_operator = ?, bus_osm_verified = ? WHERE listing_id = ?",
+                                    busBatchArgs
+                                );
+                            }
+                            if (!stationUpdatedIds.isEmpty()) {
+                                try {
+                                    List<Object[]> batchIds = stationUpdatedIds.stream()
+                                        .map(id -> new Object[]{id})
+                                        .toList();
+                                    jdbcTemplate.batchUpdate(
+                                        "UPDATE property_embeddings SET embedding_stale = TRUE WHERE chunk_type = 'OVERVIEW' AND listing_id = ?",
+                                        batchIds
+                                    );
+                                } catch (Exception staleEx) {
+                                    log.debug("Could not mark updated OVERVIEW chunks stale: {}", staleEx.getMessage());
+                                }
+                            }
+                        };
+                        if (transactionTemplate != null) {
+                            transactionTemplate.executeWithoutResult(s -> flushBatches.run());
+                        } else {
+                            flushBatches.run();
                         }
                     }
-                    if (upgraded > 0) {
-                        log.info("One-off startup station & bus upgrade completed for {} existing DB entities.", upgraded);
-                    }
-                    reconcileStoredLlmMetadata();
+                    log.info("Startup station/bus check completed in {} ms ({} of {} properties updated).",
+                        System.currentTimeMillis() - startMs, upgraded, projections.size());
                 } catch (Exception ex) {
                     log.warn("Startup station/bus upgrade encountered non-fatal error: {}", ex.getMessage());
                 } finally {
@@ -315,6 +401,13 @@ public class PropertyAgentController {
             ));
         }
         try {
+            if (hasLock) {
+                scraperService.beginMaintenanceJob(
+                    "METADATA_RECONCILE",
+                    "Reconciling stored LLM metadata flags...",
+                    "Reconciling stored LLM metadata..."
+                );
+            }
             int updatedCount = reconcileStoredLlmMetadata();
             return ResponseEntity.ok(Map.of(
                 "reconciledCount", updatedCount,
@@ -331,8 +424,10 @@ public class PropertyAgentController {
         if (jdbcTemplate == null || ollamaAgent == null) {
             return 0;
         }
+        record ReconciledRow(String listingId, ExtractedPropertyMetadata meta, String json, String updatedLog) {}
         final int[] scanned = {0};
-        final int[] updated = {0};
+        List<ReconciledRow> toUpdateWithLog = new ArrayList<>();
+        List<ReconciledRow> toUpdateWithoutLog = new ArrayList<>();
         String sql = "SELECT listing_id, raw_description, llm_response_log, metadata_json, "
             + "has_downstairs_wc, has_master_ensuite, direct_garden_access_from_living "
             + "FROM indexed_properties "
@@ -365,40 +460,78 @@ public class PropertyAgentController {
                 }
                 String reconciledJson = objectMapper.writeValueAsString(reconciled);
                 String updatedLog = rewriteLlmLogJsonFooter(llmLog, reconciledJson);
+                ReconciledRow row = new ReconciledRow(listingId, reconciled, reconciledJson, updatedLog);
                 if (updatedLog != null) {
-                    jdbcTemplate.update(
-                        "UPDATE indexed_properties SET metadata_json = ?, llm_response_log = ?, has_downstairs_wc = ?, "
-                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
-                        reconciledJson,
-                        updatedLog,
-                        reconciled.hasDownstairsWc(),
-                        reconciled.hasMasterEnsuite(),
-                        reconciled.directGardenAccessFromLiving(),
-                        listingId
-                    );
+                    toUpdateWithLog.add(row);
                 } else {
-                    jdbcTemplate.update(
-                        "UPDATE indexed_properties SET metadata_json = ?, has_downstairs_wc = ?, "
-                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
-                        reconciledJson,
-                        reconciled.hasDownstairsWc(),
-                        reconciled.hasMasterEnsuite(),
-                        reconciled.directGardenAccessFromLiving(),
-                        listingId
-                    );
+                    toUpdateWithoutLog.add(row);
                 }
-                if (metadataCache != null) {
-                    metadataCache.put(listingId, reconciled);
-                }
-                updated[0]++;
             } catch (Exception ex) {
                 log.debug("Skipping metadata reconciliation for {}: {}", listingId, ex.getMessage());
             }
         });
-        if (updated[0] > 0) {
-            log.info("Reconciled hallucinated LLM metadata flags on {} of {} stored LLM properties.", updated[0], scanned[0]);
+
+        List<ReconciledRow> allReconciled = new ArrayList<>(toUpdateWithLog.size() + toUpdateWithoutLog.size());
+        allReconciled.addAll(toUpdateWithLog);
+        allReconciled.addAll(toUpdateWithoutLog);
+        if (allReconciled.isEmpty()) {
+            return 0;
         }
-        return updated[0];
+
+        Runnable applyBatch = () -> {
+            if (!toUpdateWithLog.isEmpty()) {
+                jdbcTemplate.batchUpdate(
+                    "UPDATE indexed_properties SET metadata_json = ?, llm_response_log = ?, has_downstairs_wc = ?, "
+                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
+                    toUpdateWithLog,
+                    100,
+                    (ps, row) -> {
+                        ps.setString(1, row.json());
+                        ps.setString(2, row.updatedLog());
+                        ps.setBoolean(3, row.meta().hasDownstairsWc());
+                        ps.setBoolean(4, row.meta().hasMasterEnsuite());
+                        ps.setBoolean(5, row.meta().directGardenAccessFromLiving());
+                        ps.setString(6, row.listingId());
+                    }
+                );
+            }
+            if (!toUpdateWithoutLog.isEmpty()) {
+                jdbcTemplate.batchUpdate(
+                    "UPDATE indexed_properties SET metadata_json = ?, has_downstairs_wc = ?, "
+                        + "has_master_ensuite = ?, direct_garden_access_from_living = ? WHERE listing_id = ?",
+                    toUpdateWithoutLog,
+                    100,
+                    (ps, row) -> {
+                        ps.setString(1, row.json());
+                        ps.setBoolean(2, row.meta().hasDownstairsWc());
+                        ps.setBoolean(3, row.meta().hasMasterEnsuite());
+                        ps.setBoolean(4, row.meta().directGardenAccessFromLiving());
+                        ps.setString(5, row.listingId());
+                    }
+                );
+            }
+            jdbcTemplate.batchUpdate(
+                "UPDATE property_embeddings SET embedding_stale = TRUE WHERE listing_id = ?",
+                allReconciled,
+                100,
+                (ps, row) -> ps.setString(1, row.listingId())
+            );
+        };
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> applyBatch.run());
+        } else {
+            applyBatch.run();
+        }
+        if (metadataCache != null) {
+            for (ReconciledRow row : allReconciled) {
+                metadataCache.put(row.listingId(), row.meta());
+            }
+        }
+        if (embeddingService != null) {
+            embeddingService.clearCriteriaBatchCache();
+        }
+        log.info("Reconciled hallucinated LLM metadata flags on {} of {} stored LLM properties.", allReconciled.size(), scanned[0]);
+        return allReconciled.size();
     }
 
     private static String rewriteLlmLogJsonFooter(String llmLog, String reconciledJson) {
@@ -492,17 +625,34 @@ public class PropertyAgentController {
             }
             return emitter;
         }
-        emitter.onCompletion(() -> sseEmitters.remove(emitter));
-        emitter.onTimeout(() -> {
+        Runnable removeEmitter = () -> {
             sseEmitters.remove(emitter);
+            sseEmitterOrder.remove(emitter);
+        };
+        emitter.onCompletion(removeEmitter);
+        emitter.onTimeout(() -> {
+            removeEmitter.run();
             try {
                 emitter.complete();
             } catch (Exception timeoutEx) {
                 log.debug("SSE complete failed on timeout: {}", timeoutEx.getMessage());
             }
         });
-        emitter.onError(e -> sseEmitters.remove(emitter));
+        emitter.onError(e -> removeEmitter.run());
+        while (sseEmitters.size() >= MAX_SSE_EMITTERS) {
+            SseEmitter oldest = sseEmitterOrder.pollFirst();
+            if (oldest == null) {
+                break;
+            }
+            sseEmitters.remove(oldest);
+            try {
+                oldest.complete();
+            } catch (Exception evictEx) {
+                log.debug("Evicted oldest SSE emitter completion notice: {}", evictEx.getMessage());
+            }
+        }
         sseEmitters.add(emitter);
+        sseEmitterOrder.addLast(emitter);
         return emitter;
     }
 
@@ -521,19 +671,39 @@ public class PropertyAgentController {
             }
         }
         if (sseEmitters.isEmpty() || status == null) return;
-        for (SseEmitter emitter : sseEmitters) {
-            try {
-                emitter.send(SseEmitter.event()
-                    .name("status")
-                    .data(status, MediaType.APPLICATION_JSON));
-            } catch (Exception ex) {
-                sseEmitters.remove(emitter);
-                try {
-                    emitter.complete();
-                } catch (Exception completeEx) {
-                    log.debug("SSE complete failed during broadcast cleanup: {}", completeEx.getMessage());
-                }
+        List<SseEmitter> snapshotEmitters = List.copyOf(sseEmitters);
+        Runnable pushTask = () -> {
+            List<CompletableFuture<Void>> sends = new ArrayList<>(snapshotEmitters.size());
+            for (SseEmitter emitter : snapshotEmitters) {
+                sends.add(CompletableFuture.runAsync(() -> {
+                    try {
+                        emitter.send(SseEmitter.event()
+                            .name("status")
+                            .data(status, MediaType.APPLICATION_JSON));
+                    } catch (Exception ex) {
+                        sseEmitters.remove(emitter);
+                        sseEmitterOrder.remove(emitter);
+                        try {
+                            emitter.complete();
+                        } catch (Exception completeEx) {
+                            log.debug("SSE complete failed during broadcast cleanup: {}", completeEx.getMessage());
+                        }
+                    }
+                }));
             }
+            try {
+                CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get(150, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        };
+        try {
+            sseBroadcastExecutor.submit(pushTask).get(200, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            log.debug("SSE async broadcast note: {}", ex.getMessage());
         }
     }
 
@@ -570,7 +740,7 @@ public class PropertyAgentController {
     @PostMapping("/{listingId}/inspect")
     public ResponseEntity<RankedPropertyResponse> inspectProperty(
             @PathVariable String listingId,
-            @RequestBody(required = false) SearchFilterRequest request) {
+            @Valid @RequestBody(required = false) SearchFilterRequest request) {
         Optional<IndexedPropertyEntity> opt = repository.findById(listingId);
         if (opt.isEmpty()) {
             return ResponseEntity.notFound().build();
@@ -643,6 +813,7 @@ public class PropertyAgentController {
     }
 
     private volatile Path logFilePath = Path.of("logs", "property-agent.log");
+    private final Object suggestionsLock = new Object();
 
     public void setLogFilePath(Path logFilePath) {
         this.logFilePath = logFilePath != null ? logFilePath : Path.of("logs", "property-agent.log");
@@ -663,21 +834,28 @@ public class PropertyAgentController {
     private static List<String> readTailLines(Path path, int maxLines) {
         if (!Files.exists(path)) return List.of("Log file ./logs/property-agent.log not created yet.");
         File file = path.toFile();
-        long fileLength = file.length();
-        if (fileLength == 0) return List.of();
-
-        long seekStart = Math.max(0, fileLength - 131072L);
-        int readLen = (int) (fileLength - seekStart);
-        byte[] buffer = new byte[readLen];
+        long seekStart;
+        byte[] buffer;
+        int bytesRead = 0;
 
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long fileLength = raf.length();
+            if (fileLength <= 0) return List.of();
+            seekStart = Math.max(0L, fileLength - 131072L);
+            int targetLen = (int) (fileLength - seekStart);
+            buffer = new byte[targetLen];
             raf.seek(seekStart);
-            raf.readFully(buffer);
+            while (bytesRead < targetLen) {
+                int n = raf.read(buffer, bytesRead, targetLen - bytesRead);
+                if (n < 0) break;
+                bytesRead += n;
+            }
         } catch (Exception e) {
             return List.of("Error reading log tail: " + e.getMessage());
         }
+        if (bytesRead == 0) return List.of();
 
-        String chunk = new String(buffer, StandardCharsets.UTF_8);
+        String chunk = new String(buffer, 0, bytesRead, StandardCharsets.UTF_8);
         String[] split = chunk.split("\r?\n");
         List<String> result = new ArrayList<>();
         int start = (seekStart > 0 && split.length > 1) ? 1 : 0;
@@ -696,62 +874,68 @@ public class PropertyAgentController {
         if (cached != null) {
             return cached;
         }
-
-        Set<String> baseSuggestions = new LinkedHashSet<>(List.of(
-            "Public transport (Train/Subway/Bus) to target <= 25 mins",
-            "High frequency public transport (>= 6 services/hr)",
-            "Top-tier secondary school catchment (East Ren / Bearsden / Jordanhill / Lenzie)",
-            "High-amenity neighbourhood (SIMD decile >= 8)",
-            "Nearest station has Free Park & Ride",
-            "Station has Category A step-free lift access",
-            "Downstairs WC present on ground floor",
-            "Master bedroom has attached en-suite",
-            "Living room direct access & sightline to garden",
-            "Plot allows outward rear kitchen extension into garden",
-            "Dedicated off-street parking or private driveway",
-            "Enclosed child-safe flat rear lawn",
-            "South or South-West facing garden",
-            "Dedicated utility room",
-            "Dedicated home office / study",
-            "Driveway for 2+ cars",
-            "Quiet cul-de-sac location",
-            "Walk-in condition (no major DIY)",
-            "Built-in / fitted wardrobes in bedrooms",
-            "Under-stairs / integrated storage cupboard",
-            "Pantry / larder storage",
-            "Floored attic / eaves storage",
-            "Garden space for trampoline / kids play area",
-            "Open plan kitchen with breakfast bar / island"
-        ));
-
-        Map<String, Integer> highlightFreq = new HashMap<>();
-        for (String metaJson : repository.findAllMetadataJson()) {
-            ExtractedPropertyMetadata meta = null;
-            try {
-                meta = objectMapper.readValue(metaJson, ExtractedPropertyMetadata.class);
-            } catch (Exception e) {
-                log.debug("Skipping malformed metadata JSON while building dynamic suggestions: {}", e.getMessage());
+        synchronized (suggestionsLock) {
+            cached = metadataCache.getCachedSuggestions();
+            if (cached != null) {
+                return cached;
             }
-            if (meta != null && meta.extractedHighlights() != null) {
-                for (String h : meta.extractedHighlights()) {
-                    if (h == null || h.isBlank() || h.length() < 10) continue;
-                    String lower = h.toLowerCase(Locale.ROOT);
-                    if (lower.startsWith("verified by") || lower.contains("sq ft") || lower.contains("floor area") || lower.contains("floorplan")) {
-                        continue;
+
+            Set<String> baseSuggestions = new LinkedHashSet<>(List.of(
+                "Public transport (Train/Subway/Bus) to target <= 25 mins",
+                "High frequency public transport (>= 6 services/hr)",
+                "Top-tier secondary school catchment (East Ren / Bearsden / Jordanhill / Lenzie)",
+                "High-amenity neighbourhood (SIMD decile >= 8)",
+                "Nearest station has Free Park & Ride",
+                "Station has Category A step-free lift access",
+                "Downstairs WC present on ground floor",
+                "Master bedroom has attached en-suite",
+                "Living room direct access & sightline to garden",
+                "Plot allows outward rear kitchen extension into garden",
+                "Dedicated off-street parking or private driveway",
+                "Enclosed child-safe flat rear lawn",
+                "South or South-West facing garden",
+                "Dedicated utility room",
+                "Dedicated home office / study",
+                "Driveway for 2+ cars",
+                "Quiet cul-de-sac location",
+                "Walk-in condition (no major DIY)",
+                "Built-in / fitted wardrobes in bedrooms",
+                "Under-stairs / integrated storage cupboard",
+                "Pantry / larder storage",
+                "Floored attic / eaves storage",
+                "Garden space for trampoline / kids play area",
+                "Open plan kitchen with breakfast bar / island"
+            ));
+
+            Map<String, Integer> highlightFreq = new HashMap<>();
+            for (String metaJson : repository.findAllMetadataJson()) {
+                ExtractedPropertyMetadata meta = null;
+                try {
+                    meta = objectMapper.readValue(metaJson, ExtractedPropertyMetadata.class);
+                } catch (Exception e) {
+                    log.debug("Skipping malformed metadata JSON while building dynamic suggestions: {}", e.getMessage());
+                }
+                if (meta != null && meta.extractedHighlights() != null) {
+                    for (String h : meta.extractedHighlights()) {
+                        if (h == null || h.isBlank() || h.length() < 10) continue;
+                        String lower = h.toLowerCase(Locale.ROOT);
+                        if (lower.startsWith("verified by") || lower.contains("sq ft") || lower.contains("floor area") || lower.contains("floorplan")) {
+                            continue;
+                        }
+                        highlightFreq.merge(h.trim(), 1, Integer::sum);
                     }
-                    highlightFreq.merge(h.trim(), 1, Integer::sum);
                 }
             }
+
+            highlightFreq.entrySet().stream()
+                .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
+                .limit(35)
+                .forEach(e -> baseSuggestions.add(e.getKey()));
+
+            List<String> result = new ArrayList<>(baseSuggestions);
+            metadataCache.setCachedSuggestions(result);
+            return result;
         }
-
-        highlightFreq.entrySet().stream()
-            .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
-            .limit(35)
-            .forEach(e -> baseSuggestions.add(e.getKey()));
-
-        List<String> result = new ArrayList<>(baseSuggestions);
-        metadataCache.setCachedSuggestions(result);
-        return result;
     }
 
     @PostMapping("/cancel-job")
@@ -798,7 +982,6 @@ public class PropertyAgentController {
     }
 
     @DeleteMapping("/clear")
-    @Transactional
     public ResponseEntity<Map<String, Object>> clearAllProperties(@RequestParam(defaultValue = "false") boolean confirm) {
         if (!confirm) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -823,28 +1006,21 @@ public class PropertyAgentController {
         try {
             scraperService.beginMaintenanceClearJob();
             long countBefore = repository.count();
-            try {
-                jdbcTemplate.update("DELETE FROM property_embeddings");
-            } catch (Exception e) {
-                log.debug("Skipping property_embeddings delete: {}", e.getMessage());
+            Runnable dbDelete = () -> repository.deleteAllInBatch();
+            if (transactionTemplate != null) {
+                transactionTemplate.executeWithoutResult(status -> dbDelete.run());
+            } else {
+                dbDelete.run();
             }
-            repository.deleteAllInBatch();
+
+            // Post-commit cleanup executed strictly inside the maintenance lock so concurrent scrapes cannot race.
             metadataCache.clear();
             commuteAdvisoryService.invalidateAll();
             embeddingService.clearCriteriaBatchCache();
             if (priceHistoryService != null) {
                 priceHistoryService.clearAll();
             }
-            if (TransactionSynchronizationManager.isActualTransactionActive()) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        scraperService.clearAllDownloadedMedia();
-                    }
-                });
-            } else {
-                scraperService.clearAllDownloadedMedia();
-            }
+            scraperService.clearAllDownloadedMedia();
             scraperService.resetStateOnDatabaseClear();
 
             String msg = "Cleared " + countBefore + " properties and local downloaded images from PostgreSQL & disk (shortlist & Home Report notes preserved by listing ID).";
@@ -869,9 +1045,19 @@ public class PropertyAgentController {
         boolean isDedicatedWorkflowTab = "SHORTLISTED".equals(workflowTab) || "HIDDEN".equals(workflowTab);
         boolean showAllInDb = Boolean.TRUE.equals(request.bypassHardFilters()) || isDedicatedWorkflowTab;
 
+        List<String> filterListingIds = null;
+        if (isDedicatedWorkflowTab) {
+            filterListingIds = "SHORTLISTED".equals(workflowTab)
+                ? buyerWorkflowService.getShortlistedListingIds()
+                : buyerWorkflowService.getHiddenListingIds();
+            if (filterListingIds.isEmpty()) {
+                return List.of();
+            }
+        }
+
         long totalInDb = repository.count();
         List<IndexedPropertyEntity> candidates = queryCandidatesWithoutLlmLog(
-            showAllInDb, allowedTypesLower, request.maxPrice(), request.minBedrooms()
+            showAllInDb, allowedTypesLower, request.maxPrice(), request.minBedrooms(), filterListingIds
         );
 
         // FEAT-05: Single batch query for buyer workflow & Home Report state across all candidates (zero N+1)
@@ -910,10 +1096,10 @@ public class PropertyAgentController {
         int maxUpfrontCash = request.maxUpfrontCashGbp() != null ? request.maxUpfrontCashGbp() : 0;
 
         double[] resolvedCenterCoords = resolveCenterCoordsWithMedianFallback(request.centerLocation(), candidates, showAllInDb);
-
-        Map<String, List<PriceHistoryEvent>> priceHistoryMap = priceHistoryService != null
-            ? priceHistoryService.getHistoryForListings(candidates.stream().map(IndexedPropertyEntity::getListingId).toList())
-            : Map.of();
+        double[] prePrimaryTargetCoords = stationService.resolveCenterCoordinates(request.centerLocation());
+        double[] preSecondTargetCoords = hasSecondCommuter
+            ? stationService.resolveCenterCoordinates(request.secondCenterLocation())
+            : null;
 
         List<RankedPropertyResponse> ranked = candidates.stream()
             .filter(p -> {
@@ -933,9 +1119,10 @@ public class PropertyAgentController {
             .filter(p -> showAllInDb || !request.requireStepFreeCategoryA() || "A".equalsIgnoreCase(p.getStationAccessibilityCategory()) || stationService.hasNearbyCategoryAStation(p, 3.0))
             .map(entity -> {
                 BuyerWorkflowState wf = workflowMap.getOrDefault(entity.getListingId(), BuyerWorkflowState.empty());
-                RankedPropertyResponse base = evaluateCandidate(entity, wf, request, hasSecondCommuter, effectiveSecondModes);
-                List<PriceHistoryEvent> events = priceHistoryMap.getOrDefault(entity.getListingId(), List.of());
-                return events.isEmpty() ? base : base.withPriceHistory(events);
+                return evaluateCandidate(
+                    entity, wf, request, hasSecondCommuter, effectiveSecondModes,
+                    prePrimaryTargetCoords, preSecondTargetCoords
+                );
             })
             .filter(r -> showAllInDb || request.maxDoorToCentralCommuteMins() <= 0 || r.doorToTargetMins() <= request.maxDoorToCentralCommuteMins())
             .filter(r -> showAllInDb || r.servicesPerHourPeak() >= minFreq)
@@ -947,6 +1134,21 @@ public class PropertyAgentController {
                 .thenComparing(Comparator.comparingInt(RankedPropertyResponse::servicesPerHourPeak).reversed())
                 .thenComparingInt(RankedPropertyResponse::priceGbp))
             .collect(Collectors.toList());
+
+        if (priceHistoryService != null && !ranked.isEmpty()) {
+            Map<String, List<PriceHistoryEvent>> priceHistoryMap = priceHistoryService.getHistoryForListings(
+                ranked.stream().map(RankedPropertyResponse::listingId).toList()
+            );
+            if (!priceHistoryMap.isEmpty()) {
+                for (int i = 0; i < ranked.size(); i++) {
+                    RankedPropertyResponse r = ranked.get(i);
+                    List<PriceHistoryEvent> events = priceHistoryMap.getOrDefault(r.listingId(), List.of());
+                    if (!events.isEmpty()) {
+                        ranked.set(i, r.withPriceHistory(events));
+                    }
+                }
+            }
+        }
 
         String topSummary = ranked.stream()
             .limit(3)
@@ -1020,6 +1222,17 @@ public class PropertyAgentController {
             SearchFilterRequest request,
             boolean hasSecondCommuter,
             List<String> effectiveSecondModes) {
+        return evaluateCandidate(entity, wf, request, hasSecondCommuter, effectiveSecondModes, null, null);
+    }
+
+    private RankedPropertyResponse evaluateCandidate(
+            IndexedPropertyEntity entity,
+            BuyerWorkflowState wf,
+            SearchFilterRequest request,
+            boolean hasSecondCommuter,
+            List<String> effectiveSecondModes,
+            double[] prePrimaryTargetCoords,
+            double[] preSecondTargetCoords) {
         ExtractedPropertyMetadata strictMeta = metadataCache.computeIfAbsent(entity.getListingId(), id -> {
             ExtractedPropertyMetadata heuristic = ollamaAgent.heuristicExtract(entity.getRawDescription());
             try {
@@ -1064,10 +1277,11 @@ public class PropertyAgentController {
 
         StationProfile defaultStation = stationService.resolveStation(entity.getNearestStationName());
         StationCommuteService.TransitEvaluation transit = stationService.evaluateBestPublicTransport(
-            entity, defaultStation, request.centerLocation(), request.transportModes()
+            entity, defaultStation, request.centerLocation(), request.transportModes(), prePrimaryTargetCoords
         );
         StationCommuteService.TransitEvaluation secondTransit = hasSecondCommuter
-            ? stationService.evaluateBestPublicTransport(entity, defaultStation, request.secondCenterLocation(), effectiveSecondModes)
+            ? stationService.evaluateBestPublicTransport(
+                entity, defaultStation, request.secondCenterLocation(), effectiveSecondModes, preSecondTargetCoords)
             : null;
         StationProfile effectiveStation = transit.bestStation() != null ? transit.bestStation() : defaultStation;
         double[] resolvedCoords = stationService.resolvePropertyCoordinates(entity);
@@ -1085,7 +1299,8 @@ public class PropertyAgentController {
             boolean showAllInDb,
             List<String> allowedTypesLower,
             int maxPrice,
-            int minBedrooms) {
+            int minBedrooms,
+            List<String> filterListingIds) {
         if (jdbcClient == null) {
             return repository != null ? repository.findAll() : List.of();
         }
@@ -1105,6 +1320,11 @@ public class PropertyAgentController {
             WHERE 1 = 1
         """);
         List<Object> params = new ArrayList<>();
+        if (filterListingIds != null && !filterListingIds.isEmpty()) {
+            String placeholders = filterListingIds.stream().map(id -> "?").collect(Collectors.joining(", "));
+            sql.append(" AND listing_id IN (").append(placeholders).append(")");
+            params.addAll(filterListingIds);
+        }
         if (!showAllInDb && !allowedTypesLower.isEmpty() && allowedTypesLower.size() < 5) {
             String placeholders = allowedTypesLower.stream().map(t -> "?").collect(Collectors.joining(", "));
             sql.append(" AND LOWER(property_type) IN (").append(placeholders).append(")");
@@ -1135,10 +1355,18 @@ public class PropertyAgentController {
         if (q == null || q.isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Query parameter 'q' is required"));
         }
-        List<PropertyEmbeddingService.SemanticSearchResult> results = embeddingService.semanticSearch(q, minSimilarity, limit);
+        String cleanQuery = q.trim();
+        if (cleanQuery.length() > 500) {
+            cleanQuery = cleanQuery.substring(0, 500);
+        }
+        double safeMinSim = (Double.isNaN(minSimilarity) || Double.isInfinite(minSimilarity))
+            ? 0.50
+            : Math.max(0.0, Math.min(1.0, minSimilarity));
+        int safeLimit = Math.max(1, Math.min(100, limit));
+        List<PropertyEmbeddingService.SemanticSearchResult> results = embeddingService.semanticSearch(cleanQuery, safeMinSim, safeLimit);
         return ResponseEntity.ok(Map.of(
-                "query", q,
-                "minSimilarity", minSimilarity,
+                "query", cleanQuery,
+                "minSimilarity", safeMinSim,
                 "count", results.size(),
                 "results", results
         ));
@@ -1164,6 +1392,11 @@ public class PropertyAgentController {
             ));
         }
         try {
+            scraperService.beginMaintenanceJob(
+                "VECTOR_EMBED_BATCH",
+                "Generating pgvector embeddings...",
+                "Syncing property vector embeddings in background..."
+            );
             Thread.ofVirtual().name("bg-property-embedder").start(() -> {
                 try {
                     embeddingService.embedAllProperties(force);
