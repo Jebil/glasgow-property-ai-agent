@@ -52,13 +52,22 @@ spring:
 
 property-agent:
   ai:
-    chat-provider: ${AI_CHAT_PROVIDER:llamacpp}           # llamacpp | ollama
-    embedding-provider: ${AI_EMBEDDING_PROVIDER:llamacpp} # llamacpp | ollama
+    chat-provider: ${AI_CHAT_PROVIDER:llamacpp}           # llamacpp | openai | gemini | bedrock | ollama
+    embedding-provider: ${AI_EMBEDDING_PROVIDER:llamacpp} # llamacpp | openai | gemini | bedrock | ollama
+    embedding-query-prefix: "${AI_EMBEDDING_QUERY_PREFIX:search_query: }"
+    embedding-document-prefix: "${AI_EMBEDDING_DOCUMENT_PREFIX:search_document: }"
     llamacpp:
       chat-base-url: ${LLAMACPP_CHAT_URL:http://127.0.0.1:8081}
       embedding-base-url: ${LLAMACPP_EMBED_URL:http://127.0.0.1:8082}
       api-key: ${LLAMACPP_API_KEY:}
+      chat-api-key: ${LLAMACPP_CHAT_API_KEY:}
+      embedding-api-key: ${LLAMACPP_EMBED_API_KEY:}
       timeout-seconds: ${LLAMACPP_TIMEOUT_SECONDS:120}
+      send-chat-template-kwargs: ${LLAMACPP_SEND_CHAT_TEMPLATE_KWARGS:true}
+      embedding-dimensions: ${LLAMACPP_EMBEDDING_DIMENSIONS:0}
+      skip-model-discovery: ${LLAMACPP_SKIP_MODEL_DISCOVERY:false}
+      cf-access-client-id: ${LLAMACPP_CF_ACCESS_CLIENT_ID:}
+      cf-access-client-secret: ${LLAMACPP_CF_ACCESS_CLIENT_SECRET:}
   ollama:
     base-url: http://127.0.0.1:11434
     vision-model: gemma4:e2b

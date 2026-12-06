@@ -204,8 +204,8 @@ public class HomeReportAnalyzerService {
     public HomeReportAnalyzerService(
             ObjectMapper objectMapper,
             OllamaApiClient ollamaClient,
-            @Value("${property-agent.ollama.ranking-model:gemma4:e2b}") String rankingModel,
-            @Value("${property-agent.ollama.vision-model:gemma4:e2b}") String visionModel) {
+            @Value("${AI_RANKING_MODEL:${property-agent.ollama.ranking-model:gemma4:e2b}}") String rankingModel,
+            @Value("${AI_VISION_MODEL:${property-agent.ollama.vision-model:gemma4:e2b}}") String visionModel) {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.ollamaClient = ollamaClient;
         this.rankingModel = (rankingModel == null || rankingModel.isBlank()) ? "gemma4:e2b" : rankingModel;

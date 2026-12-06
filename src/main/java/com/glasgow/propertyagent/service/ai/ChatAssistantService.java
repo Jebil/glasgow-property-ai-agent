@@ -127,7 +127,7 @@ public class ChatAssistantService {
             @Autowired(required = false) RightmoveScraperService scraperService,
             @Autowired(required = false) BuyerWorkflowService buyerWorkflowService,
             @Autowired(required = false) StationCommuteService stationCommuteService,
-            @Value("${property-agent.ollama.chat-model:${property-agent.ollama.ranking-model:gemma4:e2b}}") String chatModel,
+            @Value("${AI_CHAT_MODEL:${property-agent.ollama.chat-model:${AI_RANKING_MODEL:${property-agent.ollama.ranking-model:gemma4:e2b}}}}") String chatModel,
             @Value("${property-agent.ollama.chat-num-ctx:8192}") int chatNumCtx) {
         this.ollama = ollama;
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();

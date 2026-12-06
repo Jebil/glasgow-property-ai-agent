@@ -83,6 +83,8 @@ public class OllamaApiClient {
     private volatile RestClient metadataRestClient;
     private volatile String chatProvider = "ollama";
     private volatile String embeddingProvider = "ollama";
+    private volatile String rawChatProvider = "ollama";
+    private volatile String rawEmbeddingProvider = "ollama";
     private volatile LlamaCppApiClient llamaCppClient;
 
     public OllamaApiClient(ObjectMapper objectMapper, String ollamaBaseUrl) {
@@ -125,6 +127,8 @@ public class OllamaApiClient {
             @Value("${property-agent.ai.chat-provider:ollama}") String chatProvider,
             @Value("${property-agent.ai.embedding-provider:ollama}") String embeddingProvider,
             LlamaCppApiClient llamaCppClient) {
+        this.rawChatProvider = chatProvider != null ? chatProvider.trim().toLowerCase(Locale.ROOT) : "ollama";
+        this.rawEmbeddingProvider = embeddingProvider != null ? embeddingProvider.trim().toLowerCase(Locale.ROOT) : "ollama";
         this.chatProvider = normalizeProvider(chatProvider);
         this.embeddingProvider = normalizeProvider(embeddingProvider);
         this.llamaCppClient = llamaCppClient;
@@ -136,10 +140,24 @@ public class OllamaApiClient {
             return "ollama";
         }
         String p = provider.trim().toLowerCase(Locale.ROOT);
-        if ("llama.cpp".equals(p) || "llama-server".equals(p) || "openai".equals(p)) {
+        if ("llama.cpp".equals(p) || "llama-server".equals(p) || "openai".equals(p)
+                || "gemini".equals(p) || "bedrock".equals(p)) {
             return "llamacpp";
         }
         return p;
+    }
+
+    private static String resolveProviderLabel(String rawProvider) {
+        if (rawProvider == null || rawProvider.isBlank()) {
+            return "Ollama";
+        }
+        return switch (rawProvider.trim().toLowerCase(Locale.ROOT)) {
+            case "gemini" -> "Gemini (OpenAI API)";
+            case "bedrock" -> "Bedrock (OpenAI API)";
+            case "openai" -> "OpenAI API";
+            case "llamacpp", "llama.cpp", "llama-server" -> "llama.cpp";
+            default -> "Ollama";
+        };
     }
 
     private boolean useLlamaCppForChat() {
@@ -154,8 +172,16 @@ public class OllamaApiClient {
         return useLlamaCppForChat();
     }
 
+    public boolean isSkipModelDiscoveryForChat() {
+        return useLlamaCppForChat() && llamaCppClient.isSkipModelDiscovery();
+    }
+
+    public boolean isSkipModelDiscoveryForEmbeddings() {
+        return useLlamaCppForEmbeddings() && llamaCppClient.isSkipModelDiscovery();
+    }
+
     public String getActiveChatProviderLabel() {
-        return useLlamaCppForChat() ? "llama.cpp" : "Ollama";
+        return useLlamaCppForChat() ? resolveProviderLabel(rawChatProvider) : "Ollama";
     }
 
     public String getBaseUrl() {
@@ -338,6 +364,9 @@ public class OllamaApiClient {
 
     public boolean isModelInstalled(String modelPrefix) {
         if (modelPrefix == null || modelPrefix.isBlank()) return false;
+        if ((useLlamaCppForChat() || useLlamaCppForEmbeddings()) && llamaCppClient.isSkipModelDiscovery()) {
+            return true;
+        }
         List<String> models = fetchInstalledModels();
         if (matchesModelPrefix(models, modelPrefix)) {
             return true;
@@ -352,13 +381,18 @@ public class OllamaApiClient {
         if (models == null || models.isEmpty() || modelPrefix == null || modelPrefix.isBlank()) {
             return false;
         }
-        String lower = modelPrefix.trim().toLowerCase(Locale.ROOT);
+        String lower = LlamaCppApiClient.normalizeModelId(modelPrefix).toLowerCase(Locale.ROOT);
+        if (lower.isEmpty()) {
+            return false;
+        }
         if (lower.contains(":")) {
-            return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).equals(lower)
-                || m.toLowerCase(Locale.ROOT).startsWith(lower + "-"));
+            return models.stream().anyMatch(m -> {
+                String ml = LlamaCppApiClient.normalizeModelId(m).toLowerCase(Locale.ROOT);
+                return ml.equals(lower) || ml.startsWith(lower + "-");
+            });
         }
         return models.stream().anyMatch(m -> {
-            String ml = m.toLowerCase(Locale.ROOT);
+            String ml = LlamaCppApiClient.normalizeModelId(m).toLowerCase(Locale.ROOT);
             return ml.equals(lower) || ml.startsWith(lower + ":");
         });
     }

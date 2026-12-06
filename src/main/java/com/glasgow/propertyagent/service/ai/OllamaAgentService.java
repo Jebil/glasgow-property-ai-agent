@@ -62,8 +62,8 @@ public class OllamaAgentService {
 
     @Autowired(required = false)
     public void setWarmupModels(
-            @Value("${property-agent.ollama.embedding-model:nomic-embed-text}") String embeddingModel,
-            @Value("${property-agent.ollama.chat-model:}") String chatModel) {
+            @Value("${AI_EMBEDDING_MODEL:${property-agent.ollama.embedding-model:nomic-embed-text}}") String embeddingModel,
+            @Value("${AI_CHAT_MODEL:${property-agent.ollama.chat-model:}}") String chatModel) {
         if (embeddingModel != null && !embeddingModel.isBlank()) {
             this.embeddingModel = embeddingModel.trim();
         }
@@ -162,8 +162,8 @@ public class OllamaAgentService {
             OllamaApiClient ollamaClient,
             HeuristicMetadataExtractor heuristicExtractor,
             PropertyScoringEngine scoringEngine,
-            @Value("${property-agent.ollama.vision-model:gemma4:e2b}") String visionModel,
-            @Value("${property-agent.ollama.ranking-model:gemma4:e2b}") String rankingModel,
+            @Value("${AI_VISION_MODEL:${property-agent.ollama.vision-model:gemma4:e2b}}") String visionModel,
+            @Value("${AI_RANKING_MODEL:${property-agent.ollama.ranking-model:gemma4:e2b}}") String rankingModel,
             @Value("${property-agent.ollama.floorplan-max-dimension:1280}") int floorplanMaxDimension,
             @Value("${property-agent.ollama.photo-max-dimension:768}") int photoMaxDimension,
             @Value("${property-agent.ollama.photo-batch-size:4}") int photoBatchSize) {
@@ -182,6 +182,11 @@ public class OllamaAgentService {
     public void warmupModelOnStartup() {
         Thread.ofVirtual().name("ollama-model-warmup").start(() -> {
             try {
+                if (ollamaClient.isSkipModelDiscoveryForChat()) {
+                    log.info("P7: Skipping startup model warmup because model discovery is disabled for {}.",
+                        ollamaClient.getActiveChatProviderLabel());
+                    return;
+                }
                 LlmStatusReport status = getLlmStatus(false);
                 if (status.ollamaOnline() && !status.installedModels().isEmpty()) {
                     String model = status.visionModelAvailable()
@@ -236,6 +241,20 @@ public class OllamaAgentService {
     }
 
     public LlmStatusReport getLlmStatus(boolean autoStartIfOffline) {
+        if (ollamaClient.isSkipModelDiscoveryForChat()) {
+            java.util.LinkedHashSet<String> configured = new java.util.LinkedHashSet<>();
+            if (visionModel != null && !visionModel.isBlank()) configured.add(visionModel);
+            if (rankingModel != null && !rankingModel.isBlank()) configured.add(rankingModel);
+            return new LlmStatusReport(
+                true,
+                true,
+                visionModel,
+                rankingModel,
+                List.copyOf(configured),
+                ollamaClient.getActiveChatProviderLabel() + " Online (" + visionModel + ")",
+                "Ready — Configured OpenAI-compatible model active (model discovery skipped)."
+            );
+        }
         List<String> models = ollamaClient.fetchInstalledModels();
         if (models == null && autoStartIfOffline) {
             ollamaClient.tryAutoStartLocalOllama();

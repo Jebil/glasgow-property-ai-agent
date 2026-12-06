@@ -40,6 +40,8 @@ public class PropertyEmbeddingService {
     private final IndexedPropertyRepository propertyRepository;
     private final OllamaApiClient ollamaClient;
     private final String embeddingModel;
+    private final String embeddingQueryPrefix;
+    private final String embeddingDocumentPrefix;
     private volatile TransactionTemplate transactionTemplate;
     private volatile TransactionTemplate readOnlyTransactionTemplate;
     private final ConcurrentHashMap<String, Object> embedLocks = new ConcurrentHashMap<>();
@@ -108,16 +110,28 @@ public class PropertyEmbeddingService {
         this(jdbcTemplate, propertyRepository, new OllamaApiClient(objectMapper, ollamaBaseUrl), embeddingModel);
     }
 
+    public PropertyEmbeddingService(
+            JdbcTemplate jdbcTemplate,
+            IndexedPropertyRepository propertyRepository,
+            OllamaApiClient ollamaClient,
+            String embeddingModel) {
+        this(jdbcTemplate, propertyRepository, ollamaClient, embeddingModel, "search_query: ", "search_document: ");
+    }
+
     @Autowired
     public PropertyEmbeddingService(
             JdbcTemplate jdbcTemplate,
             IndexedPropertyRepository propertyRepository,
             OllamaApiClient ollamaClient,
-            @Value("${property-agent.ollama.embedding-model:nomic-embed-text}") String embeddingModel) {
+            @Value("${AI_EMBEDDING_MODEL:${property-agent.ollama.embedding-model:nomic-embed-text}}") String embeddingModel,
+            @Value("${property-agent.ai.embedding-query-prefix:search_query: }") String embeddingQueryPrefix,
+            @Value("${property-agent.ai.embedding-document-prefix:search_document: }") String embeddingDocumentPrefix) {
         this.jdbcTemplate = jdbcTemplate;
         this.propertyRepository = propertyRepository;
         this.ollamaClient = ollamaClient;
         this.embeddingModel = embeddingModel;
+        this.embeddingQueryPrefix = embeddingQueryPrefix != null ? embeddingQueryPrefix : "";
+        this.embeddingDocumentPrefix = embeddingDocumentPrefix != null ? embeddingDocumentPrefix : "";
     }
 
     @Autowired(required = false)
@@ -141,10 +155,24 @@ public class PropertyEmbeddingService {
         return ollamaClient.isModelInstalled(embeddingModel);
     }
 
+    static String applyEmbeddingPrefix(String text, String prefix) {
+        if (text == null) {
+            return "";
+        }
+        String trimmedText = text.trim();
+        if (prefix == null || prefix.isBlank()) {
+            return trimmedText;
+        }
+        String trimmedPrefix = prefix.trim();
+        if (trimmedText.startsWith(trimmedPrefix)) {
+            return trimmedText;
+        }
+        return (prefix.endsWith(" ") ? prefix : prefix + " ") + trimmedText;
+    }
+
     public float[] generateQueryEmbedding(String query) {
         if (query == null || query.isBlank()) return null;
-        String prefixed = query.startsWith("search_query:") ? query : "search_query: " + query.trim();
-        return generateEmbedding(prefixed);
+        return generateEmbedding(applyEmbeddingPrefix(query, embeddingQueryPrefix));
     }
 
     /**
@@ -275,7 +303,7 @@ public class PropertyEmbeddingService {
 
             float[] newVec = null;
             if (isModelOnline()) {
-                String docText = updatedText.startsWith("search_document:") ? updatedText : "search_document: " + updatedText;
+                String docText = applyEmbeddingPrefix(updatedText, embeddingDocumentPrefix);
                 newVec = generateEmbedding(docText);
             }
             if (newVec != null && newVec.length == EXPECTED_EMBEDDING_DIMS) {
@@ -377,7 +405,7 @@ public class PropertyEmbeddingService {
         }
 
         List<String> chunkTexts = chunks.stream()
-                .map(c -> c.chunkText().startsWith("search_document:") ? c.chunkText() : "search_document: " + c.chunkText())
+                .map(c -> applyEmbeddingPrefix(c.chunkText(), embeddingDocumentPrefix))
                 .toList();
         List<float[]> embeddings = generateBatchEmbeddings(chunkTexts);
 

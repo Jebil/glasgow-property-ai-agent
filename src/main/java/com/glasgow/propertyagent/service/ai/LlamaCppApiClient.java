@@ -70,8 +70,16 @@ public class LlamaCppApiClient {
     private final ObjectMapper objectMapper;
     private final String chatBaseUrl;
     private final String embeddingBaseUrl;
-    private final String apiKey;
+    private final String chatApiBaseUrl;
+    private final String embeddingApiBaseUrl;
+    private final String effectiveChatApiKey;
+    private final String effectiveEmbeddingApiKey;
     private final int timeoutSeconds;
+    private final boolean sendChatTemplateKwargs;
+    private final int embeddingDimensions;
+    private final boolean skipModelDiscovery;
+    private final String cfAccessClientId;
+    private final String cfAccessClientSecret;
 
     private final AtomicReference<CachedModels> chatModelsCache = new AtomicReference<>();
     private final AtomicReference<CachedModels> embedModelsCache = new AtomicReference<>();
@@ -92,23 +100,75 @@ public class LlamaCppApiClient {
         this(objectMapper, chatBaseUrl, embeddingBaseUrl, "", 120);
     }
 
+    public LlamaCppApiClient(
+            ObjectMapper objectMapper,
+            String chatBaseUrl,
+            String embeddingBaseUrl,
+            String apiKey,
+            int timeoutSeconds) {
+        this(objectMapper, chatBaseUrl, embeddingBaseUrl, apiKey, "", "", timeoutSeconds, true, 0, false, "", "");
+    }
+
     @Autowired
     public LlamaCppApiClient(
             ObjectMapper objectMapper,
             @Value("${property-agent.ai.llamacpp.chat-base-url:http://127.0.0.1:8081}") String chatBaseUrl,
             @Value("${property-agent.ai.llamacpp.embedding-base-url:http://127.0.0.1:8082}") String embeddingBaseUrl,
             @Value("${property-agent.ai.llamacpp.api-key:}") String apiKey,
-            @Value("${property-agent.ai.llamacpp.timeout-seconds:120}") int timeoutSeconds) {
+            @Value("${property-agent.ai.llamacpp.chat-api-key:}") String chatApiKey,
+            @Value("${property-agent.ai.llamacpp.embedding-api-key:}") String embeddingApiKey,
+            @Value("${property-agent.ai.llamacpp.timeout-seconds:120}") int timeoutSeconds,
+            @Value("${property-agent.ai.llamacpp.send-chat-template-kwargs:true}") boolean sendChatTemplateKwargs,
+            @Value("${property-agent.ai.llamacpp.embedding-dimensions:0}") int embeddingDimensions,
+            @Value("${property-agent.ai.llamacpp.skip-model-discovery:false}") boolean skipModelDiscovery,
+            @Value("${property-agent.ai.llamacpp.cf-access-client-id:}") String cfAccessClientId,
+            @Value("${property-agent.ai.llamacpp.cf-access-client-secret:}") String cfAccessClientSecret) {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.chatBaseUrl = normalizeBaseUrl(chatBaseUrl, "http://127.0.0.1:8081");
         this.embeddingBaseUrl = normalizeBaseUrl(embeddingBaseUrl, this.chatBaseUrl);
-        this.apiKey = apiKey != null ? apiKey.trim() : "";
+        this.chatApiBaseUrl = normalizeApiBaseUrl(this.chatBaseUrl);
+        this.embeddingApiBaseUrl = normalizeApiBaseUrl(this.embeddingBaseUrl);
+        String sharedKey = apiKey != null ? apiKey.trim() : "";
+        this.effectiveChatApiKey = (chatApiKey != null && !chatApiKey.isBlank()) ? chatApiKey.trim() : sharedKey;
+        this.effectiveEmbeddingApiKey = (embeddingApiKey != null && !embeddingApiKey.isBlank()) ? embeddingApiKey.trim() : sharedKey;
         this.timeoutSeconds = Math.max(30, timeoutSeconds);
+        this.sendChatTemplateKwargs = sendChatTemplateKwargs;
+        this.embeddingDimensions = Math.max(0, embeddingDimensions);
+        this.skipModelDiscovery = skipModelDiscovery;
+        this.cfAccessClientId = cfAccessClientId != null ? cfAccessClientId.trim() : "";
+        this.cfAccessClientSecret = cfAccessClientSecret != null ? cfAccessClientSecret.trim() : "";
     }
 
     private static String normalizeBaseUrl(String raw, String fallback) {
         String candidate = (raw == null || raw.isBlank()) ? fallback : raw;
         return candidate.trim().replaceAll("/+$", "");
+    }
+
+    static String normalizeApiBaseUrl(String baseUrl) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return "";
+        }
+        String trimmed = baseUrl.trim().replaceAll("/+$", "");
+        try {
+            String path = URI.create(trimmed).getPath();
+            if (path == null || path.isBlank() || "/".equals(path)) {
+                return trimmed + "/v1";
+            }
+            return trimmed;
+        } catch (IllegalArgumentException e) {
+            return trimmed.endsWith("/v1") ? trimmed : trimmed + "/v1";
+        }
+    }
+
+    static String normalizeModelId(String id) {
+        if (id == null) {
+            return "";
+        }
+        String trimmed = id.trim();
+        if (trimmed.length() > 7 && trimmed.regionMatches(true, 0, "models/", 0, 7)) {
+            return trimmed.substring(7).trim();
+        }
+        return trimmed;
     }
 
     public String getChatBaseUrl() {
@@ -119,8 +179,32 @@ public class LlamaCppApiClient {
         return embeddingBaseUrl;
     }
 
+    public String getChatApiBaseUrl() {
+        return chatApiBaseUrl;
+    }
+
+    public String getEmbeddingApiBaseUrl() {
+        return embeddingApiBaseUrl;
+    }
+
     public int getTimeoutSeconds() {
         return timeoutSeconds;
+    }
+
+    public boolean isSendChatTemplateKwargs() {
+        return sendChatTemplateKwargs;
+    }
+
+    public int getEmbeddingDimensions() {
+        return embeddingDimensions;
+    }
+
+    public boolean isSkipModelDiscovery() {
+        return skipModelDiscovery;
+    }
+
+    private boolean hasCfAccessServiceToken() {
+        return !cfAccessClientId.isEmpty() && !cfAccessClientSecret.isEmpty();
     }
 
     private void ensureClientsInitialized() {
@@ -142,27 +226,31 @@ public class LlamaCppApiClient {
                 shortFactory.setReadTimeout(Duration.ofSeconds(5));
 
                 if (this.chatRestClient == null) {
-                    this.chatRestClient = buildRestClient(chatBaseUrl, longFactory);
+                    this.chatRestClient = buildRestClient(chatApiBaseUrl, effectiveChatApiKey, longFactory);
                 }
                 if (this.embedRestClient == null) {
-                    this.embedRestClient = buildRestClient(embeddingBaseUrl, longFactory);
+                    this.embedRestClient = buildRestClient(embeddingApiBaseUrl, effectiveEmbeddingApiKey, longFactory);
                 }
                 if (this.chatMetadataRestClient == null) {
-                    this.chatMetadataRestClient = buildRestClient(chatBaseUrl, shortFactory);
+                    this.chatMetadataRestClient = buildRestClient(chatApiBaseUrl, effectiveChatApiKey, shortFactory);
                 }
                 if (this.embedMetadataRestClient == null) {
-                    this.embedMetadataRestClient = buildRestClient(embeddingBaseUrl, shortFactory);
+                    this.embedMetadataRestClient = buildRestClient(embeddingApiBaseUrl, effectiveEmbeddingApiKey, shortFactory);
                 }
             }
         }
     }
 
-    private RestClient buildRestClient(String baseUrl, JdkClientHttpRequestFactory factory) {
+    private RestClient buildRestClient(String apiBaseUrl, String resolvedApiKey, JdkClientHttpRequestFactory factory) {
         RestClient.Builder builder = RestClient.builder()
-            .baseUrl(baseUrl)
+            .baseUrl(apiBaseUrl)
             .requestFactory(factory);
-        if (!apiKey.isEmpty()) {
-            builder.defaultHeader("Authorization", "Bearer " + apiKey);
+        if (resolvedApiKey != null && !resolvedApiKey.isEmpty()) {
+            builder.defaultHeader("Authorization", "Bearer " + resolvedApiKey);
+        }
+        if (hasCfAccessServiceToken()) {
+            builder.defaultHeader("CF-Access-Client-Id", cfAccessClientId);
+            builder.defaultHeader("CF-Access-Client-Secret", cfAccessClientSecret);
         }
         return builder.build();
     }
@@ -226,7 +314,7 @@ public class LlamaCppApiClient {
         }
         try {
             String raw = client.get()
-                .uri("/v1/models")
+                .uri("/models")
                 .retrieve()
                 .body(String.class);
             if (raw == null || raw.isBlank()) {
@@ -238,7 +326,7 @@ public class LlamaCppApiClient {
             JsonNode data = root.path("data");
             if (data.isArray()) {
                 for (JsonNode m : data) {
-                    String id = m.path("id").asString("");
+                    String id = normalizeModelId(m.path("id").asString(""));
                     if (!id.isBlank()) {
                         names.add(id);
                     }
@@ -248,7 +336,7 @@ public class LlamaCppApiClient {
                 JsonNode modelsArr = root.path("models");
                 if (modelsArr.isArray()) {
                     for (JsonNode m : modelsArr) {
-                        String id = m.path("model").asString(m.path("name").asString(""));
+                        String id = normalizeModelId(m.path("model").asString(m.path("name").asString("")));
                         if (!id.isBlank()) {
                             names.add(id);
                         }
@@ -276,17 +364,17 @@ public class LlamaCppApiClient {
     public JsonNode postChatJson(Map<String, Object> ollamaRequest) {
         Map<String, Object> openAiBody = buildOpenAiChatRequest(ollamaRequest, false);
         String raw = withTransientRetry(() -> getChatRestClient().post()
-            .uri("/v1/chat/completions")
+            .uri("/chat/completions")
             .contentType(MediaType.APPLICATION_JSON)
             .body(openAiBody)
             .retrieve()
             .body(String.class));
         if (raw == null || raw.isBlank()) {
-            throw new IllegalStateException("llama.cpp /v1/chat/completions returned an empty response body.");
+            throw new IllegalStateException("OpenAI-compatible /chat/completions returned an empty response body.");
         }
         JsonNode openAiRoot = objectMapper.readTree(raw);
         if (openAiRoot.has("error") && !openAiRoot.path("error").isNull()) {
-            throw new IllegalStateException("llama.cpp chat error: " + extractErrorMessage(openAiRoot.path("error")));
+            throw new IllegalStateException("OpenAI-compatible chat error: " + extractErrorMessage(openAiRoot.path("error")));
         }
         return normalizeOpenAiChatResponse(openAiRoot);
     }
@@ -299,13 +387,17 @@ public class LlamaCppApiClient {
         Map<String, Object> openAiBody = buildOpenAiChatRequest(ollamaRequest, true);
         try {
             String jsonBody = objectMapper.writeValueAsString(openAiBody);
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(chatBaseUrl + "/v1/chat/completions"))
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(chatApiBaseUrl + "/chat/completions"))
                 .header("Content-Type", "application/json")
                 .header("Accept", "text/event-stream")
                 .timeout(Duration.ofSeconds(timeoutSeconds))
                 .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
-            if (!apiKey.isEmpty()) {
-                reqBuilder.header("Authorization", "Bearer " + apiKey);
+            if (!effectiveChatApiKey.isEmpty()) {
+                reqBuilder.header("Authorization", "Bearer " + effectiveChatApiKey);
+            }
+            if (hasCfAccessServiceToken()) {
+                reqBuilder.header("CF-Access-Client-Id", cfAccessClientId);
+                reqBuilder.header("CF-Access-Client-Secret", cfAccessClientSecret);
             }
             CompletableFuture<HttpResponse<InputStream>> future =
                 httpClient.sendAsync(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -500,9 +592,12 @@ public class LlamaCppApiClient {
                 req.put("model", embeddingModel);
             }
             req.put("input", sanitizedInputs);
+            if (embeddingDimensions > 0) {
+                req.put("dimensions", embeddingDimensions);
+            }
 
             String responseBody = withTransientRetry(() -> getEmbedRestClient().post()
-                .uri("/v1/embeddings")
+                .uri("/embeddings")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(req)
                 .retrieve()
@@ -603,7 +698,7 @@ public class LlamaCppApiClient {
         }
 
         Object rawThink = src.get("think");
-        if (Boolean.FALSE.equals(rawThink)) {
+        if (sendChatTemplateKwargs && Boolean.FALSE.equals(rawThink)) {
             out.put("chat_template_kwargs", Map.of("enable_thinking", false));
         }
 
