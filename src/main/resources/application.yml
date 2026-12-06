@@ -1,6 +1,7 @@
 server:
   port: 8080
   address: ${SERVER_ADDRESS:0.0.0.0}
+  forward-headers-strategy: native
   compression:
     enabled: true
     mime-types: application/json,text/html,text/xml,text/plain,application/javascript,text/css
@@ -99,3 +100,14 @@ property-agent:
   network:
     allow-lan-access: ${ALLOW_LAN_ACCESS:true}
     allowed-hosts: ${ALLOWED_HOSTS:}
+  security:
+    cloudflare-access:
+      enabled: ${CF_ACCESS_ENABLED:false}
+      allow-local-bypass: ${CF_ACCESS_ALLOW_LOCAL_BYPASS:true}
+      team-domain: ${CF_ACCESS_TEAM_DOMAIN:}
+      audience: ${CF_ACCESS_AUD:}
+      admin-emails: ${ADMIN_EMAILS:}
+    local-auth:
+      enabled: ${LOCAL_AUTH_ENABLED:true}
+      username: ${LOCAL_ADMIN_USERNAME:admin}
+      password: ${LOCAL_ADMIN_PASSWORD:N011KNWS}

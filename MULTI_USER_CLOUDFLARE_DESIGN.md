@@ -515,6 +515,7 @@ Replace the current binary *Fetch / Disabled* button with a 4-state control driv
 - **Verify:** Unit tests confirming multiple users' schedules (e.g., Glasgow 15 mi `£350k Detached` + Bearsden 5 mi `£500k Detached+Bungalow`) consolidate into the widest superset (`max_price=500000`, `min_bedrooms=min`, union property types, subsumed circles merged).
 
 ### Cloudflare Dashboard Checklist
+*(See [CLOUDFLARE_SETUP_GUIDE.md](CLOUDFLARE_SETUP_GUIDE.md) for full step-by-step instructions, PowerShell env setup, verification steps, and troubleshooting.)*
 1. Create Tunnel in Cloudflare Zero Trust (`Networks -> Tunnels`) and run `cloudflared` pointing `homes.yourdomain.com -> http://127.0.0.1:8080`.
 2. Create Zero Trust Access Application (`Access -> Applications -> Self-hosted`) for `homes.yourdomain.com` with an Email OTP / Google / GitHub Allow policy listing authorized emails.
 3. Copy the **Team Domain** and **Application Audience (`AUD`) Tag** into `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD`; set `CF_ACCESS_ENABLED=true`, `ADMIN_EMAILS`, `ALLOWED_HOSTS=homes.yourdomain.com`, `SERVER_ADDRESS=127.0.0.1`, `ALLOW_LAN_ACCESS=false`.

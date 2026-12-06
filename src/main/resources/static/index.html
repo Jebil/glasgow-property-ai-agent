@@ -38,6 +38,40 @@
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen" x-data="propertyAgentApp()" x-init="initApp()" @keydown.escape.window="handleEscapeKey()" @keydown.arrow-left.window="handleModalKeydown($event)" @keydown.arrow-right.window="handleModalKeydown($event)">
 
+    <!-- Local Admin Login Overlay (shown when Cloudflare Access is disabled and local-auth is enabled) -->
+    <div x-cloak x-show="authRequired" x-transition
+         role="dialog" aria-modal="true" aria-label="Sign in to Glasgow Property AI Agent"
+         class="fixed inset-0 z-[70] bg-slate-900/75 flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 p-6 space-y-4">
+            <div class="space-y-1">
+                <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+                    <span>🔐</span> Sign in to Glasgow Property AI Agent
+                </h2>
+                <p class="text-xs text-slate-500">
+                    Local authentication is active. Enter your administrator credentials to unlock the workspace.
+                </p>
+            </div>
+            <form @submit.prevent="submitLocalLogin()" class="space-y-3">
+                <div>
+                    <label class="block text-xs font-semibold uppercase text-slate-500 mb-1">Username</label>
+                    <input type="text" x-model="loginUsername" autocomplete="username" required
+                           class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white text-slate-900 focus:outline-none focus:border-indigo-500">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase text-slate-500 mb-1">Password</label>
+                    <input type="password" x-model="loginPassword" autocomplete="current-password" required
+                           class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white text-slate-900 focus:outline-none focus:border-indigo-500">
+                </div>
+                <p x-show="loginError" class="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"
+                   x-text="loginError"></p>
+                <button type="submit" :disabled="loggingIn || !loginUsername || !loginPassword"
+                        class="w-full py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-bold transition">
+                    <span x-text="loggingIn ? 'Signing in...' : 'Sign In'"></span>
+                </button>
+            </form>
+        </div>
+    </div>
+
     <!-- Header -->
     <header class="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30">
         <div class="max-w-7xl mx-auto px-3 py-3 sm:px-6 sm:py-4">
@@ -59,6 +93,19 @@
                     </div>
                     <span class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-medium"
                           x-text="results.length + ' Shown (' + totalIndexedCount + ' in DB)'"></span>
+                    <span class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium flex items-center gap-1.5"
+                          :title="currentUser.email || currentUser.authMode">
+                        <span>👤</span>
+                        <span x-text="currentUser.displayName || 'Local Admin'"></span>
+                        <span x-show="isAdmin()"
+                              class="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold">ADMIN</span>
+                        <button x-show="currentUser.authMode === 'LOCAL_LOGIN'"
+                                type="button"
+                                @click="logoutLocal()"
+                                class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold transition">
+                            Sign Out
+                        </button>
+                    </span>
                     <button type="button" @click="toggleDarkMode()"
                             :title="darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'"
                             aria-label="Toggle dark mode"
@@ -66,14 +113,14 @@
                         <span x-text="darkMode ? '☀️' : '🌙'"></span>
                         <span class="hidden sm:inline" x-text="darkMode ? 'Light' : 'Dark'"></span>
                     </button>
-                    <button type="button" @click="mobileToolsOpen = !mobileToolsOpen"
+                    <button x-show="isAdmin()" type="button" @click="mobileToolsOpen = !mobileToolsOpen"
                             :aria-expanded="mobileToolsOpen"
                             class="px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold flex items-center gap-1 transition">
                         <span x-text="mobileToolsOpen ? '⚙️ Tools ▴' : '⚙️ Tools ▾'"></span>
                     </button>
                 </div>
             </div>
-            <div x-cloak x-show="mobileToolsOpen" x-transition
+            <div x-cloak x-show="isAdmin() && mobileToolsOpen" x-transition
                  class="flex flex-wrap items-center gap-2 text-xs mt-2 pt-2 border-t border-slate-800">
                 <button @click="reanalyzeLlm(false)" :disabled="scrapeJob.running"
                         class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold transition flex items-center gap-1.5"
@@ -141,9 +188,9 @@
 
                     <div class="flex items-center gap-2">
                         <span x-show="scrapeJob.running" class="text-[11px] text-amber-200/90 font-medium">
-                            🔒 Survives refresh • Parallel fetches &amp; queueing disabled
+                            🔒 Serial worker • Queue new widened scrapes below
                         </span>
-                        <button x-show="scrapeJob.running"
+                        <button x-show="scrapeJob.running && canStopActiveBannerJob()"
                                 :disabled="cancellingJob"
                                 @click="cancelScrapeJob()"
                                 class="px-2.5 py-0.5 rounded bg-rose-800 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-rose-100 font-semibold text-[11px] transition shadow-sm flex items-center gap-1"
@@ -184,8 +231,34 @@
             </div>
         </div>
 
+        <!-- Anonymized Multi-User Outer Scrape Queue Strip -->
+        <div x-cloak x-show="scrapeJobs.queuedCount > 0 || scrapeJobs.myJob"
+             x-transition
+             class="border-t border-slate-800 bg-slate-950 text-slate-200 px-3 sm:px-6 py-2 text-xs">
+            <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div class="flex flex-wrap items-center gap-2 font-mono">
+                    <template x-if="scrapeJobs.activeJob">
+                        <span class="px-2 py-0.5 rounded bg-indigo-900/60 border border-indigo-400/40 text-indigo-200"
+                              x-text="'Running: ' + scrapeJobs.activeJob.centerLocation + ' (' + scrapeJobs.activeJob.radiusMiles + ' mi, ' + scrapeJobs.activeJob.ownerLabel + ')'"></span>
+                    </template>
+                    <template x-for="qj in scrapeJobs.queuedJobs" :key="qj.jobId">
+                        <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200">
+                            <span x-text="'#' + qj.queuePosition + ' ' + qj.centerLocation + ' (' + qj.radiusMiles + ' mi, ' + qj.ownerLabel + ')'"></span>
+                            <button x-show="qj.isMine || isAdmin()"
+                                    type="button"
+                                    :disabled="cancellingQueueJob"
+                                    @click="cancelMyQueuedJob(qj.jobId)"
+                                    class="text-rose-300 hover:text-white font-semibold disabled:opacity-50">
+                                [Cancel]
+                            </button>
+                        </span>
+                    </template>
+                </div>
+            </div>
+        </div>
+
         <!-- Pending / Failed Scrape Queue Strip (Resumable across restarts) -->
-        <div x-cloak x-show="!scrapeJob.running && (queueStats.queued > 0 || queueStats.failed > 0)"
+        <div x-cloak x-show="isAdmin() && !scrapeJob.running && (queueStats.queued > 0 || queueStats.failed > 0)"
              x-transition
              class="border-t border-slate-800 bg-slate-950 text-slate-200 px-3 sm:px-6 py-2 text-xs">
             <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
@@ -253,7 +326,7 @@
                 <div class="flex items-center justify-between gap-2 border-b pb-2">
                     <h2 class="text-base font-bold text-slate-900">1. Search Scope &amp; Scottish Budget</h2>
                     <div class="flex items-center gap-1.5">
-                        <span x-show="scrapeJob.running"
+                        <span x-show="isMyJobRunning()"
                               class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold">
                             🔒 Scope Locked
                         </span>
@@ -274,9 +347,9 @@
                     <label class="block text-xs font-semibold uppercase text-slate-500">Partner A Target Station, Subway or Workplace</label>
                     <input type="text" list="centerLocationsList"
                            x-model="filters.centerLocation"
-                           :disabled="scrapeJob.running"
-                           @change="if (!scrapeJob.running) triggerRanker(50)"
-                           @keydown.enter="if (!scrapeJob.running) runRanker()"
+                           :disabled="isMyJobRunning()"
+                           @change="if (!isMyJobRunning()) triggerRanker(50)"
+                           @keydown.enter="if (!isMyJobRunning()) runRanker()"
                            placeholder="e.g. Glasgow Central, Queen Street, Hillhead Subway, QEUH, Uddingston..."
                            class="w-full px-3 py-2 bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg text-sm font-medium text-slate-800">
                     <datalist id="centerLocationsList">
@@ -307,12 +380,58 @@
                     <div class="flex flex-wrap gap-1 pt-0.5">
                         <template x-for="hub in ['Glasgow Central', 'Glasgow Queen Street', 'Hillhead Subway', 'QEUH', 'Uddingston', 'East Kilbride', 'Motherwell', 'Bearsden']" :key="hub">
                             <button type="button"
-                                    :disabled="scrapeJob.running"
-                                    @click="if (!scrapeJob.running) { filters.centerLocation = hub; filters.bypassHardFilters = false; runRanker(); }"
+                                    :disabled="isMyJobRunning()"
+                                    @click="if (!isMyJobRunning()) { filters.centerLocation = hub; filters.bypassHardFilters = false; runRanker(); }"
                                     class="px-2 py-0.5 rounded text-[10px] font-semibold border transition disabled:opacity-50 disabled:cursor-not-allowed"
                                     :class="(filters.centerLocation || '').toLowerCase() === hub.toLowerCase() ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200'"
                                     x-text="hub"></button>
                         </template>
+                    </div>
+                    <!-- Milestone 2: Per-User Saved Target Stations -->
+                    <div class="pt-2 border-t border-slate-200 space-y-1.5">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-[11px] font-bold text-slate-700">⭐ My Saved Stations</span>
+                            <button type="button"
+                                    @click="openSaveStationForm()"
+                                    class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[10px] font-semibold transition"
+                                    x-text="showSaveStationForm ? 'Cancel' : '💾 Save Current'"></button>
+                        </div>
+                        <div x-show="showSaveStationForm" x-cloak class="bg-slate-50 p-2.5 rounded-lg border border-slate-200 space-y-2 text-xs">
+                            <input type="text" x-model="newStationLabel" maxlength="64"
+                                   placeholder="Label (e.g. Work, Partner Office)"
+                                   class="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-indigo-500">
+                            <div class="flex items-center justify-between gap-2">
+                                <label class="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                                    <input type="checkbox" x-model="newStationIsDefault" class="rounded text-indigo-600">
+                                    <span>Set as my default</span>
+                                </label>
+                                <button type="button" @click="saveCurrentStation()" :disabled="savingStation || !(filters.centerLocation || '').trim()"
+                                        class="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[11px] font-semibold transition">
+                                    Save Station
+                                </button>
+                            </div>
+                        </div>
+                        <div x-show="savedStations.length > 0" class="flex flex-wrap gap-1.5">
+                            <template x-for="st in savedStations" :key="st.id">
+                                <div class="inline-flex items-center rounded-md border overflow-hidden text-[10px] font-semibold"
+                                     :class="isActiveSavedStation(st) ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-300'">
+                                    <button type="button"
+                                            :disabled="scrapeJob.running"
+                                            @click="applySavedStation(st)"
+                                            class="px-2 py-0.5 flex items-center gap-1 disabled:opacity-50"
+                                            :title="st.stationName + ' (<= ' + st.maxCommuteMins + 'm via ' + (st.transportModes || []).join(', ') + ')'"
+                                            x-text="(st.isDefault ? '⭐ ' : '🚆 ') + st.label + ' (' + st.maxCommuteMins + 'm)'"></button>
+                                    <button x-show="!st.isDefault" type="button"
+                                            @click="setDefaultSavedStation(st)"
+                                            title="Set as default station"
+                                            class="px-1 py-0.5 opacity-80 hover:opacity-100">☆</button>
+                                    <button type="button"
+                                            @click="deleteSavedStation(st)"
+                                            title="Delete saved station"
+                                            class="px-1.5 py-0.5 opacity-80 hover:opacity-100">✕</button>
+                                </div>
+                            </template>
+                        </div>
                     </div>
                 </div>
 
@@ -323,18 +442,20 @@
                     </div>
                     <input type="range" min="1" max="30" step="0.5"
                            x-model.number="filters.radiusMiles"
-                           :disabled="scrapeJob.running"
-                           @input="if (!scrapeJob.running) triggerRanker(250)"
-                           @change="if (!scrapeJob.running) triggerRanker(50)"
+                           :disabled="isMyJobRunning()"
+                           @input="if (!isMyJobRunning()) triggerRanker(250)"
+                           @change="if (!isMyJobRunning()) triggerRanker(50)"
                            class="w-full mt-1.5 accent-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed">
                     <div class="flex justify-between text-[11px] text-slate-400">
                         <span>1 mi</span><span>10 mi</span><span>15 mi</span><span>20 mi</span><span>30 mi</span>
                     </div>
-                    <p x-show="scrapeJob.running"
+                    <p x-show="isMyJobRunning()"
                        class="mt-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 font-medium leading-snug">
-                        🔒 Center &amp; radius changes are locked while the background fetch for
-                        <span class="font-bold" x-text="(scrapeJob.targetCenter || filters.centerLocation) + ' (' + (scrapeJob.targetRadiusMiles || filters.radiusMiles) + ' mi)'"></span>
-                        is running.
+                        🔒 Center &amp; radius changes are locked while your active background fetch is running.
+                    </p>
+                    <p x-show="radiusExceedsUserCap()"
+                       class="mt-2 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 font-medium leading-snug">
+                        ⚠ Standard users are capped at 25.0 mi when triggering a new portal scrape (you can still filter existing DB homes up to 30 mi).
                     </p>
                 </div>
 
@@ -557,7 +678,7 @@
                          class="space-y-2 pt-1 border-t border-slate-200/80">
                     <div>
                         <label class="block text-xs font-semibold uppercase text-slate-500 mb-1">Scraping Portal Engine</label>
-                        <select x-model="filters.portalProvider" :disabled="scrapeJob.running"
+                        <select x-model="filters.portalProvider" :disabled="isMyJobRunning()"
                                 class="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-semibold bg-white disabled:opacity-50">
                             <option value="rightmove">Rightmove (Headless Chrome)</option>
                             <option value="onthemarket">OnTheMarket (Direct HTTP)</option>
@@ -565,15 +686,65 @@
                         </select>
                     </div>
 
-                    <button @click="syncRightmove()" :disabled="scrapeJob.running || clearingDb"
-                            title="Runs in background on server (survives browser refresh)."
+                    <button @click="syncRightmove(false)" :disabled="!canSubmitScrape()"
+                            title="Queues behind any running fetch and drains serially (1 job runs at a time)."
                             class="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold py-2.5 px-4 rounded-lg text-xs transition flex items-center justify-center gap-2">
-                        <span x-show="!scrapeJob.running">🔄 Fetch All Listings in Radius (Background)</span>
-                        <span x-show="scrapeJob.running"
-                              x-text="'⏳ Background Job Active (+' + (scrapeJob.newlyIndexedCount || 0) + ' • ' + (scrapeJob.elapsedSeconds || 0) + 's)'"></span>
+                        <span x-text="scrapeButtonLabel()"></span>
                     </button>
 
-                    <button @click="clearDatabase()" :disabled="clearingDb || scrapeJob.running || totalIndexedCount === 0"
+                    <button x-show="isMyJobQueued()" type="button"
+                            @click="cancelMyQueuedJob(scrapeJobs.myJob?.jobId)"
+                            :disabled="cancellingQueueJob"
+                            class="w-full bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 border border-rose-200 hover:border-rose-300 font-semibold py-1.5 px-3 rounded-lg text-xs transition flex items-center justify-center gap-1.5">
+                        <span>✕ Cancel My Queue</span>
+                    </button>
+
+                    <button x-show="isMyJobRunning()" type="button"
+                            @click="cancelScrapeJob()"
+                            :disabled="cancellingJob"
+                            class="w-full bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 border border-rose-200 hover:border-rose-300 font-semibold py-1.5 px-3 rounded-lg text-xs transition flex items-center justify-center gap-1.5">
+                        <span x-text="cancellingJob ? '⏳ Stopping...' : '⏹ Stop My Scrape'"></span>
+                    </button>
+
+                    <button x-show="isAdmin() && coverageStatus.covered && !isMyJobQueued() && !isMyJobRunning()" type="button"
+                            @click="syncRightmove(true)"
+                            class="w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold py-1.5 px-3 rounded-lg text-xs transition flex items-center justify-center gap-1.5">
+                        <span>↻ Force Re-Scrape (Admin)</span>
+                    </button>
+
+                    <p x-show="!isAdmin() && coverageStatus.covered && totalIndexedCount > 0"
+                       class="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 font-medium leading-snug"
+                       x-text="'✓ Covered by recent sweep' + (coverageStatus.coveredByLabel ? ' (' + coverageStatus.coveredByLabel + ')' : '') + '. Widen radius/price/types to queue a new scrape.'"></p>
+
+                    <!-- Milestone 4: User's 1 Daily 4:00 AM Schedule Slot (Consolidated Widest Sweep) -->
+                    <div x-show="myScrapeSchedule"
+                         class="bg-white p-2.5 rounded-lg border border-slate-200 space-y-1.5 text-[11px]">
+                        <div class="flex items-center justify-between gap-2 font-bold text-slate-800">
+                            <span>🕒 Daily 4:00 AM Refresh</span>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border"
+                                  :class="myScrapeSchedule && myScrapeSchedule.enabled ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-slate-100 text-slate-600 border-slate-300'"
+                                  x-text="myScrapeSchedule && myScrapeSchedule.enabled ? 'Active' : (myScrapeSchedule && myScrapeSchedule.configured ? 'Paused' : 'Not Set')"></span>
+                        </div>
+                        <p class="text-slate-600"
+                           x-text="myScrapeSchedule && myScrapeSchedule.configured ? ('Target: ' + myScrapeSchedule.centerLocation + ' (' + myScrapeSchedule.radiusMiles + ' mi) • Consolidated into widest daily sweep') : 'Sync your current hub & radius so overlapping user searches run once daily.'"></p>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button"
+                                    @click="syncCurrentFiltersToDailySchedule()"
+                                    :disabled="savingSchedule || radiusExceedsUserCap()"
+                                    class="flex-1 px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 border border-slate-200 text-[10px] font-semibold transition">
+                                Save Current to Daily
+                            </button>
+                            <button x-show="myScrapeSchedule && myScrapeSchedule.configured"
+                                    type="button"
+                                    @click="toggleMyDailySchedule()"
+                                    :disabled="savingSchedule"
+                                    class="px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-200 text-[10px] font-semibold transition"
+                                    x-text="myScrapeSchedule && myScrapeSchedule.enabled ? 'Pause' : 'Resume'"></button>
+                        </div>
+                        <p x-show="scheduleStatusMsg" class="text-[10px] text-emerald-700 font-semibold" x-text="scheduleStatusMsg"></p>
+                    </div>
+
+                    <button x-show="isAdmin()" @click="clearDatabase()" :disabled="clearingDb || scrapeJob.running || totalIndexedCount === 0"
                             class="w-full bg-white hover:bg-rose-50 disabled:opacity-50 disabled:cursor-not-allowed text-rose-700 border border-rose-200 hover:border-rose-300 font-semibold py-2 px-4 rounded-lg text-xs transition flex items-center justify-center gap-1.5">
                         <span x-show="!clearingDb">🗑️ Clear Properties DB (<span x-text="totalIndexedCount"></span>)</span>
                         <span x-show="clearingDb">Clearing PostgreSQL Database...</span>
@@ -696,7 +867,7 @@
                             <span class="px-1.5 py-0.5 rounded text-[9px] bg-emerald-100 text-emerald-800 font-semibold"
                                   x-text="'pgvector • ' + (embeddingStats.embeddingModel || 'nomic-embed-text')"></span>
                         </span>
-                        <button @click="triggerEmbedAll()" :disabled="embeddingInProgress"
+                        <button x-show="isAdmin()" @click="triggerEmbedAll()" :disabled="embeddingInProgress"
                                 title="Generates 768-dim vector embeddings for all property vision notes, photos, and descriptions"
                                 class="text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 bg-white px-2.5 py-1 rounded border border-indigo-200 shadow-sm transition disabled:opacity-50">
                             <span x-show="!embeddingInProgress">⚡ Sync All Embeddings</span>
@@ -1133,6 +1304,11 @@
                                             <span x-show="prop.workflow?.viewingStatus && prop.workflow.viewingStatus !== 'NONE'"
                                                   class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold"
                                                   x-text="viewingStatusBadgeText(prop.workflow?.viewingStatus)"></span>
+                                            <button type="button"
+                                                    x-show="(prop.workflow?.commentsCount || 0) > 0"
+                                                    @click="openPropertyModal(prop)"
+                                                    class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold"
+                                                    x-text="'💬 ' + prop.workflow.commentsCount + (prop.workflow.commentsCount === 1 ? ' note' : ' notes')"></button>
                                         </div>
                                         <p class="text-xs text-slate-500 mt-0.5"
                                            x-text="prop.address + ' • ' + prop.propertyType + ' • ' + prop.bedrooms + ' Beds' + (prop.costBreakdown?.floorAreaSqm ? (' • ' + prop.costBreakdown.floorAreaSqm + ' m²') : '')"></p>
@@ -1537,12 +1713,15 @@
 
                     <!-- FEAT-05 & FEAT-06: Viewing Tracker + Scottish Home Report Inspector -->
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                        <!-- Viewing Status & Personal Notes -->
+                        <!-- Viewing Status, Privacy Notice & Timestamped Private Comments -->
                         <div class="bg-amber-50/60 p-4 rounded-xl border border-amber-200 space-y-2.5">
                             <div class="flex items-center justify-between">
-                                <h3 class="text-xs font-bold uppercase text-amber-900">📅 Viewing Tracker &amp; Personal Notes</h3>
+                                <h3 class="text-xs font-bold uppercase text-amber-900">📅 Viewing Tracker &amp; Private Notes</h3>
                                 <span x-show="workflowSavedMsg" class="text-[11px] font-semibold text-emerald-700" x-text="workflowSavedMsg"></span>
                             </div>
+                            <p class="text-[11px] text-amber-900 bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 font-medium">
+                                🔒 Private to your account — shortlist, comments, and Home Reports are never shared with other users.
+                            </p>
                             <div class="flex flex-col sm:flex-row gap-2">
                                 <select x-model="modalViewingStatus"
                                         class="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-800">
@@ -1556,9 +1735,57 @@
                                     💾 Save Status &amp; Notes
                                 </button>
                             </div>
-                            <textarea rows="3" x-model="modalViewingNotes"
-                                      placeholder="Record viewing impressions, solicitor closing date, sunlight, street noise, factor fees..."
+                            <textarea rows="2" x-model="modalViewingNotes"
+                                      placeholder="Quick viewing summary (or add timestamped notes below)..."
                                       class="w-full p-2.5 rounded-lg border border-amber-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-amber-500"></textarea>
+
+                            <!-- Private Timestamped Comments Feed -->
+                            <div class="pt-2 border-t border-amber-200 space-y-2">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-[11px] font-bold text-amber-900"
+                                          x-text="'💬 Private Comments (' + (modalComments ? modalComments.length : 0) + ')'"></span>
+                                    <span x-show="modalCommentsLoading" class="text-[10px] text-slate-500">Loading...</span>
+                                </div>
+                                <div class="flex flex-col sm:flex-row items-stretch sm:items-start gap-2">
+                                    <textarea rows="2" x-model="newCommentBody"
+                                              :disabled="savingComment"
+                                              @keydown.ctrl.enter="addModalComment()"
+                                              @keydown.meta.enter="addModalComment()"
+                                              placeholder="Add a timestamped viewing note or solicitor reminder..."
+                                              class="flex-1 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-amber-500"></textarea>
+                                    <button type="button" @click="addModalComment()" :disabled="savingComment || !newCommentBody.trim()"
+                                            class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold shrink-0">
+                                        Add Note
+                                    </button>
+                                </div>
+                                <p x-show="commentsErrorMsg" class="text-[11px] font-semibold text-rose-700" x-text="commentsErrorMsg"></p>
+                                <div x-show="modalComments && modalComments.length > 0" class="space-y-1.5 max-h-60 overflow-y-auto">
+                                    <template x-for="comment in modalComments" :key="comment.id">
+                                        <div class="bg-white p-2.5 rounded-lg border border-amber-200 text-xs space-y-1">
+                                            <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                                                <span x-text="formatCommentTime(comment.createdAt)"></span>
+                                                <div class="flex items-center gap-2">
+                                                    <button type="button" @click="startEditComment(comment)"
+                                                            class="font-semibold text-indigo-600 hover:underline">Edit</button>
+                                                    <button type="button" @click="deleteModalComment(comment)"
+                                                            class="font-semibold text-rose-600 hover:underline">Delete</button>
+                                                </div>
+                                            </div>
+                                            <div x-show="editingCommentId !== comment.id" class="text-slate-800 whitespace-pre-line" x-text="comment.body"></div>
+                                            <div x-show="editingCommentId === comment.id" class="space-y-1.5">
+                                                <textarea rows="2" x-model="editingCommentBody"
+                                                          class="w-full p-2 rounded border border-indigo-400 bg-white text-xs text-slate-800 focus:outline-none"></textarea>
+                                                <div class="flex items-center gap-2">
+                                                    <button type="button" @click="saveEditComment(comment)" :disabled="savingComment || !editingCommentBody.trim()"
+                                                            class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[11px] font-semibold">Save</button>
+                                                    <button type="button" @click="cancelEditComment()"
+                                                            class="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold">Cancel</button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </template>
+                                </div>
+                            </div>
                         </div>
 
                         <!-- Scottish Home Report Inspector (PDF Upload or Single Survey Paste) -->

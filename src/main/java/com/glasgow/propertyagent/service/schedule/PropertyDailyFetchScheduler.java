@@ -1,6 +1,10 @@
 package com.glasgow.propertyagent.service.schedule;
 
+import com.glasgow.propertyagent.entity.UserScrapeScheduleEntity;
+import com.glasgow.propertyagent.security.CurrentUser;
+import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
+import com.glasgow.propertyagent.service.scraping.ScrapeJobCoordinator;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -9,6 +13,9 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -47,6 +54,30 @@ public class PropertyDailyFetchScheduler {
     private volatile String activeTriggerSource = "SCHEDULED";
     private volatile Instant lastRunTime = null;
     private volatile String lastStatus = "Never executed";
+    private volatile DailyScheduleConsolidator dailyScheduleConsolidator;
+    private volatile UserScrapeScheduleService userScrapeScheduleService;
+    private volatile ScrapeJobCoordinator scrapeJobCoordinator;
+    private volatile StationCommuteService stationCommuteService;
+
+    @Autowired(required = false)
+    public void setDailyScheduleConsolidator(DailyScheduleConsolidator dailyScheduleConsolidator) {
+        this.dailyScheduleConsolidator = dailyScheduleConsolidator;
+    }
+
+    @Autowired(required = false)
+    public void setUserScrapeScheduleService(UserScrapeScheduleService userScrapeScheduleService) {
+        this.userScrapeScheduleService = userScrapeScheduleService;
+    }
+
+    @Autowired(required = false)
+    public void setScrapeJobCoordinator(ScrapeJobCoordinator scrapeJobCoordinator) {
+        this.scrapeJobCoordinator = scrapeJobCoordinator;
+    }
+
+    @Autowired(required = false)
+    public void setStationCommuteService(StationCommuteService stationCommuteService) {
+        this.stationCommuteService = stationCommuteService;
+    }
 
     public PropertyDailyFetchScheduler(RightmoveScraperService scraperService) {
         this(scraperService, new DailyFetchScheduleProperties());
@@ -129,6 +160,10 @@ public class PropertyDailyFetchScheduler {
             types = null;
         }
 
+        if (dailyScheduleConsolidator != null && scrapeJobCoordinator != null) {
+            return executeConsolidatedFetch(triggerSource, now);
+        }
+
         RightmoveScraperService.ScrapeJobStatus snapshot;
         synchronized (outcomeLock) {
             this.activeTriggerSource = triggerSource;
@@ -170,6 +205,122 @@ public class PropertyDailyFetchScheduler {
         }
 
         return snapshot;
+    }
+
+    public List<DailyScheduleConsolidator.ConsolidatedSweep> previewConsolidatedSweeps() {
+        List<DailyScheduleConsolidator.ScheduleSpec> specs = new ArrayList<>();
+
+        String baseCenter = properties.getCenterLocation();
+        double[] baseCoords = resolveCoords(baseCenter);
+        specs.add(new DailyScheduleConsolidator.ScheduleSpec(
+            "global-baseline",
+            baseCenter,
+            baseCoords[0],
+            baseCoords[1],
+            properties.getRadiusMiles(),
+            properties.getPortalProvider(),
+            properties.getPropertyTypes(),
+            properties.getMaxPrice(),
+            properties.getMinBedrooms()
+        ));
+
+        if (userScrapeScheduleService != null) {
+            for (UserScrapeScheduleEntity row : userScrapeScheduleService.listEnabledSchedules()) {
+                double[] coords = (row.getCenterLat() != null && row.getCenterLon() != null)
+                    ? new double[]{row.getCenterLat(), row.getCenterLon()}
+                    : userScrapeScheduleService.resolveCoordinates(row.getCenterLocation());
+                specs.add(new DailyScheduleConsolidator.ScheduleSpec(
+                    "user:" + row.getUserId(),
+                    row.getCenterLocation(),
+                    coords[0],
+                    coords[1],
+                    row.getRadiusMiles(),
+                    row.getPortalProvider(),
+                    userScrapeScheduleService.parsePropertyTypesJson(row.getPropertyTypesJson()),
+                    row.getMaxPrice(),
+                    row.getMinBedrooms()
+                ));
+            }
+        }
+
+        return dailyScheduleConsolidator != null
+            ? dailyScheduleConsolidator.consolidate(specs)
+            : List.of();
+    }
+
+    private RightmoveScraperService.ScrapeJobStatus executeConsolidatedFetch(String triggerSource, Instant now) {
+        List<DailyScheduleConsolidator.ConsolidatedSweep> sweeps = previewConsolidatedSweeps();
+        List<String> triggeredUserIds = new ArrayList<>();
+        if (userScrapeScheduleService != null) {
+            for (UserScrapeScheduleEntity row : userScrapeScheduleService.listEnabledSchedules()) {
+                triggeredUserIds.add(row.getUserId());
+            }
+        }
+
+        synchronized (outcomeLock) {
+            this.activeTriggerSource = triggerSource;
+            this.expectedJobStartedAt.set(null);
+            this.awaitingJobOutcome.set(false);
+            for (DailyScheduleConsolidator.ConsolidatedSweep sweep : sweeps) {
+                scrapeJobCoordinator.enqueueSystemScheduleJob(
+                    CurrentUser.LOCAL_ADMIN_ID,
+                    sweep.centerLocation(),
+                    sweep.radiusMiles(),
+                    sweep.portalProvider(),
+                    sweep.propertyTypes(),
+                    sweep.maxPrice(),
+                    sweep.minBedrooms()
+                );
+            }
+            if (userScrapeScheduleService != null && !triggeredUserIds.isEmpty()) {
+                userScrapeScheduleService.markTriggeredToday(triggeredUserIds, LocalDate.now(ZoneId.of("Europe/London")));
+            }
+            this.deferredRetryCount.set(0);
+            this.lastStatus = String.format("Enqueued %d consolidated daily sweep(s) (%s) at %s",
+                sweeps.size(), triggerSource, now);
+            log.info("[{}] {}", triggerSource, this.lastStatus);
+        }
+
+        RightmoveScraperService.ScrapeJobStatus current = scraperService != null ? scraperService.getScrapeJobStatus() : null;
+        if (current != null) {
+            return new RightmoveScraperService.ScrapeJobStatus(
+                current.running(), true, current.jobType(), current.state(),
+                sweeps.isEmpty() ? current.targetCenter() : sweeps.get(0).centerLocation(),
+                sweeps.isEmpty() ? current.targetRadiusMiles() : sweeps.get(0).radiusMiles(),
+                current.currentCorridor(), current.corridorsCompleted(), current.corridorsTotal(),
+                current.currentPage(), current.currentCorridorMaxPages(), current.totalPagesFetched(),
+                current.currentListingId(), current.currentListingAddress(), current.currentStep(),
+                current.currentImageIndex(), current.currentImageTotal(),
+                current.newlyIndexedCount(), current.skippedExistingCount(),
+                current.priceChangesDetectedCount(), current.failedItemCount(),
+                current.totalIndexedCount(), current.startedAt(), current.finishedAt(),
+                current.elapsedSeconds(), this.lastStatus,
+                current.lastScrapedCenter(), current.lastScrapedRadiusMiles(),
+                current.lastScrapedMaxPrice(), current.lastScrapedMinBedrooms(),
+                current.lastScrapedPropertyTypes()
+            );
+        }
+        return new RightmoveScraperService.ScrapeJobStatus(
+            false, true, "SCRAPE_AND_INDEX", "QUEUED",
+            sweeps.isEmpty() ? properties.getCenterLocation() : sweeps.get(0).centerLocation(),
+            sweeps.isEmpty() ? properties.getRadiusMiles() : sweeps.get(0).radiusMiles(),
+            "", 0, 0, 0, 0, 0, "", "", "Queued consolidated daily sweep",
+            0, 0, 0, 0, 0, 0, 0L, "", "", 0L, this.lastStatus,
+            "", 0.0, 0, 0, List.of()
+        );
+    }
+
+    private double[] resolveCoords(String centerLocation) {
+        if (stationCommuteService != null) {
+            double[] resolved = stationCommuteService.resolveCenterCoordinates(centerLocation);
+            if (resolved != null && resolved.length >= 2) {
+                return resolved;
+            }
+        }
+        if (userScrapeScheduleService != null) {
+            return userScrapeScheduleService.resolveCoordinates(centerLocation);
+        }
+        return new double[]{55.8591, -4.2581};
     }
 
     private void scheduleDeferredRetry() {

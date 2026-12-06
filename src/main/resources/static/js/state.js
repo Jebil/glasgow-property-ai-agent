@@ -82,6 +82,37 @@ window.PropertyAgentState = (function () {
         }, overrides || {});
     }
 
+    function createDefaultCurrentUser(overrides) {
+        return Object.assign({
+            userId: 'local-admin',
+            email: 'local-admin@localhost',
+            displayName: 'Local Admin',
+            role: 'ADMIN',
+            authMode: 'LOCAL_DEV'
+        }, overrides || {});
+    }
+
+    function createDefaultScrapeJobsSnapshot(overrides) {
+        return Object.assign({
+            activeJob: null,
+            queuedJobs: [],
+            queuedCount: 0,
+            myJob: null,
+            recentCompleted: []
+        }, overrides || {});
+    }
+
+    function createDefaultCoverageStatus(overrides) {
+        return Object.assign({
+            covered: false,
+            coveredAt: null,
+            coveredByLabel: '',
+            coveringJobId: null,
+            userMaxRadiusMiles: 25.0,
+            radiusExceedsUserLimit: false
+        }, overrides || {});
+    }
+
     function createInitialFilters() {
         return {
             portalProvider: 'rightmove',
@@ -112,6 +143,19 @@ window.PropertyAgentState = (function () {
         };
     }
 
+    let activeUserId = 'local-admin';
+
+    function setActiveUserId(userId) {
+        activeUserId = (typeof userId === 'string' && userId.trim()) ? userId.trim() : 'local-admin';
+        return activeUserId;
+    }
+
+    function scopedStorageKey(baseKey) {
+        return activeUserId && activeUserId !== 'local-admin'
+            ? (baseKey + ':' + activeUserId)
+            : baseKey;
+    }
+
     const CHAT_MESSAGES_STORAGE_KEY = 'glasgow_property_chat_messages_v1';
     const CHAT_DETAILS_STORAGE_KEY = 'glasgow_property_chat_show_details_v1';
     const THEME_STORAGE_KEY = 'glasgow_property_theme_v1';
@@ -132,7 +176,7 @@ window.PropertyAgentState = (function () {
 
     function loadPersistedChatMessages() {
         try {
-            const raw = window.localStorage && window.localStorage.getItem(CHAT_MESSAGES_STORAGE_KEY);
+            const raw = window.localStorage && window.localStorage.getItem(scopedStorageKey(CHAT_MESSAGES_STORAGE_KEY));
             if (!raw) return [];
             const parsed = JSON.parse(raw);
             if (!Array.isArray(parsed)) return [];
@@ -173,13 +217,13 @@ window.PropertyAgentState = (function () {
                             : (typeof m.thinking === 'string' ? m.thinking : '')
                     }))
                 : [];
-            window.localStorage.setItem(CHAT_MESSAGES_STORAGE_KEY, JSON.stringify(trimmed));
+            window.localStorage.setItem(scopedStorageKey(CHAT_MESSAGES_STORAGE_KEY), JSON.stringify(trimmed));
         } catch (e) {}
     }
 
     function loadPersistedChatShowDetails() {
         try {
-            return window.localStorage && window.localStorage.getItem(CHAT_DETAILS_STORAGE_KEY) === 'true';
+            return window.localStorage && window.localStorage.getItem(scopedStorageKey(CHAT_DETAILS_STORAGE_KEY)) === 'true';
         } catch (e) {
             return false;
         }
@@ -188,7 +232,7 @@ window.PropertyAgentState = (function () {
     function savePersistedChatShowDetails(val) {
         try {
             if (!window.localStorage) return;
-            window.localStorage.setItem(CHAT_DETAILS_STORAGE_KEY, val ? 'true' : 'false');
+            window.localStorage.setItem(scopedStorageKey(CHAT_DETAILS_STORAGE_KEY), val ? 'true' : 'false');
         } catch (e) {}
     }
 
@@ -218,7 +262,7 @@ window.PropertyAgentState = (function () {
 
     function loadPersistedPageSize() {
         try {
-            const raw = window.localStorage && window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY);
+            const raw = window.localStorage && window.localStorage.getItem(scopedStorageKey(PAGE_SIZE_STORAGE_KEY));
             const parsed = parseInt(raw, 10);
             if (ALLOWED_PAGE_SIZES.includes(parsed)) {
                 return parsed;
@@ -232,7 +276,7 @@ window.PropertyAgentState = (function () {
             if (!window.localStorage) return;
             const parsed = parseInt(size, 10);
             if (ALLOWED_PAGE_SIZES.includes(parsed)) {
-                window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(parsed));
+                window.localStorage.setItem(scopedStorageKey(PAGE_SIZE_STORAGE_KEY), String(parsed));
             }
         } catch (e) {}
     }
@@ -240,7 +284,7 @@ window.PropertyAgentState = (function () {
     function loadPersistedPaneState() {
         const result = Object.assign({}, DEFAULT_PANE_STATE);
         try {
-            const raw = window.localStorage && window.localStorage.getItem(PANES_STORAGE_KEY);
+            const raw = window.localStorage && window.localStorage.getItem(scopedStorageKey(PANES_STORAGE_KEY));
             if (!raw) return result;
             const parsed = JSON.parse(raw);
             if (parsed && typeof parsed === 'object') {
@@ -261,14 +305,14 @@ window.PropertyAgentState = (function () {
             for (const key of Object.keys(DEFAULT_PANE_STATE)) {
                 sanitized[key] = typeof panes[key] === 'boolean' ? panes[key] : DEFAULT_PANE_STATE[key];
             }
-            window.localStorage.setItem(PANES_STORAGE_KEY, JSON.stringify(sanitized));
+            window.localStorage.setItem(scopedStorageKey(PANES_STORAGE_KEY), JSON.stringify(sanitized));
         } catch (e) {}
     }
 
     function loadPersistedFilters() {
         const defaults = createInitialFilters();
         try {
-            const raw = window.localStorage && window.localStorage.getItem(FILTERS_STORAGE_KEY);
+            const raw = window.localStorage && window.localStorage.getItem(scopedStorageKey(FILTERS_STORAGE_KEY));
             if (!raw) return defaults;
             const parsed = JSON.parse(raw);
             if (!parsed || typeof parsed !== 'object') return defaults;
@@ -334,16 +378,92 @@ window.PropertyAgentState = (function () {
         try {
             if (!window.localStorage || !filters || typeof filters !== 'object') return;
             const copy = Object.assign({}, filters, { bypassHardFilters: false });
-            window.localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(copy));
+            window.localStorage.setItem(scopedStorageKey(FILTERS_STORAGE_KEY), JSON.stringify(copy));
         } catch (e) {}
     }
 
     function clearPersistedFilters() {
         try {
             if (window.localStorage) {
-                window.localStorage.removeItem(FILTERS_STORAGE_KEY);
+                window.localStorage.removeItem(scopedStorageKey(FILTERS_STORAGE_KEY));
             }
         } catch (e) {}
+    }
+
+    function applyServerPreferencesToFilters(baseFilters, prefs) {
+        const target = Object.assign({}, createInitialFilters(), baseFilters || {});
+        if (!prefs || typeof prefs !== 'object') return target;
+        if (typeof prefs.centerLocation === 'string' && prefs.centerLocation.trim()) {
+            target.centerLocation = prefs.centerLocation.trim();
+        }
+        if (typeof prefs.radiusMiles === 'number' && Number.isFinite(prefs.radiusMiles)) {
+            target.radiusMiles = Math.min(50, Math.max(0.5, prefs.radiusMiles));
+        }
+        if (Array.isArray(prefs.propertyTypes)) {
+            target.propertyTypes = prefs.propertyTypes.filter(t => ALL_PROPERTY_TYPES.includes(t));
+        }
+        const validModes = ALL_TRANSPORT_MODES.map(m => m.id);
+        if (Array.isArray(prefs.transportModes)) {
+            target.transportModes = prefs.transportModes.filter(m => validModes.includes(m));
+        }
+        if (typeof prefs.minServicesPerHour === 'number' && Number.isFinite(prefs.minServicesPerHour)) {
+            target.minServicesPerHour = Math.min(60, Math.max(0, prefs.minServicesPerHour));
+        }
+        if (typeof prefs.maxPrice === 'number' && Number.isFinite(prefs.maxPrice)) {
+            target.maxPrice = Math.min(10000000, Math.max(0, prefs.maxPrice));
+        }
+        if (typeof prefs.minBedrooms === 'number' && Number.isFinite(prefs.minBedrooms)) {
+            target.minBedrooms = Math.min(15, Math.max(0, prefs.minBedrooms));
+        }
+        if (typeof prefs.maxDoorToCentralCommuteMins === 'number' && Number.isFinite(prefs.maxDoorToCentralCommuteMins)) {
+            target.maxDoorToCentralCommuteMins = Math.min(240, Math.max(5, prefs.maxDoorToCentralCommuteMins));
+        }
+        if (typeof prefs.portalProvider === 'string' && ['rightmove', 'onthemarket', 'all'].includes(prefs.portalProvider)) {
+            target.portalProvider = prefs.portalProvider;
+        }
+        if (typeof prefs.requireFreeStationParking === 'boolean') {
+            target.requireFreeStationParking = prefs.requireFreeStationParking;
+        }
+        if (typeof prefs.requireStepFreeCategoryA === 'boolean') {
+            target.requireStepFreeCategoryA = prefs.requireStepFreeCategoryA;
+        }
+        if (typeof prefs.secondCenterLocation === 'string') {
+            target.secondCenterLocation = prefs.secondCenterLocation;
+        }
+        if (typeof prefs.maxSecondCommuteMins === 'number' && Number.isFinite(prefs.maxSecondCommuteMins)) {
+            target.maxSecondCommuteMins = Math.min(240, Math.max(5, prefs.maxSecondCommuteMins));
+        }
+        if (Array.isArray(prefs.secondTransportModes)) {
+            target.secondTransportModes = prefs.secondTransportModes.filter(m => validModes.includes(m));
+        }
+        if (prefs.offersOverPremiumPct === null || typeof prefs.offersOverPremiumPct === 'number') {
+            target.offersOverPremiumPct = prefs.offersOverPremiumPct;
+        }
+        if (typeof prefs.depositPct === 'number' && Number.isFinite(prefs.depositPct)) {
+            target.depositPct = Math.min(100, Math.max(0, prefs.depositPct));
+        }
+        if (typeof prefs.firstTimeBuyer === 'boolean') {
+            target.firstTimeBuyer = prefs.firstTimeBuyer;
+        }
+        if (typeof prefs.additionalDwelling === 'boolean') {
+            target.additionalDwelling = prefs.additionalDwelling;
+        }
+        if (target.additionalDwelling) {
+            target.firstTimeBuyer = false;
+        }
+        if (typeof prefs.maxUpfrontCashGbp === 'number' && Number.isFinite(prefs.maxUpfrontCashGbp)) {
+            target.maxUpfrontCashGbp = Math.min(10000000, Math.max(0, prefs.maxUpfrontCashGbp));
+        }
+        if (Array.isArray(prefs.dynamicCriteria)) {
+            target.dynamicCriteria = prefs.dynamicCriteria
+                .filter(c => c && typeof c.rule === 'string' && c.rule.trim())
+                .map(c => ({
+                    rule: c.rule.trim(),
+                    priority: ['MUST_HAVE', 'HIGH', 'MEDIUM', 'NICE_TO_HAVE'].includes(c.priority) ? c.priority : 'HIGH'
+                }));
+        }
+        target.bypassHardFilters = false;
+        return target;
     }
 
     return {
@@ -351,11 +471,16 @@ window.PropertyAgentState = (function () {
         ALL_TRANSPORT_MODES: ALL_TRANSPORT_MODES,
         VIEWING_STATUS_OPTIONS: VIEWING_STATUS_OPTIONS,
         ALLOWED_PAGE_SIZES: ALLOWED_PAGE_SIZES,
+        setActiveUserId: setActiveUserId,
         createInitialCriteria: createInitialCriteria,
         createResetCriteria: createResetCriteria,
         createDefaultScrapeJob: createDefaultScrapeJob,
         createDefaultQueueStats: createDefaultQueueStats,
+        createDefaultCurrentUser: createDefaultCurrentUser,
+        createDefaultScrapeJobsSnapshot: createDefaultScrapeJobsSnapshot,
+        createDefaultCoverageStatus: createDefaultCoverageStatus,
         createInitialFilters: createInitialFilters,
+        applyServerPreferencesToFilters: applyServerPreferencesToFilters,
         loadPersistedChatMessages: loadPersistedChatMessages,
         savePersistedChatMessages: savePersistedChatMessages,
         loadPersistedChatShowDetails: loadPersistedChatShowDetails,

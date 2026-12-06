@@ -53,6 +53,20 @@ window.propertyAgentApp = function propertyAgentApp() {
         pollingInFlight: false,
         scrapeJob: State.createDefaultScrapeJob(),
         queueStats: State.createDefaultQueueStats(),
+        scrapeJobs: State.createDefaultScrapeJobsSnapshot(),
+        coverageStatus: State.createDefaultCoverageStatus(),
+        trackedMyJobId: null,
+        cancellingQueueJob: false,
+        coverageAbortController: null,
+        myScrapeSchedule: null,
+        savingSchedule: false,
+        scheduleStatusMsg: '',
+        authRequired: false,
+        loginUsername: 'admin',
+        loginPassword: '',
+        loginError: '',
+        loggingIn: false,
+        currentUser: State.createDefaultCurrentUser(),
         resumingQueue: false,
         llmStatus: {},
         ranking: false,
@@ -143,6 +157,21 @@ window.propertyAgentApp = function propertyAgentApp() {
         hrAnalyzingByListing: {},
         hrStatusMsg: '',
         hrErrorMsg: '',
+        savedStations: [],
+        showSaveStationForm: false,
+        newStationLabel: '',
+        newStationIsDefault: true,
+        savingStation: false,
+        preferencesLoaded: false,
+        skipNextPrefSave: false,
+        prefSaveTimer: null,
+        modalComments: [],
+        modalCommentsLoading: false,
+        newCommentBody: '',
+        savingComment: false,
+        editingCommentId: null,
+        editingCommentBody: '',
+        commentsErrorMsg: '',
         suggestionDebounceTimer: null,
         pageshowBound: false,
         modalWatchersBound: false,
@@ -209,6 +238,10 @@ window.propertyAgentApp = function propertyAgentApp() {
                 clearTimeout(this.suggestionDebounceTimer);
                 this.suggestionDebounceTimer = null;
             }
+            if (this.prefSaveTimer) {
+                clearTimeout(this.prefSaveTimer);
+                this.prefSaveTimer = null;
+            }
             if (this.sseReconnectTimer) {
                 clearTimeout(this.sseReconnectTimer);
                 this.sseReconnectTimer = null;
@@ -223,7 +256,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.scrapeEventSource = null;
             }
             this.sseConnected = false;
-            for (const ctrl of [this.rankAbortController, this.transitAbortController, this.semanticAbortController, this.chatAbortController]) {
+            for (const ctrl of [this.rankAbortController, this.transitAbortController, this.semanticAbortController, this.chatAbortController, this.coverageAbortController]) {
                 if (ctrl) {
                     try { ctrl.abort(); } catch (e) {}
                 }
@@ -280,21 +313,278 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.$watch('selectedProperty', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
                 this.$watch('showCompareModal', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
             }
+            try {
+                const authStatus = await Api.getAuthStatus();
+                if (authStatus && authStatus.authRequired && !authStatus.authenticated) {
+                    this.authRequired = true;
+                    return;
+                }
+            } catch (e) {}
+            this.authRequired = false;
+            await this.bootstrapAuthenticatedApp();
+        },
+
+        async bootstrapAuthenticatedApp() {
+            await this.loadCurrentUser();
+            State.setActiveUserId(this.currentUser && this.currentUser.userId);
+            const userPanes = State.loadPersistedPaneState();
+            this.sidebarCollapsed = userPanes.sidebarCollapsed;
+            this.showCriteriaPane = userPanes.showCriteriaPane;
+            this.showSuggestedChips = userPanes.showSuggestedChips;
+            this.compactCards = userPanes.compactCards;
+            this.showScottishFinance = userPanes.showScottishFinance;
+            this.showTransitSection = userPanes.showTransitSection;
+            this.showScrapeSection = userPanes.showScrapeSection;
+            this.filters = State.loadPersistedFilters();
+            this.pageSize = State.loadPersistedPageSize();
+            this.chatMessages = State.loadPersistedChatMessages();
+            this.chatShowDetails = State.loadPersistedChatShowDetails();
             await this.loadScrapeStatus(true);
             this.initSse();
             await Promise.all([
+                this.loadPreferences(),
+                this.loadSavedStations(),
                 this.loadLlmStatus(),
                 this.loadStations(),
                 this.loadSuggestions(),
                 this.fetchEmbeddingStats(),
                 this.loadWorkflowSummary(),
-                this.loadQueueStats()
+                this.loadQueueStats(),
+                this.loadScrapeJobs(),
+                this.loadMyScrapeSchedule()
             ]);
             if (this.embeddingInProgress) {
                 this.startEmbeddingPoll();
             }
+            this.skipNextPrefSave = true;
             await this.runRanker();
             await this.loadLogs();
+        },
+
+        async submitLocalLogin() {
+            if (this.loggingIn) return;
+            this.loggingIn = true;
+            this.loginError = '';
+            try {
+                const user = await Api.localLogin((this.loginUsername || '').trim(), this.loginPassword || '');
+                if (user && user.userId) {
+                    this.currentUser = State.createDefaultCurrentUser(user);
+                }
+                this.loginPassword = '';
+                this.authRequired = false;
+                await this.bootstrapAuthenticatedApp();
+            } catch (e) {
+                this.loginError = (e && e.message) ? e.message : 'Invalid username or password.';
+            } finally {
+                this.loggingIn = false;
+            }
+        },
+
+        async logoutLocal() {
+            try {
+                await Api.localLogout();
+            } catch (e) {}
+            this.cleanupResources();
+            this.loginPassword = '';
+            this.loginError = '';
+            this.authRequired = true;
+        },
+
+        isAdmin() {
+            return Boolean(this.currentUser && String(this.currentUser.role || '').toUpperCase() === 'ADMIN');
+        },
+
+        async loadCurrentUser() {
+            try {
+                const me = await Api.getCurrentUser();
+                if (me && me.userId) {
+                    this.currentUser = State.createDefaultCurrentUser(me);
+                }
+            } catch (e) {}
+        },
+
+        async loadPreferences() {
+            try {
+                const prefs = await Api.getPreferences();
+                if (prefs && (prefs.customized || prefs.centerLocation)) {
+                    const shouldApply = Boolean(prefs.customized) || !window.localStorage || !window.localStorage.getItem('glasgow_property_filters_v1');
+                    if (shouldApply) {
+                        this.filters = State.applyServerPreferencesToFilters(this.filters, prefs);
+                        this.offersOverSelectValue = (this.filters.offersOverPremiumPct !== null && this.filters.offersOverPremiumPct !== undefined)
+                            ? String(this.filters.offersOverPremiumPct)
+                            : 'AUTO';
+                        this.showSecondCommuter = Boolean(this.filters.secondCenterLocation && String(this.filters.secondCenterLocation).trim());
+                    }
+                    if (prefs.customized && (prefs.theme === 'dark' || prefs.theme === 'light')) {
+                        this.darkMode = prefs.theme === 'dark';
+                        this.applyTheme(this.darkMode);
+                        State.savePersistedTheme(prefs.theme);
+                    }
+                }
+            } catch (e) {
+            } finally {
+                this.preferencesLoaded = true;
+            }
+        },
+
+        buildPreferencesPayload() {
+            const f = this.buildSanitizedFilters();
+            return {
+                centerLocation: f.centerLocation,
+                radiusMiles: f.radiusMiles,
+                maxDoorToCentralCommuteMins: f.maxDoorToCentralCommuteMins,
+                transportModes: f.transportModes,
+                minServicesPerHour: f.minServicesPerHour,
+                secondCenterLocation: f.secondCenterLocation || '',
+                maxSecondCommuteMins: f.maxSecondCommuteMins,
+                secondTransportModes: f.secondTransportModes,
+                maxPrice: f.maxPrice,
+                minBedrooms: f.minBedrooms,
+                propertyTypes: f.propertyTypes,
+                portalProvider: f.portalProvider,
+                requireFreeStationParking: !!f.requireFreeStationParking,
+                requireStepFreeCategoryA: !!f.requireStepFreeCategoryA,
+                offersOverPremiumPct: f.offersOverPremiumPct,
+                depositPct: f.depositPct,
+                firstTimeBuyer: !!f.firstTimeBuyer,
+                additionalDwelling: !!f.additionalDwelling,
+                maxUpfrontCashGbp: f.maxUpfrontCashGbp,
+                dynamicCriteria: Array.isArray(f.dynamicCriteria) ? f.dynamicCriteria : [],
+                theme: this.darkMode ? 'dark' : 'light'
+            };
+        },
+
+        schedulePreferencesSave(delayMs = 1000) {
+            if (!this.preferencesLoaded) return;
+            if (this.prefSaveTimer) {
+                clearTimeout(this.prefSaveTimer);
+            }
+            this.prefSaveTimer = setTimeout(async () => {
+                this.prefSaveTimer = null;
+                try {
+                    await Api.savePreferences(this.buildPreferencesPayload());
+                } catch (e) {}
+            }, delayMs);
+        },
+
+        async loadSavedStations() {
+            try {
+                const list = await Api.getSavedStations();
+                this.savedStations = Array.isArray(list) ? list : [];
+            } catch (e) {
+                this.savedStations = [];
+            }
+        },
+
+        isActiveSavedStation(station) {
+            if (!station || !this.filters) return false;
+            return String(this.filters.centerLocation || '').trim().toLowerCase() === String(station.stationName || '').trim().toLowerCase();
+        },
+
+        async applySavedStation(station) {
+            if (!station || (this.scrapeJob && this.scrapeJob.running)) return;
+            this.filters.centerLocation = station.stationName;
+            if (Array.isArray(station.transportModes) && station.transportModes.length > 0) {
+                this.filters.transportModes = [...station.transportModes];
+            }
+            if (Number.isFinite(Number(station.maxCommuteMins))) {
+                this.filters.maxDoorToCentralCommuteMins = Number(station.maxCommuteMins);
+            }
+            this.filters.bypassHardFilters = false;
+            await this.runRanker();
+            if (typeof this.showToast === 'function') {
+                this.showToast('🚆 Target switched to ' + station.label + ' (' + station.stationName + ')');
+            }
+        },
+
+        openSaveStationForm() {
+            this.showSaveStationForm = !this.showSaveStationForm;
+            if (this.showSaveStationForm) {
+                this.newStationLabel = (this.filters.centerLocation || '').trim();
+                this.newStationIsDefault = (this.savedStations || []).length === 0;
+            }
+        },
+
+        async saveCurrentStation() {
+            if (this.savingStation) return;
+            const stationName = (this.filters.centerLocation || '').trim();
+            const label = (this.newStationLabel || '').trim() || stationName;
+            if (!stationName || !label) return;
+            this.savingStation = true;
+            try {
+                const existing = (this.savedStations || []).find(
+                    s => String(s.label || '').trim().toLowerCase() === label.toLowerCase()
+                );
+                const payload = {
+                    label: label,
+                    stationName: stationName,
+                    transportModes: Array.isArray(this.filters.transportModes) && this.filters.transportModes.length > 0
+                        ? [...this.filters.transportModes]
+                        : ['Train', 'Subway', 'Bus'],
+                    maxCommuteMins: Number(this.filters.maxDoorToCentralCommuteMins) || 45,
+                    isDefault: !!this.newStationIsDefault
+                };
+                if (existing) {
+                    await Api.updateSavedStation(existing.id, payload);
+                } else {
+                    await Api.createSavedStation(payload);
+                }
+                this.showSaveStationForm = false;
+                this.newStationLabel = '';
+                await this.loadSavedStations();
+                if (payload.isDefault) {
+                    this.schedulePreferencesSave(150);
+                }
+                if (typeof this.showToast === 'function') {
+                    this.showToast('💾 Saved station preset "' + label + '"');
+                }
+            } catch (e) {
+                if (typeof this.showToast === 'function') {
+                    this.showToast('Could not save station: ' + (e.message || 'error'));
+                }
+            } finally {
+                this.savingStation = false;
+            }
+        },
+
+        async setDefaultSavedStation(station) {
+            if (!station || this.savingStation) return;
+            this.savingStation = true;
+            try {
+                await Api.updateSavedStation(station.id, {
+                    label: station.label,
+                    stationName: station.stationName,
+                    transportModes: station.transportModes,
+                    maxCommuteMins: station.maxCommuteMins,
+                    isDefault: true
+                });
+                await this.loadSavedStations();
+                await this.applySavedStation(station);
+            } catch (e) {
+                if (typeof this.showToast === 'function') {
+                    this.showToast('Could not update default station: ' + (e.message || 'error'));
+                }
+            } finally {
+                this.savingStation = false;
+            }
+        },
+
+        async deleteSavedStation(station) {
+            if (!station || this.savingStation) return;
+            this.savingStation = true;
+            try {
+                await Api.deleteSavedStation(station.id);
+                await this.loadSavedStations();
+                if (typeof this.showToast === 'function') {
+                    this.showToast('Removed saved station "' + station.label + '"');
+                }
+            } catch (e) {
+                if (typeof this.showToast === 'function') {
+                    this.showToast('Could not delete station: ' + (e.message || 'error'));
+                }
+            } finally {
+                this.savingStation = false;
+            }
         },
 
         async loadWorkflowSummary() {
@@ -687,6 +977,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                             this.scheduleLoadSuggestions(1500);
                             this.triggerRanker(150);
                         }
+                        await this.loadScrapeJobs();
                         if (wasRunning && !data.running) {
                             this.scrapeStatus = data.statusMessage || '';
                             await this.loadLlmStatus();
@@ -694,9 +985,17 @@ window.propertyAgentApp = function propertyAgentApp() {
                             await this.fetchEmbeddingStats();
                             await this.loadWorkflowSummary();
                             await this.loadQueueStats();
+                            await this.checkScrapeCoverage();
                             await this.runRanker();
                             if (this.showLogs) await this.loadLogs();
                         }
+                    } catch (err) {}
+                });
+                es.addEventListener('queue', async (e) => {
+                    this.sseConnected = true;
+                    try {
+                        const snap = JSON.parse(e.data);
+                        await this.applyScrapeJobsSnapshot(snap);
                     } catch (err) {}
                 });
                 es.onerror = () => {
@@ -801,9 +1100,15 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.hrStatusMsg = '';
             this.hrErrorMsg = '';
             this.hrRawText = '';
+            this.modalComments = [];
+            this.newCommentBody = '';
+            this.editingCommentId = null;
+            this.editingCommentBody = '';
+            this.commentsErrorMsg = '';
             this.modalDetailLoading = false;
             this.modalDetailError = '';
             this.showModalVisionLog = false;
+            void this.loadModalComments(listingId);
             const validPhotos = Array.isArray(prop.allImageUrls)
                 ? prop.allImageUrls.filter(u => this.isRealMediaUrl(u))
                 : [];
@@ -1006,6 +1311,9 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async loadLogs() {
+            if (!this.isAdmin()) {
+                return;
+            }
             try {
                 const data = await Api.getLogs(220);
                 this.logFilePath = data.logFilePath;
@@ -1129,9 +1437,15 @@ window.propertyAgentApp = function propertyAgentApp() {
 
             this.ranking = true;
             void this.loadTransitMapData();
+            void this.checkScrapeCoverage();
             try {
                 const payload = this.buildSanitizedFilters();
                 State.savePersistedFilters(payload);
+                if (this.skipNextPrefSave) {
+                    this.skipNextPrefSave = false;
+                } else {
+                    this.schedulePreferencesSave(1000);
+                }
                 const filterKey = JSON.stringify(payload);
                 const data = await Api.rankProperties(payload, signal);
                 if (seq === this.rankSequenceId) {
@@ -1176,9 +1490,13 @@ window.propertyAgentApp = function propertyAgentApp() {
             }
         },
 
-        async syncRightmove() {
-            if (this.scrapeJob && this.scrapeJob.running) {
+        async syncRightmove(force = false) {
+            if (!force && (this.isMyJobRunning() || this.isMyJobQueued())) {
                 this.scrapeBannerDismissed = false;
+                return;
+            }
+            if (this.radiusExceedsUserCap()) {
+                this.scrapeStatus = 'Radius exceeds the 25 mi limit for standard users.';
                 return;
             }
             this.scraping = true;
@@ -1186,15 +1504,36 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.scrapeBannerDismissed = false;
             this.scrapeStatus = '';
             try {
-                const data = await Api.triggerScrape(this.buildSanitizedFilters());
+                const data = await Api.triggerScrape(this.buildSanitizedFilters(), !!force);
+                if (data && data.queueSnapshot) {
+                    await this.applyScrapeJobsSnapshot(data.queueSnapshot);
+                }
+                if (data && data.alreadyCovered) {
+                    this.scraping = false;
+                    this.scrapeStatus = data.statusMessage || 'Area already covered by recent portal data.';
+                    await this.checkScrapeCoverage();
+                    if (typeof this.showToast === 'function') {
+                        this.showToast('✓ Search area already covered — using local DB');
+                    }
+                    await this.runRanker();
+                    return;
+                }
+                if (data && data.jobId) {
+                    this.trackedMyJobId = data.jobId;
+                }
                 this.scrapeJob = State.createDefaultScrapeJob(data);
                 this.scraping = !!data.running;
                 if (typeof data.totalIndexedCount === 'number') {
                     this.totalIndexedCount = data.totalIndexedCount;
                 }
                 this.scrapeStatus = data.statusMessage || '';
-                if (data.running) {
+                if (data.queuePosition > 0 && typeof this.showToast === 'function') {
+                    this.showToast(`⏳ Added to scrape queue (#${data.queuePosition} in line)`);
+                }
+                if (data.running || data.jobId) {
                     this.startFallbackPollingIfNeeded();
+                    await this.checkScrapeCoverage();
+                    await this.loadMyScrapeSchedule();
                 } else {
                     await this.loadSuggestions();
                     await this.runRanker();
@@ -1287,6 +1626,177 @@ window.propertyAgentApp = function propertyAgentApp() {
                 const stats = await Api.getScrapeQueueStats();
                 this.queueStats = State.createDefaultQueueStats(stats);
             } catch (e) {}
+        },
+
+        async loadScrapeJobs() {
+            try {
+                const snap = await Api.getScrapeJobs();
+                await this.applyScrapeJobsSnapshot(snap);
+            } catch (e) {}
+        },
+
+        async applyScrapeJobsSnapshot(snap) {
+            if (!snap || typeof snap !== 'object') return;
+            const prevTracked = this.trackedMyJobId;
+            this.scrapeJobs = State.createDefaultScrapeJobsSnapshot(snap);
+            if (this.scrapeJobs.myJob && this.scrapeJobs.myJob.jobId) {
+                this.trackedMyJobId = this.scrapeJobs.myJob.jobId;
+            } else if (prevTracked) {
+                const doneJob = (this.scrapeJobs.recentCompleted || []).find(j => j && j.jobId === prevTracked);
+                if (doneJob) {
+                    this.trackedMyJobId = null;
+                    if (doneJob.status === 'COMPLETED') {
+                        if (typeof this.showToast === 'function') {
+                            this.showToast(`✓ Your queued scrape for ${doneJob.centerLocation} finished (+${doneJob.newlyIndexedCount || 0} new homes)`);
+                        }
+                        await this.loadSuggestions();
+                        await this.loadWorkflowSummary();
+                        await this.checkScrapeCoverage();
+                        await this.runRanker();
+                    }
+                }
+            }
+        },
+
+        async checkScrapeCoverage() {
+            if (this.coverageAbortController) {
+                try { this.coverageAbortController.abort(); } catch (e) {}
+            }
+            this.coverageAbortController = new AbortController();
+            try {
+                const res = await Api.checkScrapeCoverage(this.buildSanitizedFilters(), this.coverageAbortController.signal);
+                this.coverageStatus = State.createDefaultCoverageStatus(res);
+            } catch (e) {
+                if (e && e.name === 'AbortError') return;
+            }
+        },
+
+        isMyJobQueued() {
+            return Boolean(this.scrapeJobs && this.scrapeJobs.myJob && this.scrapeJobs.myJob.status === 'QUEUED');
+        },
+
+        isMyJobRunning() {
+            if (this.scrapeJobs && this.scrapeJobs.myJob && this.scrapeJobs.myJob.status === 'RUNNING') {
+                return true;
+            }
+            if (this.scrapeJob && this.scrapeJob.running) {
+                return !this.scrapeJobs || !this.scrapeJobs.activeJob || Boolean(this.scrapeJobs.activeJob.isMine);
+            }
+            return false;
+        },
+
+        canStopActiveBannerJob() {
+            return Boolean(this.isAdmin() || this.isMyJobRunning());
+        },
+
+        radiusExceedsUserCap() {
+            return Boolean(!this.isAdmin() && Number((this.filters && this.filters.radiusMiles) || 15) > 25);
+        },
+
+        canSubmitScrape() {
+            if (this.clearingDb || this.isMyJobQueued() || this.isMyJobRunning() || this.radiusExceedsUserCap()) {
+                return false;
+            }
+            if (!this.isAdmin() && this.coverageStatus && this.coverageStatus.covered && this.totalIndexedCount > 0) {
+                return false;
+            }
+            return true;
+        },
+
+        scrapeButtonLabel() {
+            if (this.isMyJobQueued()) {
+                return `⏳ Your Scrape Queued (#${this.scrapeJobs.myJob.queuePosition || 1})`;
+            }
+            if (this.isMyJobRunning()) {
+                return `🔄 Your Scrape Running (+${this.scrapeJob?.newlyIndexedCount || 0} • ${this.scrapeJob?.elapsedSeconds || 0}s)`;
+            }
+            if (this.radiusExceedsUserCap()) {
+                return '⚠ Radius > 25 mi (User Cap)';
+            }
+            if (!this.isAdmin() && this.coverageStatus && this.coverageStatus.covered && this.totalIndexedCount > 0) {
+                return '✓ Area Covered (Synced)';
+            }
+            if ((this.scrapeJob && this.scrapeJob.running) || (this.scrapeJobs && this.scrapeJobs.activeJob)) {
+                return `➕ Queue Widened Scrape (#${(this.scrapeJobs?.queuedCount || 0) + 1} in line)`;
+            }
+            return '🔄 Fetch New Listings (Background)';
+        },
+
+        async cancelMyQueuedJob(jobId) {
+            if (!jobId || this.cancellingQueueJob) return;
+            this.cancellingQueueJob = true;
+            try {
+                await Api.cancelScrapeQueueJob(jobId);
+                if (this.trackedMyJobId === jobId) {
+                    this.trackedMyJobId = null;
+                }
+                await this.loadScrapeJobs();
+                await this.loadScrapeStatus();
+                await this.checkScrapeCoverage();
+                if (typeof this.showToast === 'function') {
+                    this.showToast(`Cancelled scrape job #${jobId}`);
+                }
+            } catch (e) {
+                this.scrapeStatus = 'Failed to cancel queued scrape: ' + (e.message || 'error');
+            } finally {
+                this.cancellingQueueJob = false;
+            }
+        },
+
+        async loadMyScrapeSchedule() {
+            try {
+                this.myScrapeSchedule = await Api.getMyScrapeSchedule();
+            } catch (e) {}
+        },
+
+        async syncCurrentFiltersToDailySchedule() {
+            if (this.savingSchedule || this.radiusExceedsUserCap()) return;
+            this.savingSchedule = true;
+            this.scheduleStatusMsg = '';
+            try {
+                const f = this.buildSanitizedFilters();
+                this.myScrapeSchedule = await Api.saveMyScrapeSchedule({
+                    enabled: true,
+                    runHourUk: 4,
+                    centerLocation: f.centerLocation,
+                    radiusMiles: f.radiusMiles,
+                    portalProvider: f.portalProvider,
+                    propertyTypes: f.propertyTypes,
+                    maxPrice: f.maxPrice,
+                    minBedrooms: f.minBedrooms
+                });
+                this.scheduleStatusMsg = '✓ Daily 4:00 AM sweep synced to current scope';
+            } catch (e) {
+                this.scheduleStatusMsg = '⚠ ' + (e.message || 'Failed to save schedule');
+            } finally {
+                this.savingSchedule = false;
+            }
+        },
+
+        async toggleMyDailySchedule() {
+            if (this.savingSchedule || !this.myScrapeSchedule) return;
+            this.savingSchedule = true;
+            this.scheduleStatusMsg = '';
+            try {
+                const cur = this.myScrapeSchedule;
+                this.myScrapeSchedule = await Api.saveMyScrapeSchedule({
+                    enabled: !cur.enabled,
+                    runHourUk: cur.runHourUk || 4,
+                    centerLocation: cur.centerLocation || (this.filters && this.filters.centerLocation) || 'Glasgow Central',
+                    radiusMiles: cur.radiusMiles || 15.0,
+                    portalProvider: cur.portalProvider || 'all',
+                    propertyTypes: Array.isArray(cur.propertyTypes) ? cur.propertyTypes : ['Detached', 'Semi-Detached', 'Bungalow'],
+                    maxPrice: cur.maxPrice || 0,
+                    minBedrooms: cur.minBedrooms || 0
+                });
+                this.scheduleStatusMsg = this.myScrapeSchedule.enabled
+                    ? '✓ Daily 4:00 AM schedule resumed'
+                    : 'Paused personal daily schedule';
+            } catch (e) {
+                this.scheduleStatusMsg = '⚠ ' + (e.message || 'Failed to update schedule');
+            } finally {
+                this.savingSchedule = false;
+            }
         },
 
         async resumeQueue(includeFailed = false) {
@@ -1416,6 +1926,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.darkMode = !this.darkMode;
             this.applyTheme(this.darkMode);
             State.savePersistedTheme(this.darkMode ? 'dark' : 'light');
+            this.schedulePreferencesSave(400);
         },
 
         totalPages() {

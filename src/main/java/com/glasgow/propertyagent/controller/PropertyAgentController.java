@@ -2,8 +2,10 @@ package com.glasgow.propertyagent.controller;
 
 import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
+import com.glasgow.propertyagent.service.schedule.DailyScheduleConsolidator;
 import com.glasgow.propertyagent.service.schedule.PropertyDailyFetchScheduler;
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
+import com.glasgow.propertyagent.service.scraping.ScrapeJobCoordinator;
 import com.glasgow.propertyagent.service.scraping.ScrapeQueueService;
 import com.glasgow.propertyagent.service.app.HomeReportAnalyzerService;
 import com.glasgow.propertyagent.service.app.GlasgowSchoolAndAreaService;
@@ -22,7 +24,11 @@ import com.glasgow.propertyagent.model.RankedPropertyResponse;
 import com.glasgow.propertyagent.model.SearchFilterRequest;
 import com.glasgow.propertyagent.model.StationProfile;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
+import com.glasgow.propertyagent.security.CurrentUser;
+import com.glasgow.propertyagent.security.RequestUserContext;
 import jakarta.annotation.PreDestroy;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,6 +66,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -109,8 +116,14 @@ public class PropertyAgentController {
     // REF-05: Event-driven SSE subscriber pool (zero idle background timer polling)
     private final Set<SseEmitter> sseEmitters = ConcurrentHashMap.newKeySet();
     private final Deque<SseEmitter> sseEmitterOrder = new ConcurrentLinkedDeque<>();
+    private final Map<SseEmitter, CurrentUser> sseSubscribers = new ConcurrentHashMap<>();
     private final ExecutorService sseBroadcastExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sse-status-broadcaster");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ScheduledExecutorService sseKeepaliveScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "sse-keepalive-pinger");
         t.setDaemon(true);
         return t;
     });
@@ -119,7 +132,18 @@ public class PropertyAgentController {
     private volatile UkPostcodeGeocodingClient postcodeGeocodingClient;
     private volatile PriceHistoryService priceHistoryService;
     private volatile TransactionTemplate transactionTemplate;
+    private volatile ScrapeJobCoordinator scrapeJobCoordinator;
+    private volatile Runnable queueListenerUnsubscribe = () -> {};
     private volatile boolean autoResumeQueue = true;
+
+    @Autowired(required = false)
+    public void setScrapeJobCoordinator(ScrapeJobCoordinator scrapeJobCoordinator) {
+        this.queueListenerUnsubscribe.run();
+        this.scrapeJobCoordinator = scrapeJobCoordinator;
+        this.queueListenerUnsubscribe = scrapeJobCoordinator != null
+            ? scrapeJobCoordinator.subscribeQueueUpdates(this::broadcastQueueSnapshot)
+            : () -> {};
+    }
 
     @Value("${property-agent.scrape.auto-resume-queue:true}")
     public void setAutoResumeQueue(boolean autoResumeQueue) {
@@ -216,11 +240,31 @@ public class PropertyAgentController {
         if (this.scraperService != null) {
             this.scraperService.subscribeStatusUpdates(this::broadcastStatusSnapshot);
         }
+        this.sseKeepaliveScheduler.scheduleAtFixedRate(this::sendSseKeepalives, 30, 30, TimeUnit.SECONDS);
     }
 
     @PreDestroy
     public void shutdownSseBroadcaster() {
+        queueListenerUnsubscribe.run();
+        sseKeepaliveScheduler.shutdownNow();
         sseBroadcastExecutor.shutdownNow();
+    }
+
+    private void sendSseKeepalives() {
+        if (sseEmitters.isEmpty()) return;
+        for (SseEmitter emitter : List.copyOf(sseEmitters)) {
+            try {
+                emitter.send(SseEmitter.event().comment("keepalive"));
+            } catch (Exception ex) {
+                sseEmitters.remove(emitter);
+                sseEmitterOrder.remove(emitter);
+                sseSubscribers.remove(emitter);
+                try {
+                    emitter.complete();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
@@ -405,7 +449,8 @@ public class PropertyAgentController {
     }
 
     @PostMapping("/reconcile-metadata")
-    public ResponseEntity<Map<String, Object>> reconcileMetadataEndpoint() {
+    public ResponseEntity<Map<String, Object>> reconcileMetadataEndpoint(HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         if (embeddingService != null && embeddingService.isEmbeddingInProgress()) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                 "reconciledCount", 0,
@@ -629,12 +674,22 @@ public class PropertyAgentController {
      * REF-05: Pure event-driven Server-Sent Events (SSE) stream for live scraping & LLM reanalysis progress.
      */
     @GetMapping(value = "/scrape-events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter streamScrapeEvents() {
+    public SseEmitter streamScrapeEvents(HttpServletRequest request, HttpServletResponse response) {
+        if (response != null) {
+            response.setHeader("Cache-Control", "no-cache, no-transform");
+            response.setHeader("X-Accel-Buffering", "no");
+        }
+        CurrentUser subscriber = RequestUserContext.fromRequest(request);
         SseEmitter emitter = new SseEmitter(1_800_000L); // 30 minutes timeout
         try {
             emitter.send(SseEmitter.event()
                 .name("status")
                 .data(scraperService.getScrapeJobStatus(), MediaType.APPLICATION_JSON));
+            if (scrapeJobCoordinator != null) {
+                emitter.send(SseEmitter.event()
+                    .name("queue")
+                    .data(scrapeJobCoordinator.getQueueSnapshotForUser(subscriber), MediaType.APPLICATION_JSON));
+            }
         } catch (Exception e) {
             log.debug("Initial SSE scrape status send failed: {}", e.getMessage());
             try {
@@ -647,6 +702,7 @@ public class PropertyAgentController {
         Runnable removeEmitter = () -> {
             sseEmitters.remove(emitter);
             sseEmitterOrder.remove(emitter);
+            sseSubscribers.remove(emitter);
         };
         emitter.onCompletion(removeEmitter);
         emitter.onTimeout(() -> {
@@ -664,15 +720,57 @@ public class PropertyAgentController {
                 break;
             }
             sseEmitters.remove(oldest);
+            sseSubscribers.remove(oldest);
             try {
                 oldest.complete();
             } catch (Exception evictEx) {
                 log.debug("Evicted oldest SSE emitter completion notice: {}", evictEx.getMessage());
             }
         }
+        sseSubscribers.put(emitter, subscriber);
         sseEmitters.add(emitter);
         sseEmitterOrder.addLast(emitter);
         return emitter;
+    }
+
+    public void broadcastQueueSnapshot() {
+        if (sseEmitters.isEmpty() || scrapeJobCoordinator == null) return;
+        List<SseEmitter> snapshotEmitters = List.copyOf(sseEmitters);
+        Runnable pushTask = () -> {
+            List<CompletableFuture<Void>> sends = new ArrayList<>(snapshotEmitters.size());
+            for (SseEmitter emitter : snapshotEmitters) {
+                CurrentUser viewer = sseSubscribers.getOrDefault(emitter, CurrentUser.localAdmin());
+                ScrapeJobCoordinator.ScrapeJobsSnapshot payload = scrapeJobCoordinator.getQueueSnapshotForUser(viewer);
+                sends.add(CompletableFuture.runAsync(() -> {
+                    try {
+                        emitter.send(SseEmitter.event()
+                            .name("queue")
+                            .data(payload, MediaType.APPLICATION_JSON));
+                    } catch (Exception ex) {
+                        sseEmitters.remove(emitter);
+                        sseEmitterOrder.remove(emitter);
+                        sseSubscribers.remove(emitter);
+                        try {
+                            emitter.complete();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }));
+            }
+            try {
+                CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get(150, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        };
+        try {
+            sseBroadcastExecutor.submit(pushTask).get(200, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            log.debug("SSE queue broadcast note: {}", ex.getMessage());
+        }
     }
 
     @ExceptionHandler(AsyncRequestTimeoutException.class)
@@ -702,6 +800,7 @@ public class PropertyAgentController {
                     } catch (Exception ex) {
                         sseEmitters.remove(emitter);
                         sseEmitterOrder.remove(emitter);
+                        sseSubscribers.remove(emitter);
                         try {
                             emitter.complete();
                         } catch (Exception completeEx) {
@@ -729,7 +828,9 @@ public class PropertyAgentController {
     @PostMapping("/reanalyze-llm")
     public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> reanalyzeWithLlm(
             @RequestParam(defaultValue = "0") int limit,
-            @RequestParam(defaultValue = "false") boolean onlyFailed) {
+            @RequestParam(defaultValue = "false") boolean onlyFailed,
+            HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         if (limit < 0) {
             throw new IllegalArgumentException("limit must be >= 0");
         }
@@ -756,10 +857,17 @@ public class PropertyAgentController {
             .orElse(ResponseEntity.notFound().build());
     }
 
-    @PostMapping("/{listingId}/inspect")
     public ResponseEntity<RankedPropertyResponse> inspectProperty(
             @PathVariable String listingId,
             @Valid @RequestBody(required = false) SearchFilterRequest request) {
+        return inspectProperty(listingId, request, null);
+    }
+
+    @PostMapping("/{listingId}/inspect")
+    public ResponseEntity<RankedPropertyResponse> inspectProperty(
+            @PathVariable String listingId,
+            @Valid @RequestBody(required = false) SearchFilterRequest request,
+            HttpServletRequest httpRequest) {
         Optional<IndexedPropertyEntity> opt = repository.findById(listingId);
         if (opt.isEmpty()) {
             return ResponseEntity.notFound().build();
@@ -775,7 +883,8 @@ public class PropertyAgentController {
             && !effectiveRequest.secondTransportModes().isEmpty())
             ? effectiveRequest.secondTransportModes()
             : effectiveRequest.transportModes();
-        BuyerWorkflowState wf = buyerWorkflowService.loadStatesForListings(List.of(listingId))
+        String userId = RequestUserContext.fromRequest(httpRequest).userId();
+        BuyerWorkflowState wf = buyerWorkflowService.loadStatesForListings(userId, List.of(listingId))
             .getOrDefault(listingId, BuyerWorkflowState.empty());
         RankedPropertyResponse ranked = evaluateCandidate(
             entity, wf, effectiveRequest, hasSecondCommuter, effectiveSecondModes
@@ -839,7 +948,10 @@ public class PropertyAgentController {
     }
 
     @GetMapping("/logs")
-    public Map<String, Object> getRecentLogs(@RequestParam(defaultValue = "180") int lines) {
+    public Map<String, Object> getRecentLogs(
+            @RequestParam(defaultValue = "180") int lines,
+            HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         Path logFile = this.logFilePath;
         int targetLines = Math.min(500, Math.max(10, lines));
         List<String> tail = readTailLines(logFile, targetLines);
@@ -958,27 +1070,114 @@ public class PropertyAgentController {
     }
 
     @PostMapping("/cancel-job")
-    public ResponseEntity<Map<String, Object>> cancelJob() {
-        scraperService.cancelJob();
+    public ResponseEntity<Map<String, Object>> cancelJob(HttpServletRequest httpRequest) {
+        if (scrapeJobCoordinator != null) {
+            CurrentUser user = RequestUserContext.fromRequest(httpRequest);
+            scrapeJobCoordinator.cancelActiveJob(user);
+        } else {
+            scraperService.cancelJob();
+        }
         return ResponseEntity.ok(Map.of("message", "Background job cancellation requested."));
     }
 
     @PostMapping("/scrape")
-    public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> triggerScrape(@Valid @RequestBody SearchFilterRequest request) {
+    public ResponseEntity<?> triggerScrape(
+            @Valid @RequestBody SearchFilterRequest request,
+            @RequestParam(defaultValue = "false") boolean force,
+            HttpServletRequest httpRequest) {
         metadataCache.invalidateSuggestions();
         String provider = request.portalProvider() != null && !request.portalProvider().isBlank()
             ? request.portalProvider().trim().toLowerCase(Locale.ROOT)
             : "rightmove";
-        RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundScrape(
-            request.centerLocation(),
-            request.radiusMiles(),
-            provider,
-            request.propertyTypes(),
-            request.maxPrice(),
-            request.minBedrooms()
+
+        if (scrapeJobCoordinator == null) {
+            RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundScrape(
+                request.centerLocation(),
+                request.radiusMiles(),
+                provider,
+                request.propertyTypes(),
+                request.maxPrice(),
+                request.minBedrooms()
+            );
+            HttpStatus code = status.accepted() ? HttpStatus.ACCEPTED : HttpStatus.CONFLICT;
+            return ResponseEntity.status(code).body(status);
+        }
+
+        CurrentUser user = RequestUserContext.fromRequest(httpRequest);
+        ScrapeJobCoordinator.SubmitOutcome outcome = scrapeJobCoordinator.submitScrapeRequest(
+            user,
+            new ScrapeJobCoordinator.ScrapeSubmitRequest(
+                request.centerLocation(),
+                request.radiusMiles(),
+                provider,
+                request.propertyTypes(),
+                request.maxPrice(),
+                request.minBedrooms()
+            ),
+            force
         );
-        HttpStatus code = status.accepted() ? HttpStatus.ACCEPTED : HttpStatus.CONFLICT;
-        return ResponseEntity.status(code).body(status);
+        RightmoveScraperService.ScrapeJobStatus currentStatus = scraperService.getScrapeJobStatus();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = objectMapper.convertValue(currentStatus, LinkedHashMap.class);
+        body.put("accepted", outcome.accepted());
+        body.put("alreadyCovered", outcome.alreadyCovered());
+        body.put("userLimitReached", outcome.userLimitReached());
+        body.put("jobId", outcome.jobId());
+        body.put("queuePosition", outcome.queuePosition());
+        body.put("coveredAt", outcome.coveredAt());
+        body.put("coveredByLabel", outcome.coveredByLabel());
+        body.put("statusMessage", outcome.message());
+        body.put("queueSnapshot", outcome.queueSnapshot());
+        return ResponseEntity.status(outcome.httpStatus()).body(body);
+    }
+
+    @PostMapping("/scrape/coverage")
+    public ScrapeJobCoordinator.CoverageCheckResult checkScrapeCoverage(
+            @Valid @RequestBody SearchFilterRequest request,
+            HttpServletRequest httpRequest) {
+        CurrentUser user = RequestUserContext.fromRequest(httpRequest);
+        String provider = request.portalProvider() != null && !request.portalProvider().isBlank()
+            ? request.portalProvider().trim().toLowerCase(Locale.ROOT)
+            : "rightmove";
+        if (scrapeJobCoordinator == null) {
+            return new ScrapeJobCoordinator.CoverageCheckResult(
+                false, null, null, null, ScrapeJobCoordinator.USER_MAX_RADIUS_MILES,
+                !user.isAdmin() && request.radiusMiles() > ScrapeJobCoordinator.USER_MAX_RADIUS_MILES
+            );
+        }
+        return scrapeJobCoordinator.checkCoverage(
+            user,
+            new ScrapeJobCoordinator.ScrapeSubmitRequest(
+                request.centerLocation(),
+                request.radiusMiles(),
+                provider,
+                request.propertyTypes(),
+                request.maxPrice(),
+                request.minBedrooms()
+            )
+        );
+    }
+
+    @GetMapping("/scrape/jobs")
+    public ScrapeJobCoordinator.ScrapeJobsSnapshot getScrapeJobs(HttpServletRequest httpRequest) {
+        CurrentUser user = RequestUserContext.fromRequest(httpRequest);
+        if (scrapeJobCoordinator == null) {
+            return new ScrapeJobCoordinator.ScrapeJobsSnapshot(null, List.of(), 0, null, List.of());
+        }
+        return scrapeJobCoordinator.getQueueSnapshotForUser(user);
+    }
+
+    @DeleteMapping("/scrape/jobs/{jobId}")
+    public ResponseEntity<?> cancelQueuedOrRunningJob(
+            @PathVariable Long jobId,
+            HttpServletRequest httpRequest) {
+        CurrentUser user = RequestUserContext.fromRequest(httpRequest);
+        if (scrapeJobCoordinator == null) {
+            scraperService.cancelJob();
+            return ResponseEntity.ok(Map.of("cancelled", true, "jobId", jobId));
+        }
+        ScrapeJobCoordinator.AnonymizedJobView cancelled = scrapeJobCoordinator.cancelJob(user, jobId);
+        return ResponseEntity.ok(cancelled);
     }
 
     @GetMapping("/scrape/queue-stats")
@@ -988,7 +1187,9 @@ public class PropertyAgentController {
 
     @PostMapping("/scrape/resume")
     public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> resumeScrapeQueue(
-            @RequestParam(defaultValue = "false") boolean includeFailed) {
+            @RequestParam(defaultValue = "false") boolean includeFailed,
+            HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         metadataCache.invalidateSuggestions();
         RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundResumeQueue(includeFailed);
         if (!status.accepted()) {
@@ -1004,11 +1205,29 @@ public class PropertyAgentController {
         if (scheduler == null) {
             return ResponseEntity.ok(Map.of("enabled", false, "status", "Scheduler not initialized in this environment"));
         }
-        return ResponseEntity.ok(scheduler.getScheduleInfo());
+        PropertyDailyFetchScheduler.ScheduleInfo info = scheduler.getScheduleInfo();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = objectMapper.convertValue(info, LinkedHashMap.class);
+        List<DailyScheduleConsolidator.ConsolidatedSweep> sweeps = scheduler.previewConsolidatedSweeps();
+        List<Map<String, Object>> anonymizedSweeps = new ArrayList<>(sweeps.size());
+        for (DailyScheduleConsolidator.ConsolidatedSweep s : sweeps) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("centerLocation", s.centerLocation());
+            row.put("radiusMiles", s.radiusMiles());
+            row.put("portalProvider", s.portalProvider());
+            row.put("propertyTypes", s.propertyTypes());
+            row.put("maxPrice", s.maxPrice());
+            row.put("minBedrooms", s.minBedrooms());
+            row.put("mergedScheduleCount", s.mergedScheduleCount());
+            anonymizedSweeps.add(row);
+        }
+        body.put("consolidatedSweeps", anonymizedSweeps);
+        return ResponseEntity.ok(body);
     }
 
     @PostMapping("/scrape/schedule/trigger")
-    public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> triggerScheduledFetch() {
+    public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> triggerScheduledFetch(HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         if (scheduler == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
         }
@@ -1019,7 +1238,10 @@ public class PropertyAgentController {
     }
 
     @DeleteMapping("/clear")
-    public ResponseEntity<Map<String, Object>> clearAllProperties(@RequestParam(defaultValue = "false") boolean confirm) {
+    public ResponseEntity<Map<String, Object>> clearAllProperties(
+            @RequestParam(defaultValue = "false") boolean confirm,
+            HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         if (!confirm) {
             return ResponseEntity.badRequest().body(Map.of(
                 "status", "Pass ?confirm=true to clear database."
@@ -1059,6 +1281,9 @@ public class PropertyAgentController {
             }
             scraperService.clearAllDownloadedMedia();
             scraperService.clearScrapeQueue();
+            if (scrapeJobCoordinator != null) {
+                scrapeJobCoordinator.clearCoverageEnvelopes();
+            }
             scraperService.resetStateOnDatabaseClear();
 
             String msg = "Cleared " + countBefore + " properties and local downloaded images from PostgreSQL & disk (shortlist & Home Report notes preserved by listing ID).";
@@ -1074,7 +1299,10 @@ public class PropertyAgentController {
     }
 
     @PostMapping("/rank")
-    public List<RankedPropertyResponse> filterAndRank(@Valid @RequestBody SearchFilterRequest request) {
+    public List<RankedPropertyResponse> filterAndRank(
+            @Valid @RequestBody SearchFilterRequest request,
+            HttpServletRequest httpRequest) {
+        String userId = RequestUserContext.fromRequest(httpRequest).userId();
         List<String> allowedTypesLower = (request.propertyTypes() == null || request.propertyTypes().isEmpty())
             ? List.of()
             : request.propertyTypes().stream().map(t -> t.toLowerCase(Locale.ROOT)).toList();
@@ -1086,8 +1314,8 @@ public class PropertyAgentController {
         List<String> filterListingIds = null;
         if (isDedicatedWorkflowTab) {
             filterListingIds = "SHORTLISTED".equals(workflowTab)
-                ? buyerWorkflowService.getShortlistedListingIds()
-                : buyerWorkflowService.getHiddenListingIds();
+                ? buyerWorkflowService.getShortlistedListingIds(userId)
+                : buyerWorkflowService.getHiddenListingIds(userId);
             if (filterListingIds.isEmpty()) {
                 return List.of();
             }
@@ -1098,9 +1326,9 @@ public class PropertyAgentController {
             showAllInDb, allowedTypesLower, request.maxPrice(), request.minBedrooms(), filterListingIds
         );
 
-        // FEAT-05: Single batch query for buyer workflow & Home Report state across all candidates (zero N+1)
+        // FEAT-05: Single batch query for per-user buyer workflow & Home Report state across all candidates (zero N+1)
         List<String> candidateIds = candidates.stream().map(IndexedPropertyEntity::getListingId).toList();
-        Map<String, BuyerWorkflowState> workflowMap = buyerWorkflowService.loadStatesForListings(candidateIds);
+        Map<String, BuyerWorkflowState> workflowMap = buyerWorkflowService.loadStatesForListings(userId, candidateIds);
 
         return filterAndRankCandidates(request, candidates, workflowMap, totalInDb);
     }
@@ -1416,7 +1644,10 @@ public class PropertyAgentController {
     }
 
     @PostMapping("/embed-all")
-    public ResponseEntity<?> triggerEmbedAll(@RequestParam(defaultValue = "false") boolean force) {
+    public ResponseEntity<?> triggerEmbedAll(
+            @RequestParam(defaultValue = "false") boolean force,
+            HttpServletRequest httpRequest) {
+        RequestUserContext.requireAdmin(httpRequest);
         if (embeddingService.isEmbeddingInProgress()) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                     "status", "ALREADY_RUNNING",

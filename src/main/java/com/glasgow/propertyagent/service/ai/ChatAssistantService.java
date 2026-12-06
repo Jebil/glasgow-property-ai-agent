@@ -1,11 +1,13 @@
 package com.glasgow.propertyagent.service.ai;
 
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
+import com.glasgow.propertyagent.service.scraping.ScrapeJobCoordinator;
 import com.glasgow.propertyagent.service.app.ReadOnlySqlExecutor;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 import com.glasgow.propertyagent.service.app.StationCommuteService;
 
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
+import com.glasgow.propertyagent.security.CurrentUser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -81,6 +83,13 @@ public class ChatAssistantService {
     private final String chatModel;
     private final int chatNumCtx;
     private volatile Path logFilePath = Path.of("logs", "property-agent.log");
+    private final ThreadLocal<CurrentUser> activeChatUser = new ThreadLocal<>();
+    private volatile ScrapeJobCoordinator scrapeJobCoordinator;
+
+    @Autowired(required = false)
+    public void setScrapeJobCoordinator(ScrapeJobCoordinator scrapeJobCoordinator) {
+        this.scrapeJobCoordinator = scrapeJobCoordinator;
+    }
 
     public ChatAssistantService(
             OllamaApiClient ollama,
@@ -141,22 +150,74 @@ public class ChatAssistantService {
     // ------------------------------------------------------------------ chat loop
 
     public ChatResponse chat(ChatRequest request) {
-        return chatInternal(request, (eventType, payload) -> {}, () -> false, false);
+        CurrentUser threadUser = activeChatUser.get();
+        return chatInternal(
+            request,
+            threadUser != null ? threadUser : CurrentUser.localAdmin(),
+            (eventType, payload) -> {},
+            () -> false,
+            false
+        );
+    }
+
+    public ChatResponse chat(ChatRequest request, CurrentUser currentUser) {
+        if (currentUser == null || currentUser.isAdmin()) {
+            activeChatUser.set(currentUser != null ? currentUser : CurrentUser.localAdmin());
+            try {
+                return chat(request);
+            } finally {
+                activeChatUser.remove();
+            }
+        }
+        return chatInternal(request, currentUser, (eventType, payload) -> {}, () -> false, false);
     }
 
     public ChatResponse chat(ChatRequest request, ChatStreamListener streamListener) {
-        return chatInternal(request, streamListener, () -> false, streamListener != null);
+        CurrentUser threadUser = activeChatUser.get();
+        return chatInternal(
+            request,
+            threadUser != null ? threadUser : CurrentUser.localAdmin(),
+            streamListener,
+            () -> false,
+            streamListener != null
+        );
     }
 
     public ChatResponse chat(ChatRequest request, ChatStreamListener streamListener, BooleanSupplier isCancelled) {
-        return chatInternal(request, streamListener, isCancelled, streamListener != null);
+        CurrentUser threadUser = activeChatUser.get();
+        return chatInternal(
+            request,
+            threadUser != null ? threadUser : CurrentUser.localAdmin(),
+            streamListener,
+            isCancelled,
+            streamListener != null
+        );
+    }
+
+    public ChatResponse chat(
+            ChatRequest request,
+            CurrentUser currentUser,
+            ChatStreamListener streamListener,
+            BooleanSupplier isCancelled) {
+        if (currentUser == null || currentUser.isAdmin()) {
+            activeChatUser.set(currentUser != null ? currentUser : CurrentUser.localAdmin());
+            try {
+                return chat(request, streamListener, isCancelled);
+            } finally {
+                activeChatUser.remove();
+            }
+        }
+        return chatInternal(request, currentUser, streamListener, isCancelled, streamListener != null);
     }
 
     private ChatResponse chatInternal(
             ChatRequest request,
+            CurrentUser currentUser,
             ChatStreamListener streamListener,
             BooleanSupplier isCancelled,
             boolean allowStreaming) {
+        CurrentUser effectiveUser = currentUser != null ? currentUser : CurrentUser.localAdmin();
+        boolean isAdmin = effectiveUser.isAdmin();
         ChatStreamListener listener = streamListener != null ? streamListener : (t, p) -> {};
         BooleanSupplier cancelledCheck = isCancelled != null ? isCancelled : () -> false;
         boolean streamTokens = allowStreaming && ollama != null && ollama.isStreamingSupported();
@@ -222,7 +283,7 @@ public class ChatAssistantService {
                 JsonNode resp;
                 try {
                     resp = invokeChatRound(
-                        convo, allowToolsThisRound, streamTokens, cancelledCheck,
+                        convo, allowToolsThisRound, isAdmin, streamTokens, cancelledCheck,
                         listener, accumulatedThinking, thinkingStreamedThisRound, notice
                     );
                 } catch (Exception e) {
@@ -236,7 +297,7 @@ public class ChatAssistantService {
                         }
                         thinkingStreamedThisRound[0] = false;
                         resp = invokeChatRound(
-                            convo, false, streamTokens, cancelledCheck,
+                            convo, false, isAdmin, streamTokens, cancelledCheck,
                             listener, accumulatedThinking, thinkingStreamedThisRound, notice
                         );
                     } else {
@@ -308,7 +369,7 @@ public class ChatAssistantService {
                     listener.onEvent("tool", Map.of("name", name, "trace", traceEntry, "tool", traceEntry));
                     List<Map<String, Object>> top = (request == null || request.topResults() == null) ? List.of() : request.topResults();
                     long toolStartMs = System.currentTimeMillis();
-                    String result = executeTool(name, args, actions, top, latestUserMessage);
+                    String result = executeTool(name, args, actions, top, latestUserMessage, effectiveUser);
                     long toolMs = System.currentTimeMillis() - toolStartMs;
                     log.info("Chat tool '{}' completed in {}ms (args={}, resultChars={})",
                         name, toolMs, truncate(safeJson(args), 220), result.length());
@@ -350,6 +411,7 @@ public class ChatAssistantService {
     private JsonNode invokeChatRound(
             List<Map<String, Object>> convo,
             boolean withTools,
+            boolean isAdmin,
             boolean streamTokens,
             BooleanSupplier cancelledCheck,
             ChatStreamListener listener,
@@ -357,7 +419,7 @@ public class ChatAssistantService {
             boolean[] thinkingStreamedOut,
             String prefixNotice) {
         if (!streamTokens) {
-            return ollama.postChatJson(buildOllamaBody(convo, withTools, false));
+            return ollama.postChatJson(buildOllamaBody(convo, withTools, false, isAdmin));
         }
         StringBuilder visibleReply = new StringBuilder(prefixNotice != null ? prefixNotice : "");
         StringBuilder tagBuf = new StringBuilder();
@@ -378,7 +440,7 @@ public class ChatAssistantService {
             }
         };
 
-        JsonNode resp = ollama.postChatStream(buildOllamaBody(convo, withTools, true), consumer, cancelledCheck);
+        JsonNode resp = ollama.postChatStream(buildOllamaBody(convo, withTools, true, isAdmin), consumer, cancelledCheck);
         if (tagBuf.length() > 0) {
             flushStreamTagBuffer(tagBuf, inThink, visibleReply, accumulatedThinking, thinkingStreamedOut, listener, true);
         }
@@ -534,10 +596,10 @@ public class ChatAssistantService {
     }
 
     private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools) {
-        return buildOllamaBody(convo, withTools, false);
+        return buildOllamaBody(convo, withTools, false, true);
     }
 
-    private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools, boolean stream) {
+    private Map<String, Object> buildOllamaBody(List<Map<String, Object>> convo, boolean withTools, boolean stream, boolean includeAdminTools) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", chatModel);
         body.put("messages", convo);
@@ -547,7 +609,7 @@ public class ChatAssistantService {
         body.put("options", ollama != null
             ? ollama.buildChatOptions(0.3, 1200, chatNumCtx)
             : Map.of("num_ctx", chatNumCtx, "num_predict", 1200, "temperature", 0.3));
-        if (withTools) body.put("tools", toolDefinitions());
+        if (withTools) body.put("tools", toolDefinitions(includeAdminTools));
         return body;
     }
 
@@ -666,12 +728,17 @@ public class ChatAssistantService {
     }
 
     public List<Map<String, Object>> toolDefinitions() {
+        return toolDefinitions(true);
+    }
+
+    public List<Map<String, Object>> toolDefinitions(boolean includeAdminTools) {
         return ChatToolSchemaRegistry.buildToolDefinitions(
             stationCommuteService != null,
             sqlExecutor != null && sqlExecutor.isAvailable(),
             scraperService != null,
             buyerWorkflowService != null,
-            webClient != null && webClient.isEnabled()
+            webClient != null && webClient.isEnabled(),
+            includeAdminTools
         );
     }
 
@@ -684,19 +751,32 @@ public class ChatAssistantService {
     }
 
     public String executeTool(String name, Map<String, Object> args, List<Map<String, Object>> actions, List<Map<String, Object>> topResults, String userContextQuery) {
+        return executeTool(name, args, actions, topResults, userContextQuery, CurrentUser.localAdmin());
+    }
+
+    public String executeTool(
+            String name,
+            Map<String, Object> args,
+            List<Map<String, Object>> actions,
+            List<Map<String, Object>> topResults,
+            String userContextQuery,
+            CurrentUser currentUser) {
+        CurrentUser effectiveUser = currentUser != null ? currentUser : CurrentUser.localAdmin();
         try {
             return switch (name == null ? "" : name) {
                 case "search_properties" -> toolSearchProperties(args);
                 case "get_property" -> toolGetProperty(args, topResults);
                 case "get_property_evidence" -> toolGetPropertyEvidence(args, topResults, userContextQuery);
                 case "get_station_info" -> toolGetStationInfo(args);
-                case "get_logs" -> toolGetLogs(args);
+                case "get_logs" -> effectiveUser.isAdmin()
+                    ? toolGetLogs(args)
+                    : errorJson("Administrator role required to view server logs.");
                 case "apply_filters" -> toolApplyFilters(args, actions);
                 case "run_sql" -> toolRunSql(args);
-                case "trigger_fetch" -> toolTriggerFetch(args, actions);
-                case "get_job_status" -> toolGetJobStatus(args);
-                case "cancel_job" -> toolCancelJob(args);
-                case "update_buyer_workflow" -> toolUpdateBuyerWorkflow(args, actions, topResults);
+                case "trigger_fetch" -> toolTriggerFetch(args, actions, effectiveUser);
+                case "get_job_status" -> toolGetJobStatus(args, effectiveUser);
+                case "cancel_job" -> toolCancelJob(args, effectiveUser);
+                case "update_buyer_workflow" -> toolUpdateBuyerWorkflow(args, actions, topResults, effectiveUser);
                 case "open_property_in_ui" -> toolOpenPropertyInUi(args, actions, topResults);
                 case "clear_session" -> toolClearSession(args, actions);
                 case "web_search" -> toolWebSearch(args);
@@ -1128,8 +1208,10 @@ public class ChatAssistantService {
         }
     }
 
-    private String toolTriggerFetch(Map<String, Object> args, List<Map<String, Object>> actions) {
-        if (scraperService == null) return "{\"error\":\"Scraper service unavailable in this environment\"}";
+    private String toolTriggerFetch(Map<String, Object> args, List<Map<String, Object>> actions, CurrentUser effectiveUser) {
+        if (scraperService == null && scrapeJobCoordinator == null) {
+            return "{\"error\":\"Scraper service unavailable in this environment\"}";
+        }
         String center = str(args.get("center_location"));
         if (center.isBlank()) center = "Glasgow Central";
         double radius = Math.min(50.0, Math.max(0.5, doubleOr(args.get("radius_miles"), 15.0)));
@@ -1146,6 +1228,33 @@ public class ChatAssistantService {
         List<String> types = stringList(args.get("property_types"));
         int maxPrice = Math.max(0, intOr(args.get("max_price"), 0));
         int minBeds = Math.max(0, intOr(args.get("min_bedrooms"), 0));
+
+        if (scrapeJobCoordinator != null) {
+            ScrapeJobCoordinator.SubmitOutcome outcome = scrapeJobCoordinator.submitScrapeRequest(
+                effectiveUser,
+                new ScrapeJobCoordinator.ScrapeSubmitRequest(
+                    center, radius, provider, types.isEmpty() ? null : types, maxPrice, minBeds
+                ),
+                false
+            );
+            if (outcome.accepted()) {
+                Map<String, Object> action = new LinkedHashMap<>();
+                action.put("type", "fetch_started");
+                action.put("centerLocation", center);
+                action.put("radiusMiles", radius);
+                actions.add(action);
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("accepted", outcome.accepted());
+            out.put("alreadyCovered", outcome.alreadyCovered());
+            out.put("userLimitReached", outcome.userLimitReached());
+            out.put("jobId", outcome.jobId());
+            out.put("queuePosition", outcome.queuePosition());
+            out.put("statusMessage", outcome.message());
+            out.put("targetCenter", center);
+            out.put("targetRadiusMiles", radius);
+            return safeJson(out);
+        }
 
         RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundScrape(
             center, radius, provider, types.isEmpty() ? null : types, maxPrice, minBeds
@@ -1167,18 +1276,38 @@ public class ChatAssistantService {
         return safeJson(out);
     }
 
-    private String toolGetJobStatus(Map<String, Object> args) {
-        if (scraperService == null) return "{\"error\":\"Scraper service unavailable in this environment\"}";
+    private String toolGetJobStatus(Map<String, Object> args, CurrentUser effectiveUser) {
+        if (scraperService == null && scrapeJobCoordinator == null) {
+            return "{\"error\":\"Scraper service unavailable in this environment\"}";
+        }
+        if (scrapeJobCoordinator != null) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            if (scraperService != null) {
+                out.put("activeWorker", scraperService.getScrapeJobStatus());
+            }
+            out.put("queue", scrapeJobCoordinator.getQueueSnapshotForUser(effectiveUser));
+            return safeJson(out);
+        }
         return safeJson(scraperService.getScrapeJobStatus());
     }
 
-    private String toolCancelJob(Map<String, Object> args) {
+    private String toolCancelJob(Map<String, Object> args, CurrentUser effectiveUser) {
+        if (scrapeJobCoordinator != null) {
+            boolean cancelled = scrapeJobCoordinator.cancelActiveJob(effectiveUser);
+            return cancelled
+                ? "{\"status\":\"Cancellation requested for your active scrape job.\"}"
+                : "{\"status\":\"No active scrape job running.\"}";
+        }
         if (scraperService == null) return "{\"error\":\"Scraper service unavailable in this environment\"}";
         scraperService.cancelJob();
         return "{\"status\":\"Cancellation requested for active background scrape job.\"}";
     }
 
-    private String toolUpdateBuyerWorkflow(Map<String, Object> args, List<Map<String, Object>> actions, List<Map<String, Object>> topResults) {
+    private String toolUpdateBuyerWorkflow(
+            Map<String, Object> args,
+            List<Map<String, Object>> actions,
+            List<Map<String, Object>> topResults,
+            CurrentUser effectiveUser) {
         if (buyerWorkflowService == null) return "{\"error\":\"Buyer workflow service unavailable in this environment\"}";
         String rawId = str(args.get("listing_id"));
         if (rawId.isBlank()) rawId = str(args.get("property_number"));
@@ -1227,7 +1356,8 @@ public class ChatAssistantService {
             floorArea,
             councilTax.isBlank() ? null : councilTax
         );
-        BuyerWorkflowState updated = buyerWorkflowService.updateWorkflow(listingId, req);
+        String userId = effectiveUser != null ? effectiveUser.userId() : CurrentUser.LOCAL_ADMIN_ID;
+        BuyerWorkflowState updated = buyerWorkflowService.updateWorkflow(userId, listingId, req);
         Map<String, Object> action = new LinkedHashMap<>();
         action.put("type", "refresh_workflow");
         action.put("listingId", listingId);

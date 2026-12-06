@@ -16,6 +16,86 @@ window.PropertyAgentApi = (function () {
     }
 
     return {
+        getAuthStatus: function () {
+            return fetchJson('/api/auth/status');
+        },
+        localLogin: function (username, password) {
+            return fetchJson('/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: username, password: password })
+            });
+        },
+        localLogout: function () {
+            return fetchJson('/api/auth/logout', { method: 'POST' });
+        },
+        getCurrentUser: function () {
+            return fetchJson('/api/me');
+        },
+        getPreferences: function () {
+            return fetchJson('/api/me/preferences');
+        },
+        savePreferences: function (payload) {
+            return fetchJson('/api/me/preferences', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        },
+        getSavedStations: function () {
+            return fetchJson('/api/me/saved-stations');
+        },
+        createSavedStation: function (payload) {
+            return fetchJson('/api/me/saved-stations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        },
+        updateSavedStation: function (id, payload) {
+            return fetchJson('/api/me/saved-stations/' + encodeURIComponent(id), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        },
+        deleteSavedStation: function (id) {
+            return fetchJson('/api/me/saved-stations/' + encodeURIComponent(id), {
+                method: 'DELETE'
+            });
+        },
+        getMyScrapeSchedule: function () {
+            return fetchJson('/api/me/scrape-schedule');
+        },
+        saveMyScrapeSchedule: function (payload) {
+            return fetchJson('/api/me/scrape-schedule', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        },
+        getPropertyComments: function (listingId) {
+            return fetchJson('/api/properties/' + encodeURIComponent(listingId) + '/comments');
+        },
+        addPropertyComment: function (listingId, body) {
+            return fetchJson('/api/properties/' + encodeURIComponent(listingId) + '/comments', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ body: body })
+            });
+        },
+        updatePropertyComment: function (listingId, commentId, body) {
+            return fetchJson('/api/properties/' + encodeURIComponent(listingId) + '/comments/' + encodeURIComponent(commentId), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ body: body })
+            });
+        },
+        deletePropertyComment: function (listingId, commentId) {
+            return fetchJson('/api/properties/' + encodeURIComponent(listingId) + '/comments/' + encodeURIComponent(commentId), {
+                method: 'DELETE'
+            });
+        },
         getScrapeStatus: function () {
             return fetchJson('/api/properties/scrape-status');
         },
@@ -105,8 +185,9 @@ window.PropertyAgentApi = (function () {
                 signal: abortSignal
             });
         },
-        triggerScrape: async function (filters) {
-            const res = await fetch('/api/properties/scrape', {
+        triggerScrape: async function (filters, force) {
+            const url = '/api/properties/scrape' + (force ? '?force=true' : '');
+            const res = await fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(filters)
@@ -115,7 +196,24 @@ window.PropertyAgentApi = (function () {
             if (!res.ok && res.status !== 409) {
                 throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
             }
+            data._httpStatus = res.status;
             return data;
+        },
+        getScrapeJobs: function () {
+            return fetchJson('/api/properties/scrape/jobs');
+        },
+        checkScrapeCoverage: function (filters, abortSignal) {
+            return fetchJson('/api/properties/scrape/coverage', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(filters || {}),
+                signal: abortSignal
+            });
+        },
+        cancelScrapeQueueJob: function (jobId) {
+            return fetchJson('/api/properties/scrape/jobs/' + encodeURIComponent(jobId), {
+                method: 'DELETE'
+            });
         },
         reanalyzeLlm: async function (onlyFailed) {
             const url = '/api/properties/reanalyze-llm?limit=0&onlyFailed=' + (onlyFailed ? 'true' : 'false');

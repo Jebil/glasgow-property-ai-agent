@@ -1,7 +1,11 @@
 package com.glasgow.propertyagent.controller;
 
+import com.glasgow.propertyagent.security.CurrentUser;
+import com.glasgow.propertyagent.security.RequestUserContext;
 import com.glasgow.propertyagent.service.ai.ChatAssistantService;
 
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
@@ -14,6 +18,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,9 +39,18 @@ public class ChatController {
 
     private final ChatAssistantService chatService;
     private final Semaphore streamPermits = new Semaphore(MAX_CONCURRENT_STREAMS);
+    private final ConcurrentHashMap<String, Semaphore> userStreamPermits = new ConcurrentHashMap<>();
 
     public ChatController(ChatAssistantService chatService) {
         this.chatService = chatService;
+    }
+
+    private Semaphore tryAcquireUserPermitIfBounded(CurrentUser user) {
+        if (user == null || user.isAdmin()) {
+            return null;
+        }
+        Semaphore userSem = userStreamPermits.computeIfAbsent(user.userId(), k -> new Semaphore(1));
+        return userSem.tryAcquire() ? userSem : null;
     }
 
     private static String validateChatRequest(ChatAssistantService.ChatRequest request) {
@@ -59,13 +73,27 @@ public class ChatController {
     }
 
     @PostMapping
-    public ResponseEntity<?> chat(@RequestBody ChatAssistantService.ChatRequest request) {
+    public ResponseEntity<?> chat(
+            @RequestBody ChatAssistantService.ChatRequest request,
+            HttpServletRequest httpRequest) {
         String validationError = validateChatRequest(request);
         if (validationError != null) {
             log.warn("POST /api/chat rejected: {}", validationError);
             return ResponseEntity.badRequest().body(Map.of("error", validationError));
         }
+        CurrentUser currentUser = RequestUserContext.fromRequest(httpRequest);
+        Semaphore userPermit = null;
+        if (!currentUser.isAdmin()) {
+            userPermit = tryAcquireUserPermitIfBounded(currentUser);
+            if (userPermit == null) {
+                log.warn("POST /api/chat rejected: user '{}' already has an active chat request", currentUser.userId());
+                return ResponseEntity.status(429).body(Map.of(
+                    "error", "You already have an active AI chat request running — please wait for it to finish."
+                ));
+            }
+        }
         if (!streamPermits.tryAcquire()) {
+            if (userPermit != null) userPermit.release();
             log.warn("POST /api/chat rejected: too many concurrent chat requests (max {})", MAX_CONCURRENT_STREAMS);
             return ResponseEntity.status(429).body(Map.of(
                 "error", "Too many concurrent AI chat requests — please wait a moment and retry."
@@ -74,10 +102,10 @@ public class ChatController {
         try {
             int msgCount = request.messages().size();
             int topCount = request.topResults() == null ? 0 : request.topResults().size();
-            log.info("POST /api/chat received: messages={}, topResults={}, lastUserMsg='{}'",
-                msgCount, topCount, singleLinePreview(lastUserMessage(request), 200));
+            log.info("POST /api/chat received (user={}, role={}): messages={}, topResults={}, lastUserMsg='{}'",
+                currentUser.userId(), currentUser.role(), msgCount, topCount, singleLinePreview(lastUserMessage(request), 200));
             long startMs = System.currentTimeMillis();
-            ChatAssistantService.ChatResponse resp = chatService.chat(request);
+            ChatAssistantService.ChatResponse resp = chatService.chat(request, currentUser);
             long elapsed = System.currentTimeMillis() - startMs;
             log.info("POST /api/chat completed in {}ms: tools={}, actions={}, replyChars={}",
                 elapsed,
@@ -87,11 +115,19 @@ public class ChatController {
             return ResponseEntity.ok(resp);
         } finally {
             streamPermits.release();
+            if (userPermit != null) userPermit.release();
         }
     }
 
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter chatStream(@RequestBody ChatAssistantService.ChatRequest request) {
+    public SseEmitter chatStream(
+            @RequestBody ChatAssistantService.ChatRequest request,
+            HttpServletRequest httpRequest,
+            HttpServletResponse httpResponse) {
+        if (httpResponse != null) {
+            httpResponse.setHeader("Cache-Control", "no-cache, no-transform");
+            httpResponse.setHeader("X-Accel-Buffering", "no");
+        }
         SseEmitter emitter = new SseEmitter(180_000L);
         String validationError = validateChatRequest(request);
         if (validationError != null) {
@@ -107,7 +143,28 @@ public class ChatController {
             return emitter;
         }
 
+        CurrentUser currentUser = RequestUserContext.fromRequest(httpRequest);
+        Semaphore acquiredUserPermit = null;
+        if (!currentUser.isAdmin()) {
+            acquiredUserPermit = tryAcquireUserPermitIfBounded(currentUser);
+            if (acquiredUserPermit == null) {
+                log.warn("POST /api/chat/stream rejected: user '{}' already has an active stream", currentUser.userId());
+                try {
+                    String msg = "You already have an active AI chat stream running — please wait for it to finish.";
+                    emitter.send(SseEmitter.event()
+                        .name("error")
+                        .data(Map.of("error", msg, "message", msg), MediaType.APPLICATION_JSON));
+                } catch (Exception ex) {
+                    log.debug("SSE per-user concurrency error send failed: {}", ex.getMessage());
+                }
+                emitter.complete();
+                return emitter;
+            }
+        }
+        final Semaphore userPermitRef = acquiredUserPermit;
+
         if (!streamPermits.tryAcquire()) {
+            if (userPermitRef != null) userPermitRef.release();
             log.warn("POST /api/chat/stream rejected: too many concurrent streams (max {})", MAX_CONCURRENT_STREAMS);
             try {
                 String msg = "Too many concurrent AI chat streams — please wait a moment and retry.";
@@ -129,6 +186,9 @@ public class ChatController {
         Runnable releaseOnce = () -> {
             if (permitReleased.compareAndSet(false, true)) {
                 streamPermits.release();
+                if (userPermitRef != null) {
+                    userPermitRef.release();
+                }
             }
         };
         Runnable cancelWorker = () -> {
@@ -177,7 +237,7 @@ public class ChatController {
                 }
                 long startMs = System.currentTimeMillis();
                 try {
-                    chatService.chat(request, (eventType, payload) -> {
+                    chatService.chat(request, currentUser, (eventType, payload) -> {
                         if (cancelled.get() || completed.get()) return;
                         synchronized (emitterLock) {
                             if (cancelled.get() || completed.get()) return;

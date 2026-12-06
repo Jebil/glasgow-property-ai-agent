@@ -247,7 +247,15 @@ public class RightmoveScraperService {
         return startBackgroundScrape(centerLocation, radiusMiles, provider, null, 0, 0);
     }
 
-    public ScrapeJobStatus startBackgroundScrape(
+    private record NormalizedScrapeParams(
+        String centerLocation,
+        double radiusMiles,
+        String portalProvider,
+        List<String> propertyTypes,
+        String filterDesc
+    ) {}
+
+    private NormalizedScrapeParams normalizeScrapeParams(
             String centerLocation,
             double radiusMiles,
             String provider,
@@ -262,45 +270,119 @@ public class RightmoveScraperService {
         String resolvedProvider = ("all".equals(rawProvider) || "rightmove".equals(rawProvider) || "onthemarket".equals(rawProvider))
             ? rawProvider
             : "rightmove";
+        List<String> fPropertyTypes = propertyTypes != null
+            ? propertyTypes.stream().filter(t -> t != null && !t.isBlank()).toList()
+            : null;
+        StringBuilder filterDesc = new StringBuilder();
+        if (fPropertyTypes != null && !fPropertyTypes.isEmpty() && fPropertyTypes.size() < 5) {
+            filterDesc.append(" • types: ").append(String.join(", ", fPropertyTypes));
+        }
+        if (maxPrice > 0 && maxPrice < 5_000_000) {
+            filterDesc.append(String.format(Locale.ROOT, " • max: £%,d", maxPrice));
+        }
+        if (minBedrooms > 1) {
+            filterDesc.append(" • min beds: ").append(minBedrooms);
+        }
+        return new NormalizedScrapeParams(resolvedCenter, resolvedRadius, resolvedProvider, fPropertyTypes, filterDesc.toString());
+    }
+
+    private ScrapeJobStatus executeManagedScrapeBody(
+            NormalizedScrapeParams params,
+            int maxPrice,
+            int minBedrooms) {
+        boolean finished = false;
+        try {
+            stateTracker.beginScrapeJob(params.centerLocation(), params.radiusMiles(), params.portalProvider(), params.filterDesc());
+            ScrapePassResult result = scrapeAndIndexProperties(
+                params.centerLocation(), params.radiusMiles(), params.portalProvider(),
+                params.propertyTypes(), maxPrice, minBedrooms
+            );
+            if (stateTracker.isCancelRequested()) {
+                stateTracker.cancelCompleteJob("Cancelled background fetch", "Cancelled: " + result.statusMessage());
+            } else {
+                stateTracker.completeJob("Completed background fetch & local indexing", result.statusMessage());
+            }
+            finished = true;
+            return stateTracker.getSnapshot();
+        } catch (Throwable t) {
+            log.error("Background scrape & indexing job failed: {}", t.getMessage(), t);
+            stateTracker.failJob("Background fetch encountered an error: ", t.getMessage());
+            finished = true;
+            return stateTracker.getSnapshot();
+        } finally {
+            if (!finished) {
+                stateTracker.releaseJobLock();
+            }
+        }
+    }
+
+    /**
+     * Milestone 3: Synchronously executes a lock-protected scrape pass for the single serial outer queue dispatcher.
+     */
+    public ScrapeJobStatus runManagedScrapeSynchronously(
+            String centerLocation,
+            double radiusMiles,
+            String provider,
+            List<String> propertyTypes,
+            int maxPrice,
+            int minBedrooms) {
+        NormalizedScrapeParams params = normalizeScrapeParams(centerLocation, radiusMiles, provider, propertyTypes, maxPrice, minBedrooms);
+        if (!stateTracker.tryAcquireJobLock()) {
+            String rejectMsg = String.format(Locale.ROOT,
+                "Background job (%s for '%s', %.1f mi) is already running — cannot start managed scrape.",
+                stateTracker.getJobType(), stateTracker.getTargetCenter(), stateTracker.getTargetRadiusMiles());
+            log.warn("Rejected synchronous scrape pass (requested center='{}', radius={} mi): {}",
+                params.centerLocation(), params.radiusMiles(), rejectMsg);
+            return stateTracker.buildRejectedSnapshot(rejectMsg);
+        }
+        return executeManagedScrapeBody(params, maxPrice, minBedrooms);
+    }
+
+    public ScrapeJobStatus startBackgroundScrape(
+            String centerLocation,
+            double radiusMiles,
+            String provider,
+            List<String> propertyTypes,
+            int maxPrice,
+            int minBedrooms) {
+        NormalizedScrapeParams params = normalizeScrapeParams(centerLocation, radiusMiles, provider, propertyTypes, maxPrice, minBedrooms);
 
         if (!stateTracker.tryAcquireJobLock()) {
             String rejectMsg = String.format(Locale.ROOT,
                 "Background job (%s for '%s', %.1f mi) is already running — parallel fetches and queueing are disabled. Please wait for it to finish.",
                 stateTracker.getJobType(), stateTracker.getTargetCenter(), stateTracker.getTargetRadiusMiles());
-            log.warn("Rejected parallel scrape request (requested center='{}', radius={} mi): {}", resolvedCenter, resolvedRadius, rejectMsg);
+            log.warn("Rejected parallel scrape request (requested center='{}', radius={} mi): {}",
+                params.centerLocation(), params.radiusMiles(), rejectMsg);
             return stateTracker.buildRejectedSnapshot(rejectMsg);
         }
 
         boolean handedOffToWorker = false;
         try {
-            final List<String> fPropertyTypes = propertyTypes != null
-                ? propertyTypes.stream().filter(t -> t != null && !t.isBlank()).toList()
-                : null;
-            StringBuilder filterDesc = new StringBuilder();
-            if (fPropertyTypes != null && !fPropertyTypes.isEmpty() && fPropertyTypes.size() < 5) {
-                filterDesc.append(" • types: ").append(String.join(", ", fPropertyTypes));
-            }
-            if (maxPrice > 0 && maxPrice < 5_000_000) {
-                filterDesc.append(String.format(Locale.ROOT, " • max: £%,d", maxPrice));
-            }
-            if (minBedrooms > 1) {
-                filterDesc.append(" • min beds: ").append(minBedrooms);
-            }
-
-            ScrapeJobStatus initialSnapshot = stateTracker.beginScrapeJob(resolvedCenter, resolvedRadius, resolvedProvider, filterDesc.toString());
+            ScrapeJobStatus initialSnapshot = stateTracker.beginScrapeJob(
+                params.centerLocation(), params.radiusMiles(), params.portalProvider(), params.filterDesc()
+            );
 
             Thread.ofVirtual().name("bg-property-scraper").start(() -> {
+                boolean finished = false;
                 try {
                     ScrapePassResult result = scrapeAndIndexProperties(
-                        resolvedCenter, resolvedRadius, resolvedProvider, fPropertyTypes, maxPrice, minBedrooms);
+                        params.centerLocation(), params.radiusMiles(), params.portalProvider(),
+                        params.propertyTypes(), maxPrice, minBedrooms
+                    );
                     if (stateTracker.isCancelRequested()) {
                         stateTracker.cancelCompleteJob("Cancelled background fetch", "Cancelled: " + result.statusMessage());
                     } else {
                         stateTracker.completeJob("Completed background fetch & local indexing", result.statusMessage());
                     }
+                    finished = true;
                 } catch (Throwable t) {
                     log.error("Background scrape & indexing job failed: {}", t.getMessage(), t);
                     stateTracker.failJob("Background fetch encountered an error: ", t.getMessage());
+                    finished = true;
+                } finally {
+                    if (!finished) {
+                        stateTracker.releaseJobLock();
+                    }
                 }
             });
             handedOffToWorker = true;

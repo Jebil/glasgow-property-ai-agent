@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -41,6 +42,25 @@ public class ReadOnlySqlExecutor {
             + "pg_advisory_\\w*|pg_try_advisory_\\w*|pg_rotate_logfile|pg_logfile_rotate|"
             + "(?:database|table|query|cursor|schema)_to_xml\\w*|"
             + "set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_stat_file)\\b");
+
+    private static final Set<String> PRIVATE_OR_SYSTEM_TABLES = Set.of(
+        "app_users",
+        "user_property_state",
+        "user_property_comments",
+        "user_preferences",
+        "user_saved_stations",
+        "scrape_job_requests",
+        "scrape_coverage_envelopes",
+        "user_scrape_schedules",
+        "flyway_schema_history",
+        "information_schema",
+        "pg_catalog"
+    );
+
+    private static final Pattern RESTRICTED_TABLE_PATTERN = Pattern.compile(
+        "\\b(app_users|user_property_state|user_property_comments|user_preferences|"
+            + "user_saved_stations|scrape_job_requests|scrape_coverage_envelopes|"
+            + "user_scrape_schedules|flyway_schema_history|information_schema|pg_catalog)\\b");
 
     public record QueryResult(List<String> columns, List<List<Object>> rows, boolean truncated, long elapsedMs) {}
 
@@ -216,6 +236,10 @@ public class ReadOnlySqlExecutor {
         }
         java.util.regex.Matcher m = FORBIDDEN.matcher(code);
         if (m.find()) throw new IllegalArgumentException("Forbidden keyword/function in read-only query: " + m.group(1));
+        java.util.regex.Matcher restricted = RESTRICTED_TABLE_PATTERN.matcher(code);
+        if (restricted.find()) {
+            throw new IllegalArgumentException("Access to restricted or private table is not allowed: " + restricted.group(1));
+        }
         return s;
     }
 
@@ -309,7 +333,7 @@ public class ReadOnlySqlExecutor {
             }
             StringBuilder sb = new StringBuilder();
             for (Map.Entry<String, List<String>> e : tables.entrySet()) {
-                if (e.getKey().equals("flyway_schema_history")) continue;
+                if (PRIVATE_OR_SYSTEM_TABLES.contains(e.getKey().toLowerCase(Locale.ROOT))) continue;
                 sb.append("- ").append(e.getKey()).append("(").append(String.join(", ", e.getValue())).append(")");
                 try (ResultSet rs = st.executeQuery("SELECT count(*) FROM \"" + e.getKey().replace("\"", "") + "\"")) {
                     if (rs.next()) sb.append("  -- ").append(rs.getLong(1)).append(" rows");

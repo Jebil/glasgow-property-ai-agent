@@ -1,6 +1,7 @@
 package com.glasgow.propertyagent.repository;
 
 import com.glasgow.propertyagent.entity.UserPropertyStateEntity;
+import com.glasgow.propertyagent.entity.UserPropertyStateId;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -11,9 +12,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 @Repository
-public interface UserPropertyStateRepository extends JpaRepository<UserPropertyStateEntity, String> {
+public interface UserPropertyStateRepository extends JpaRepository<UserPropertyStateEntity, UserPropertyStateId> {
 
     interface WorkflowSummaryProjection {
         long getShortlistedCount();
@@ -21,27 +23,31 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
         long getHomeReportCount();
     }
 
-    List<UserPropertyStateEntity> findAllByListingIdIn(Collection<String> listingIds);
+    List<UserPropertyStateEntity> findAllByUserIdAndListingIdIn(String userId, Collection<String> listingIds);
+
+    Optional<UserPropertyStateEntity> findByUserIdAndListingId(String userId, String listingId);
 
     @Query("""
         SELECT COALESCE(SUM(CASE WHEN u.shortlisted = true AND u.hidden = false THEN 1 ELSE 0 END), 0) AS shortlistedCount,
                COALESCE(SUM(CASE WHEN u.hidden = true THEN 1 ELSE 0 END), 0) AS hiddenCount,
                COALESCE(SUM(CASE WHEN u.homeReportValuationGbp IS NOT NULL THEN 1 ELSE 0 END), 0) AS homeReportCount
         FROM UserPropertyStateEntity u
+        WHERE u.userId = :userId
         """)
-    WorkflowSummaryProjection fetchWorkflowSummaryCounts();
+    WorkflowSummaryProjection fetchWorkflowSummaryCounts(@Param("userId") String userId);
 
     /**
-     * Atomic ON CONFLICT upsert preventing duplicate-key races when two workflow updates arrive concurrently (B4-11).
+     * Atomic ON CONFLICT upsert scoped to (user_id, listing_id) preventing duplicate-key races across concurrent updates.
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query(nativeQuery = true, value = """
         INSERT INTO user_property_state (
-            listing_id, shortlisted, hidden, viewing_status, viewing_notes,
+            user_id, listing_id, shortlisted, hidden, viewing_status, viewing_notes,
             home_report_valuation_gbp, floor_area_sqm, council_tax_band, updated_at
         )
         VALUES (
+            :userId,
             :listingId,
             COALESCE(:shortlisted, false),
             COALESCE(:hidden, false),
@@ -52,7 +58,7 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
             :councilTaxBand,
             :updatedAt
         )
-        ON CONFLICT (listing_id) DO UPDATE SET
+        ON CONFLICT (user_id, listing_id) DO UPDATE SET
             shortlisted = CASE
                 WHEN :shortlisted IS NOT NULL THEN :shortlisted
                 WHEN :hidden = true THEN false
@@ -71,6 +77,7 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
             updated_at = :updatedAt
         """)
     int upsertWorkflowStateAtomic(
+        @Param("userId") String userId,
         @Param("listingId") String listingId,
         @Param("shortlisted") Boolean shortlisted,
         @Param("hidden") Boolean hidden,
@@ -90,18 +97,18 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
     @Transactional
     @Query(nativeQuery = true, value = """
         INSERT INTO user_property_state (
-            listing_id, shortlisted, hidden, viewing_status,
+            user_id, listing_id, shortlisted, hidden, viewing_status,
             home_report_valuation_gbp, floor_area_sqm, council_tax_band,
             hr_energy_band, hr_category1_count, hr_category2_count, hr_category3_count,
             hr_repair_warnings_json, hr_summary, updated_at
         )
         VALUES (
-            :listingId, false, false, 'NONE',
+            :userId, :listingId, false, false, 'NONE',
             :hrVal, :floorSqm, :councilTaxBand,
             :hrEnergyBand, :cat1, :cat2, :cat3,
             :warningsJson, :hrSummary, :updatedAt
         )
-        ON CONFLICT (listing_id) DO UPDATE SET
+        ON CONFLICT (user_id, listing_id) DO UPDATE SET
             home_report_valuation_gbp = COALESCE(:hrVal, user_property_state.home_report_valuation_gbp),
             floor_area_sqm = COALESCE(:floorSqm, user_property_state.floor_area_sqm),
             council_tax_band = COALESCE(:councilTaxBand, user_property_state.council_tax_band),
@@ -114,6 +121,7 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
             updated_at = :updatedAt
         """)
     int upsertHomeReportAnalysisAtomic(
+        @Param("userId") String userId,
         @Param("listingId") String listingId,
         @Param("hrVal") Integer hrVal,
         @Param("floorSqm") Double floorSqm,
@@ -127,11 +135,11 @@ public interface UserPropertyStateRepository extends JpaRepository<UserPropertyS
         @Param("updatedAt") Instant updatedAt
     );
 
-    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.shortlisted = true AND u.hidden = false")
-    List<String> findShortlistedListingIds();
+    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.userId = :userId AND u.shortlisted = true AND u.hidden = false")
+    List<String> findShortlistedListingIds(@Param("userId") String userId);
 
-    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.hidden = true")
-    List<String> findHiddenListingIds();
+    @Query("SELECT u.listingId FROM UserPropertyStateEntity u WHERE u.userId = :userId AND u.hidden = true")
+    List<String> findHiddenListingIds(@Param("userId") String userId);
 
     long countByShortlistedTrueAndHiddenFalse();
 

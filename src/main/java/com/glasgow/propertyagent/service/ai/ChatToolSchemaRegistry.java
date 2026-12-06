@@ -25,6 +25,23 @@ public final class ChatToolSchemaRegistry {
             boolean includeScraperTools,
             boolean includeBuyerWorkflowTool,
             boolean includeWebTools) {
+        return buildToolDefinitions(
+            includeStationTools,
+            includeSqlTool,
+            includeScraperTools,
+            includeBuyerWorkflowTool,
+            includeWebTools,
+            true
+        );
+    }
+
+    public static List<Map<String, Object>> buildToolDefinitions(
+            boolean includeStationTools,
+            boolean includeSqlTool,
+            boolean includeScraperTools,
+            boolean includeBuyerWorkflowTool,
+            boolean includeWebTools,
+            boolean includeAdminTools) {
         List<Map<String, Object>> tools = new ArrayList<>();
 
         tools.add(tool("search_properties",
@@ -62,12 +79,14 @@ public final class ChatToolSchemaRegistry {
                 List.of("station_name")));
         }
 
-        tools.add(tool("get_logs",
-            "Read recent application log lines (from ./logs/property-agent.log). Useful to check errors, scrape events, transit lookups, or background worker activity.",
-            Map.of(
-                "lines", prop("integer", "Number of lines to return (default 80, max 250)"),
-                "filter", prop("string", "Case-insensitive substring filter, e.g. 'error', 'scrape', 'ollama', 'vision', 'parking'")
-            ), List.of()));
+        if (includeAdminTools) {
+            tools.add(tool("get_logs",
+                "Read recent application log lines (from ./logs/property-agent.log). Useful to check errors, scrape events, transit lookups, or background worker activity.",
+                Map.of(
+                    "lines", prop("integer", "Number of lines to return (default 80, max 250)"),
+                    "filter", prop("string", "Case-insensitive substring filter, e.g. 'error', 'scrape', 'ollama', 'vision', 'parking'")
+                ), List.of()));
+        }
 
         Map<String, Object> filterProps = new LinkedHashMap<>();
         filterProps.put("maxPrice", prop("integer", "Max price GBP"));

@@ -19,7 +19,7 @@ public class WebMvcConfig implements WebMvcConfigurer {
         }
         registry.addResourceHandler("/property-media/**")
                 .addResourceLocations(mediaDirUri)
-                .setCacheControl(CacheControl.maxAge(7, TimeUnit.DAYS).cachePublic());
+                .setCacheControl(CacheControl.maxAge(7, TimeUnit.DAYS).cachePrivate());
 
         registry.addResourceHandler("/vendor/**")
                 .addResourceLocations("classpath:/static/vendor/")

@@ -1,15 +1,22 @@
 package com.glasgow.propertyagent.entity;
 
+import com.glasgow.propertyagent.security.CurrentUser;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.IdClass;
 import jakarta.persistence.Table;
 
 import java.time.Instant;
 
 @Entity
+@IdClass(UserPropertyStateId.class)
 @Table(name = "user_property_state")
 public class UserPropertyStateEntity {
+
+    @Id
+    @Column(name = "user_id", nullable = false, length = 64)
+    private String userId = CurrentUser.LOCAL_ADMIN_ID;
 
     @Id
     @Column(name = "listing_id", nullable = false)
@@ -58,6 +65,11 @@ public class UserPropertyStateEntity {
     private Instant updatedAt = Instant.now();
 
     public UserPropertyStateEntity() {}
+
+    public String getUserId() { return userId; }
+    public void setUserId(String userId) {
+        this.userId = (userId == null || userId.isBlank()) ? CurrentUser.LOCAL_ADMIN_ID : userId;
+    }
 
     public String getListingId() { return listingId; }
     public void setListingId(String listingId) { this.listingId = listingId; }
