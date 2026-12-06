@@ -6,26 +6,41 @@ Step-by-step production configuration guide for exposing the **Glasgow Property 
 
 ## Prerequisites
 
-- A domain added to your Cloudflare account with DNS managed by Cloudflare (for example, `yourdomain.com`).
+- A domain added to your Cloudflare account with DNS managed by Cloudflare (for example, `jebilkuruvila.online` or `yourdomain.com`).
 - **Cloudflare Zero Trust Free plan** activated at `https://one.dash.cloudflare.com/` (`\$0/month` for up to 50 Access users; Cloudflare may require a payment method on file for anti-abuse verification).
-- A chosen public hostname, e.g., `homes.yourdomain.com`.
+- A chosen public hostname, e.g., `homes.jebilkuruvila.online` (or `homes.yourdomain.com`).
 
 ---
 
-## Step 1 — Create the Cloudflare Tunnel & Install `cloudflared` (Windows)
+## Step 1 — Create the Cloudflare Tunnel & Install `cloudflared`
 
 1. Open **Cloudflare Zero Trust Dashboard** (`one.dash.cloudflare.com`) → **Networks** → **Tunnels** → **Create a tunnel**.
-2. Choose **Cloudflared** → name the tunnel (e.g. `glasgow-homes-pc`) → click **Save tunnel**.
-3. On **Install and run a connector**, choose **Windows (64-bit)**:
-   - Open an **Administrator PowerShell** and install `cloudflared`:
-     ```powershell
-     winget install --id Cloudflare.cloudflared
-     ```
-   - Run the exact service installation command displayed in the Cloudflare dashboard (it embeds your unique tunnel token):
-     ```powershell
-     cloudflared.exe service install <YOUR_TUNNEL_TOKEN>
-     ```
-   - Verify on the Cloudflare dashboard that the connector status changes to **HEALTHY**. Running as a Windows service starts the tunnel automatically across reboots.
+2. Choose **Cloudflared** → name the tunnel (e.g. `glasgow-homes-aws` or `glasgow-homes-pc`) → click **Save tunnel**.
+3. On **Install and run a connector**, pick the OS where the Spring Boot app runs:
+
+### Option A — Ubuntu / AWS EC2 (Recommended for Option 3 Hybrid)
+Running `cloudflared` on EC2 creates an outbound-only tunnel so your AWS Security Group needs **zero open inbound ports** (`:22`, `:80`, `:443` can all stay closed):
+```bash
+# Add Cloudflare's apt repository (Ubuntu 24.04 Noble / 22.04 Jammy)
+sudo mkdir -p --mode=0755 /usr/share/keyrings
+curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflared.list
+
+sudo apt-get update && sudo apt-get install -y cloudflared
+sudo cloudflared service install <YOUR_TUNNEL_TOKEN>
+```
+Verify on the Cloudflare dashboard that the connector status changes to **HEALTHY**.
+
+### Option B — Windows (Local PC Hosting)
+- Open an **Administrator PowerShell** and install `cloudflared`:
+  ```powershell
+  winget install --id Cloudflare.cloudflared
+  ```
+- Run the exact service installation command displayed in the Cloudflare dashboard (it embeds your unique tunnel token):
+  ```powershell
+  cloudflared.exe service install <YOUR_TUNNEL_TOKEN>
+  ```
+- Verify on the Cloudflare dashboard that the connector status changes to **HEALTHY**. Running as a Windows service starts the tunnel automatically across reboots.
 
 ---
 
