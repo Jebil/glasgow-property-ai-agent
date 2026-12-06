@@ -16,5 +16,8 @@ logs/
 *.log
 logFile_IS_UNDEFINED
 /data/
+/tools/
+/models/
+*.gguf
 *.bin
 

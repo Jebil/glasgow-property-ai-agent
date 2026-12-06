@@ -1,6 +1,7 @@
 package com.glasgow.propertyagent.service.app;
 
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
+import com.glasgow.propertyagent.entity.ScrapeQueueEntity;
 import com.glasgow.propertyagent.model.ExtractedPropertyMetadata;
 import com.glasgow.propertyagent.model.StationProfile;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
@@ -12,6 +13,7 @@ import com.glasgow.propertyagent.service.scraping.PortalListingCandidate;
 import com.glasgow.propertyagent.service.scraping.PropertyMediaService;
 import com.glasgow.propertyagent.service.scraping.RightmovePortalClient;
 import com.glasgow.propertyagent.service.scraping.ScrapeJobStateTracker;
+import com.glasgow.propertyagent.service.scraping.ScrapeQueueService;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +63,26 @@ public class PropertyIngestionPipeline {
     private static final Pattern POSTCODE_PATTERN = Pattern.compile("\\b([A-Z]{1,2}[0-9][0-9A-Z]?\\s*[0-9][A-Z]{2})\\b", Pattern.CASE_INSENSITIVE);
     private static final int PIPELINE_QUEUE_CAPACITY = 3;
 
+    public record DiscoveredCandidate(
+        PortalListingCandidate item,
+        StationCommuteService.NearestStationMatch stationMatch,
+        Function<PortalListingCandidate, PortalListingCandidate.DetailEnrichment> detailFetcher,
+        String corridorName,
+        int corridorIdx,
+        int totalCorridors,
+        int humanPage
+    ) {}
+
+    public record PageCollectOutcome(
+        List<DiscoveredCandidate> discovered,
+        int itemsOnPage,
+        int unseenInCorridorOnPage,
+        int reportedTotalResults,
+        int minPricedOnPage,
+        int maxPricedOnPage,
+        boolean reachedEnd
+    ) {}
+
     public record PageParseOutcome(
         int newlyIndexed,
         int itemsOnPage,
@@ -78,7 +100,9 @@ public class PropertyIngestionPipeline {
         String corridorName,
         int corridorIdx,
         int totalCorridors,
-        int humanPage
+        int humanPage,
+        int queueIndex,
+        int queueTotal
     ) {}
 
     private record PreparedReanalysis(
@@ -146,6 +170,7 @@ public class PropertyIngestionPipeline {
     private final Queue<CompletableFuture<Void>> pendingEmbeddings = new ConcurrentLinkedQueue<>();
     private volatile PriceHistoryService priceHistoryService;
     private volatile TransactionTemplate transactionTemplate;
+    private volatile ScrapeQueueService scrapeQueueService;
 
     @Autowired(required = false)
     public void setPriceHistoryService(PriceHistoryService priceHistoryService) {
@@ -155,6 +180,37 @@ public class PropertyIngestionPipeline {
     @Autowired(required = false)
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
         this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+    }
+
+    @Autowired(required = false)
+    public void setScrapeQueueService(ScrapeQueueService scrapeQueueService) {
+        this.scrapeQueueService = scrapeQueueService;
+    }
+
+    public DiscoveredCandidate hydrateQueuedCandidate(ScrapeQueueEntity row) {
+        if (row == null || scrapeQueueService == null) {
+            return null;
+        }
+        PortalListingCandidate item = scrapeQueueService.deserializeCandidate(row);
+        if (item == null || item.listingId() == null || item.listingId().isBlank()) {
+            scrapeQueueService.markFailed(row.getListingId(), "Malformed queued candidate JSON");
+            return null;
+        }
+        StationCommuteService.NearestStationMatch stationMatch =
+            stationService.resolveNearestStation(item.latitude(), item.longitude(), item.address());
+        Function<PortalListingCandidate, PortalListingCandidate.DetailEnrichment> fetcher =
+            "ONTHEMARKET".equalsIgnoreCase(row.getPortal())
+                ? otmClient::fetchDetail
+                : rightmoveClient::fetchDetail;
+        return new DiscoveredCandidate(
+            item,
+            stationMatch,
+            fetcher,
+            row.getCorridorName() != null ? row.getCorridorName() : "",
+            Math.max(1, row.getCorridorIdx()),
+            Math.max(1, row.getTotalCorridors()),
+            Math.max(1, row.getHumanPage())
+        );
     }
 
     public PropertyIngestionPipeline(
@@ -603,6 +659,251 @@ public class PropertyIngestionPipeline {
             return producerError.get();
         }
 
+        public PageCollectOutcome collectPageCandidates(
+                PortalListingCandidate.PageCards pageCards,
+                Function<PortalListingCandidate, PortalListingCandidate.DetailEnrichment> detailFetcher,
+                Set<String> seenIdsInCorridor,
+                Set<String> seenIdsInJob,
+                String corridorName,
+                int corridorIdx,
+                int totalCorridors,
+                int humanPage,
+                int maxPagesCap) {
+            List<PortalListingCandidate> items = pageCards != null ? pageCards.candidates() : null;
+            if (items == null || items.isEmpty()) {
+                return new PageCollectOutcome(List.of(), 0, 0, pageCards != null ? pageCards.totalResults() : 0, 0, 0, true);
+            }
+
+            List<DiscoveredCandidate> discovered = new ArrayList<>();
+            int itemsOnPage = items.size();
+            int unseenInCorridor = 0;
+            int minPriced = 0;
+            int maxPriced = 0;
+            List<String> unchangedLastSeenIds = new ArrayList<>();
+
+            int estPages = 0;
+            if (pageCards.exactTotalPages() > 0) {
+                estPages = Math.min(maxPagesCap, pageCards.exactTotalPages());
+            } else if (pageCards.totalResults() > 0) {
+                estPages = Math.min(maxPagesCap, Math.max(humanPage, (int) Math.ceil((double) pageCards.totalResults() / Math.max(1, pageCards.pageSize()))));
+            }
+            if (estPages > 0 && stateTracker != null) {
+                stateTracker.updateEstimatedMaxPages(corridorName, corridorIdx, totalCorridors, humanPage, estPages);
+            }
+
+            for (PortalListingCandidate item : items) {
+                if (isCancelled()) {
+                    log.info("Cancellation requested while discovering corridor '{}' page {}", corridorName, humanPage);
+                    break;
+                }
+                if (item.priceGbp() > 0) {
+                    minPriced = (minPriced == 0) ? item.priceGbp() : Math.min(minPriced, item.priceGbp());
+                    maxPriced = Math.max(maxPriced, item.priceGbp());
+                }
+
+                try {
+                    if (item.rawId() == null || item.rawId().isBlank()) continue;
+
+                    if (!seenIdsInCorridor.add(item.rawId())) {
+                        continue;
+                    }
+                    unseenInCorridor++;
+
+                    String listingId = item.listingId();
+                    if (!seenIdsInJob.add(listingId)) {
+                        continue;
+                    }
+
+                    if (existingSnapshots.containsKey(listingId)) {
+                        syncExistingListingDelta(listingId, item.priceGbp(), item.priceQualifier(), existingSnapshots, unchangedLastSeenIds);
+                        continue;
+                    }
+
+                    if (isDuplicateInBuckets(item, listingId)) {
+                        continue;
+                    }
+
+                    if (allowedTypes != null && !allowedTypes.isEmpty() && allowedTypes.size() < 5) {
+                        if (!allowedTypes.contains(item.normalizedType()) && !"Unknown".equalsIgnoreCase(item.normalizedType())) {
+                            continue;
+                        }
+                    }
+
+                    if (item.priceGbp() <= 0) {
+                        if (stateTracker != null) stateTracker.incrementFailedItems();
+                        log.info("Skipping unpriced/POA {} listing {} ({}) on corridor '{}' page {}",
+                            item.portal(), listingId, item.address(), corridorName, humanPage);
+                        continue;
+                    }
+
+                    StationCommuteService.NearestStationMatch stationMatch =
+                        stationService.resolveNearestStation(item.latitude(), item.longitude(), item.address());
+
+                    double distFromTarget = (item.latitude() != 0.0 && item.longitude() != 0.0)
+                        ? stationService.calculateDistanceFromCenterMiles(centerLocation, item.latitude(), item.longitude())
+                        : stationMatch.distanceFromCentralMiles();
+                    if (distFromTarget > maxRadiusMiles) {
+                        continue;
+                    }
+
+                    registerDedupeRecord(new DedupeRecord(
+                        listingId, item.address(), item.normalizedType(),
+                        item.bedrooms(), item.priceGbp(), item.latitude(), item.longitude()
+                    ));
+                    discovered.add(new DiscoveredCandidate(
+                        item, stationMatch, detailFetcher,
+                        corridorName, corridorIdx, totalCorridors, humanPage
+                    ));
+                } catch (Exception itemEx) {
+                    if (stateTracker != null) stateTracker.incrementFailedItems();
+                    log.warn("Skipping malformed {} listing item (id={}) on corridor '{}' page {}: {}",
+                        item.portal(), item.rawId(), corridorName, humanPage, itemEx.getMessage());
+                }
+            }
+
+            flushUnchangedLastSeen(unchangedLastSeenIds);
+
+            boolean reachedExactTotal = pageCards.exactTotalPages() > 0 && humanPage >= pageCards.exactTotalPages();
+            boolean trailingFeaturedOnly = unseenInCorridor <= 1 && itemsOnPage <= 2 && estPages > 0 && humanPage > estPages;
+            boolean reachedEnd = (unseenInCorridor == 0) || reachedExactTotal || trailingFeaturedOnly || (humanPage >= maxPagesCap);
+            return new PageCollectOutcome(discovered, itemsOnPage, unseenInCorridor, pageCards.totalResults(), minPriced, maxPriced, reachedEnd);
+        }
+
+        public boolean prepareAndEnqueueCandidate(DiscoveredCandidate candidate, int queueIndexOneBased, int queueTotal) {
+            if (candidate == null || isCancelled() || consumerStopped.get()) {
+                return false;
+            }
+            PortalListingCandidate item = candidate.item();
+            String listingId = item.listingId();
+            StationCommuteService.NearestStationMatch stationMatch = candidate.stationMatch();
+            String activeMediaListingId = null;
+            if (scrapeQueueService != null) {
+                scrapeQueueService.markInProgress(listingId);
+            }
+            try {
+                CompletableFuture<OsmOverpassTransitClient.NearbyBusTransitInfo> busFuture = CompletableFuture.supplyAsync(
+                    () -> stationService.resolveBusInfo(
+                        item.latitude(),
+                        item.longitude(),
+                        stationMatch.distanceFromCentralMiles(),
+                        item.address(),
+                        stationMatch.station().stationName()
+                    ),
+                    virtualIoExecutor
+                );
+
+                PortalListingCandidate.DetailEnrichment detail = candidate.detailFetcher() != null
+                    ? candidate.detailFetcher().apply(item)
+                    : null;
+                if (detail == null) {
+                    detail = new PortalListingCandidate.DetailEnrichment("", item.coverImgUrl(), List.of(), List.of(), List.of());
+                }
+                PropertyMediaService.DownloadedMediaBundle media = mediaService != null
+                    ? mediaService.downloadAllPropertyMedia(listingId, detail.floorplanUrls(), detail.galleryImageUrls())
+                    : new PropertyMediaService.DownloadedMediaBundle(listingId, List.of(), List.of(), List.of(), List.of(), 0);
+                activeMediaListingId = listingId;
+                List<Path> informativePhotos = VisionImagePreprocessor.filterInformativePhotos(media.photoFiles(), 0);
+
+                OsmOverpassTransitClient.NearbyBusTransitInfo busInfo = null;
+                try {
+                    busInfo = busFuture.join();
+                } catch (Exception busEx) {
+                    log.debug("Async bus lookup skipped for {}: {}", listingId, busEx.getMessage());
+                }
+
+                if (isCancelled() || consumerStopped.get()) {
+                    if (scrapeQueueService != null) {
+                        scrapeQueueService.resetToQueued(listingId);
+                    }
+                    removeDedupeRecord(listingId, item.bedrooms());
+                    cleanupUnpersistedMedia(listingId);
+                    activeMediaListingId = null;
+                    return false;
+                }
+
+                PreparedListing prepared = new PreparedListing(
+                    item, stationMatch, detail, media, informativePhotos, busInfo,
+                    candidate.corridorName(), candidate.corridorIdx(), candidate.totalCorridors(), candidate.humanPage(),
+                    queueIndexOneBased, queueTotal
+                );
+
+                boolean offered = false;
+                while (!isCancelled() && !consumerStopped.get()) {
+                    if (readyQueue.offer(prepared, 200, TimeUnit.MILLISECONDS)) {
+                        offered = true;
+                        break;
+                    }
+                }
+                if (!offered) {
+                    if (scrapeQueueService != null) {
+                        scrapeQueueService.resetToQueued(listingId);
+                    }
+                    removeDedupeRecord(listingId, item.bedrooms());
+                    cleanupUnpersistedMedia(listingId);
+                    activeMediaListingId = null;
+                    return false;
+                }
+                activeMediaListingId = null;
+                return true;
+            } catch (InterruptedException ie) {
+                if (scrapeQueueService != null) {
+                    scrapeQueueService.resetToQueued(listingId);
+                }
+                removeDedupeRecord(listingId, item.bedrooms());
+                cleanupUnpersistedMedia(activeMediaListingId != null ? activeMediaListingId : listingId);
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (Exception itemEx) {
+                if (scrapeQueueService != null) {
+                    scrapeQueueService.markFailed(listingId, itemEx.getMessage());
+                }
+                removeDedupeRecord(listingId, item.bedrooms());
+                cleanupUnpersistedMedia(activeMediaListingId != null ? activeMediaListingId : listingId);
+                if (stateTracker != null) stateTracker.incrementFailedItems();
+                log.warn("Skipping malformed {} listing item (id={}) on corridor '{}' page {}: {}",
+                    item.portal(), item.rawId(), candidate.corridorName(), candidate.humanPage(), itemEx.getMessage());
+                return false;
+            }
+        }
+
+        private boolean isDuplicateInBuckets(PortalListingCandidate item, String listingId) {
+            String portalPrefix = listingId.startsWith("RM-") ? "RM-" : (listingId.startsWith("OTM-") ? "OTM-" : "");
+            Iterable<Integer> bucketKeys = item.bedrooms() > 0
+                ? List.of(item.bedrooms(), 0)
+                : dedupeBuckets.keySet();
+            for (Integer bKey : bucketKeys) {
+                List<DedupeRecord> recs = dedupeBuckets.get(bKey);
+                if (recs == null) continue;
+                for (DedupeRecord rec : recs) {
+                    if (!portalPrefix.isEmpty() && rec.listingId().startsWith(portalPrefix)) {
+                        continue;
+                    }
+                    if (isCrossPortalDuplicate(item, rec.latitude(), rec.longitude(), rec.bedrooms(), rec.priceGbp(), rec.propertyType(), rec.address())) {
+                        log.debug("Skipping cross-portal duplicate {} (matches indexed {})", listingId, rec.listingId());
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void flushUnchangedLastSeen(List<String> unchangedLastSeenIds) {
+            if (unchangedLastSeenIds.isEmpty()) {
+                return;
+            }
+            Instant now = Instant.now();
+            try {
+                repository.touchLastSeenBatch(unchangedLastSeenIds, now);
+            } catch (Exception batchEx) {
+                for (String lid : unchangedLastSeenIds) {
+                    try {
+                        repository.touchLastSeen(lid, now);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
         public PageParseOutcome producePageCandidates(
                 PortalListingCandidate.PageCards pageCards,
                 Function<PortalListingCandidate, PortalListingCandidate.DetailEnrichment> detailFetcher,
@@ -623,8 +924,13 @@ public class PropertyIngestionPipeline {
             int unseenInCorridor = 0;
             List<String> unchangedLastSeenIds = new ArrayList<>();
 
-            if (pageCards.totalResults() > 0 && stateTracker != null) {
-                int estPages = Math.min(maxPagesCap, Math.max(1, (int) Math.ceil((double) pageCards.totalResults() / Math.max(1, pageCards.pageSize()))));
+            int estPages = 0;
+            if (pageCards.exactTotalPages() > 0) {
+                estPages = Math.min(maxPagesCap, pageCards.exactTotalPages());
+            } else if (pageCards.totalResults() > 0) {
+                estPages = Math.min(maxPagesCap, Math.max(humanPage, (int) Math.ceil((double) pageCards.totalResults() / Math.max(1, pageCards.pageSize()))));
+            }
+            if (estPages > 0 && stateTracker != null) {
                 stateTracker.updateEstimatedMaxPages(corridorName, corridorIdx, totalCorridors, humanPage, estPages);
             }
 
@@ -653,27 +959,7 @@ public class PropertyIngestionPipeline {
                         continue;
                     }
 
-                    boolean crossPortalDup = false;
-                    String portalPrefix = listingId.startsWith("RM-") ? "RM-" : (listingId.startsWith("OTM-") ? "OTM-" : "");
-                    Iterable<Integer> bucketKeys = item.bedrooms() > 0
-                        ? List.of(item.bedrooms(), 0)
-                        : dedupeBuckets.keySet();
-                    outerDedupe:
-                    for (Integer bKey : bucketKeys) {
-                        List<DedupeRecord> recs = dedupeBuckets.get(bKey);
-                        if (recs == null) continue;
-                        for (DedupeRecord rec : recs) {
-                            if (!portalPrefix.isEmpty() && rec.listingId().startsWith(portalPrefix)) {
-                                continue;
-                            }
-                            if (isCrossPortalDuplicate(item, rec.latitude(), rec.longitude(), rec.bedrooms(), rec.priceGbp(), rec.propertyType(), rec.address())) {
-                                log.debug("Skipping cross-portal duplicate {} (matches indexed {})", listingId, rec.listingId());
-                                crossPortalDup = true;
-                                break outerDedupe;
-                            }
-                        }
-                    }
-                    if (crossPortalDup) {
+                    if (isDuplicateInBuckets(item, listingId)) {
                         continue;
                     }
 
@@ -736,7 +1022,7 @@ public class PropertyIngestionPipeline {
 
                     PreparedListing prepared = new PreparedListing(
                         item, stationMatch, detail, media, informativePhotos, busInfo,
-                        corridorName, corridorIdx, totalCorridors, humanPage
+                        corridorName, corridorIdx, totalCorridors, humanPage, 0, 0
                     );
 
                     DedupeRecord tentativeRec = new DedupeRecord(
@@ -771,22 +1057,11 @@ public class PropertyIngestionPipeline {
                 }
             }
 
-            if (!unchangedLastSeenIds.isEmpty()) {
-                Instant now = Instant.now();
-                try {
-                    repository.touchLastSeenBatch(unchangedLastSeenIds, now);
-                } catch (Exception batchEx) {
-                    for (String lid : unchangedLastSeenIds) {
-                        try {
-                            repository.touchLastSeen(lid, now);
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }
-            }
+            flushUnchangedLastSeen(unchangedLastSeenIds);
 
-            int maxPages = stateTracker != null ? stateTracker.getCurrentCorridorMaxPages() : maxPagesCap;
-            boolean reachedEnd = (unseenInCorridor == 0) || (maxPages > 0 && humanPage >= maxPages);
+            boolean reachedExactTotal = pageCards.exactTotalPages() > 0 && humanPage >= pageCards.exactTotalPages();
+            boolean trailingFeaturedOnly = unseenInCorridor <= 1 && itemsOnPage <= 2 && estPages > 0 && humanPage > estPages;
+            boolean reachedEnd = (unseenInCorridor == 0) || reachedExactTotal || trailingFeaturedOnly || (humanPage >= maxPagesCap);
             return new PageParseOutcome(enqueued, itemsOnPage, unseenInCorridor, reachedEnd);
         }
 
@@ -823,12 +1098,25 @@ public class PropertyIngestionPipeline {
                         String combinedDescription = buildCombinedDescription(item, detail.fullDescription(), featuresList);
                         int selectedMediaCount = media.floorplanFiles().size() + informativePhotos.size();
                         if (stateTracker != null) {
-                            stateTracker.updateListingStart(
-                                listingId,
-                                item.address(),
-                                work.humanPage(),
-                                "Running Ollama Vision on " + selectedMediaCount + " photos & floorplans for " + listingId + "..."
-                            );
+                            if (work.queueTotal() > 0) {
+                                stateTracker.updateQueuedListingStart(
+                                    work.queueIndex(),
+                                    work.queueTotal(),
+                                    listingId,
+                                    item.address(),
+                                    work.corridorName(),
+                                    "Phase 2/2 — Running Vision/LLM on " + selectedMediaCount
+                                        + " photos & floorplans for " + listingId
+                                        + " (" + work.queueIndex() + "/" + work.queueTotal() + ")..."
+                                );
+                            } else {
+                                stateTracker.updateListingStart(
+                                    listingId,
+                                    item.address(),
+                                    work.humanPage(),
+                                    "Running Ollama Vision on " + selectedMediaCount + " photos & floorplans for " + listingId + "..."
+                                );
+                            }
                             stateTracker.updateMediaProgress(0, selectedMediaCount,
                                 "Analyzing " + selectedMediaCount + " floorplans & gallery photos on local Ollama...");
                         }
@@ -844,6 +1132,9 @@ public class PropertyIngestionPipeline {
                             )
                         );
                         if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                            if (scrapeQueueService != null) {
+                                scrapeQueueService.resetToQueued(listingId);
+                            }
                             cleanupUnpersistedMedia(listingId);
                             break;
                         }
@@ -928,6 +1219,9 @@ public class PropertyIngestionPipeline {
                             persistListingTx.run();
                         }
                         savedListingIds.add(persistedId);
+                        if (scrapeQueueService != null) {
+                            scrapeQueueService.markCompleted(persistedId);
+                        }
                         if (metadataCache != null) {
                             metadataCache.put(persistedId, metadata);
                         }
@@ -938,11 +1232,18 @@ public class PropertyIngestionPipeline {
                             stateTracker.onListingSaved(persistedId, item.address());
                         }
                     } catch (Exception itemEx) {
+                        if (scrapeQueueService != null) {
+                            scrapeQueueService.markFailed(listingId, itemEx.getMessage());
+                        }
                         removeDedupeRecord(listingId, item.bedrooms());
                         if (stateTracker != null) stateTracker.incrementFailedItems();
                         cleanupUnpersistedMedia(listingId);
                         log.warn("Skipping malformed {} listing item (id={}) on corridor '{}' page {}: {}",
                             item.portal(), item.rawId(), work.corridorName(), work.humanPage(), itemEx.getMessage());
+                    } finally {
+                        if (work.queueTotal() > 0 && stateTracker != null && !isCancelled()) {
+                            stateTracker.markCorridorCompleted(work.queueIndex());
+                        }
                     }
                 }
             } finally {
@@ -957,6 +1258,9 @@ public class PropertyIngestionPipeline {
             PreparedListing leftover;
             while ((leftover = readyQueue.poll()) != null) {
                 String id = leftover.item().listingId();
+                if (scrapeQueueService != null) {
+                    scrapeQueueService.resetToQueued(id);
+                }
                 removeDedupeRecord(id, leftover.item().bedrooms());
                 cleanupUnpersistedMedia(id);
             }

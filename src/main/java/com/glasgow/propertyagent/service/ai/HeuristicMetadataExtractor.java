@@ -26,6 +26,8 @@ public class HeuristicMetadataExtractor {
         + "|additional\\s+(?:w\\.?c\\.?|toilet)"
         + "|two[\\s-]+piece\\s+(?:w\\.?c\\.?|cloakroom)"
         + "|(?:w\\.?c\\.?|toilet)\\s+(?:off|accessed\\s+from)\\s+(?:the\\s+)?(?:hall|hallway|vestibule|utility|porch)"
+        + "|utility\\s+(?:room|space|area)?\\s*(?:and|with|,)\\s*(?:a\\s+)?(?:handy\\s+|convenient\\s+|spacious\\s+|modern\\s+|useful\\s+|separate\\s+)?(?:w\\.?c\\.?|toilet|cloakroom)"
+        + "|(?:(?:convenient|handy|useful|spacious|modern|separate)\\s+)?(?:w\\.?c\\.?|toilet|cloakroom)\\s+(?:completes|completing)\\s+(?:the\\s+)?(?:ground[\\s-]+floor|lower[\\s-]+level|downstairs)"
         + ")\\b",
         Pattern.CASE_INSENSITIVE
     );
@@ -498,8 +500,10 @@ public class HeuristicMetadataExtractor {
             return llmMeta;
         }
 
+        boolean strongWcEvidence = hasPositiveEvidence(combined, WC_PATTERN) || hasPositiveDownstairsHallWc(combined);
         boolean wc = Boolean.TRUE.equals(llmMeta.hasDownstairsWc())
-            && (hasPositiveEvidence(combined, WC_PATTERN) || hasPositiveDownstairsHallWc(combined));
+            ? strongWcEvidence
+            : hasPositiveEvidence(rawDescription, WC_PATTERN);
 
         boolean ensuite = Boolean.TRUE.equals(llmMeta.hasMasterEnsuite())
             && hasPositiveEvidence(combined, ENSUITE_EVIDENCE_PATTERN);

@@ -667,6 +667,9 @@ public class PropertyScoringEngine {
             if (Boolean.TRUE.equals(metadata.hasDownstairsWc())) {
                 return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Downstairs WC / cloakroom confirmed"));
             }
+            if (entity.getPropertyType() != null && entity.getPropertyType().toLowerCase(Locale.ROOT).contains("bungalow")) {
+                return Optional.of(new RuleEvaluation(MatchOutcome.FULL_MATCH, "Bungalow — main bathroom/WC is on the ground floor"));
+            }
             return Optional.of(new RuleEvaluation(MatchOutcome.NO_MATCH, "No downstairs WC mentioned in listing"));
         }
 

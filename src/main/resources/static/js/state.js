@@ -73,6 +73,15 @@ window.PropertyAgentState = (function () {
         }, overrides || {});
     }
 
+    function createDefaultQueueStats(overrides) {
+        return Object.assign({
+            queued: 0,
+            inProgress: 0,
+            completed: 0,
+            failed: 0
+        }, overrides || {});
+    }
+
     function createInitialFilters() {
         return {
             portalProvider: 'rightmove',
@@ -345,6 +354,7 @@ window.PropertyAgentState = (function () {
         createInitialCriteria: createInitialCriteria,
         createResetCriteria: createResetCriteria,
         createDefaultScrapeJob: createDefaultScrapeJob,
+        createDefaultQueueStats: createDefaultQueueStats,
         createInitialFilters: createInitialFilters,
         loadPersistedChatMessages: loadPersistedChatMessages,
         savePersistedChatMessages: savePersistedChatMessages,

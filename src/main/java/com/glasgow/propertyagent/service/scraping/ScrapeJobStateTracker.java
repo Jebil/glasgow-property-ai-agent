@@ -522,12 +522,93 @@ public class ScrapeJobStateTracker {
         notifyListeners(false);
     }
 
-    public void updateEstimatedMaxPages(String corridorName, int corridorOneBased, int totalCorridors, int humanPage, int estPages) {
+    public void updateDiscoveryPageStart(
+            String portalLabel,
+            String corridorName,
+            int corridorOneBased,
+            int totalCorridors,
+            int humanPage,
+            int discoveredQueuedSoFar) {
+        stateRef.updateAndGet(cur -> {
+            String pageBadge = cur.currentCorridorMaxPages() > 0
+                ? humanPage + "/" + cur.currentCorridorMaxPages()
+                : String.valueOf(humanPage);
+            String corr = corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + pageBadge + ")";
+            String step = "Phase 1/2 (Discovery): Reading " + portalLabel + " '" + corridorName
+                + "' page " + pageBadge + " (" + discoveredQueuedSoFar + " new queued)...";
+            String msg = String.format(Locale.ROOT,
+                "Phase 1/2 — Scanning %s %s • %d queued for AI%s • %d pages read",
+                portalLabel, corr, discoveredQueuedSoFar,
+                cur.skippedExistingLive() > 0 ? " (" + cur.skippedExistingLive() + " existing checked)" : "",
+                cur.totalPagesFetched());
+            return new JobState(
+                cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                corr, cur.corridorsCompleted(), totalCorridors,
+                humanPage, cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                cur.currentListingId(), cur.currentListingAddress(), step,
+                cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(), msg,
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
+        notifyListeners(false);
+    }
+
+    public void beginProcessingQueue(int totalQueued) {
         stateRef.updateAndGet(cur -> new JobState(
             cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
-            corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + humanPage + "/" + estPages + ")",
+            "Queue 0/" + totalQueued, 0, totalQueued,
+            0, 0, cur.totalPagesFetched(),
+            "", "",
+            "Phase 2/2 (Queue): Preparing 1/" + totalQueued + " discovered listings for Vision/LLM...",
+            0, 0, cur.newlyIndexedLive(),
+            cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+            cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+            cur.jobStartEpochMs(), cur.jobFinishEpochMs(),
+            String.format(Locale.ROOT, "Phase 1 discovery complete — processing %d queued listings with local Vision/LLM...", totalQueued),
+            cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+            cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+        ));
+        notifyListeners(true);
+    }
+
+    public void updateQueuedListingStart(
+            int queueIdxOneBased,
+            int queueTotal,
+            String listingId,
+            String address,
+            String corridorName,
+            String stepMsg) {
+        stateRef.updateAndGet(cur -> {
+            String corr = "Queue " + queueIdxOneBased + "/" + queueTotal + " • " + corridorName;
+            String msg = String.format(Locale.ROOT,
+                "Phase 2/2 — Processing queue %d/%d: %s (%s) • +%d saved",
+                queueIdxOneBased, queueTotal, listingId, address, cur.newlyIndexedLive());
+            return new JobState(
+                cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+                corr, cur.corridorsCompleted(), queueTotal,
+                cur.currentPage(), cur.currentCorridorMaxPages(), cur.totalPagesFetched(),
+                listingId, address, stepMsg, 0, 0, cur.newlyIndexedLive(),
+                cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),
+                cur.cachedTotalCount(), cur.startedAtStr(), cur.finishedAtStr(),
+                cur.jobStartEpochMs(), cur.jobFinishEpochMs(), msg,
+                cur.lastScrapedCenter(), cur.lastScrapedRadiusMiles(), cur.lastScrapedMaxPrice(),
+                cur.lastScrapedMinBedrooms(), cur.lastScrapedPropertyTypes()
+            );
+        });
+        notifyListeners(false);
+    }
+
+    public void updateEstimatedMaxPages(String corridorName, int corridorOneBased, int totalCorridors, int humanPage, int estPages) {
+        int safeEstPages = Math.max(humanPage, estPages);
+        stateRef.updateAndGet(cur -> new JobState(
+            cur.jobRunning(), cur.cancelRequested(), cur.jobType(), cur.jobState(), cur.targetCenter(), cur.targetRadiusMiles(),
+            corridorName + " (" + corridorOneBased + "/" + totalCorridors + " • page " + humanPage + "/" + safeEstPages + ")",
             cur.corridorsCompleted(), cur.corridorsTotal(),
-            cur.currentPage(), estPages, cur.totalPagesFetched(),
+            cur.currentPage(), safeEstPages, cur.totalPagesFetched(),
             cur.currentListingId(), cur.currentListingAddress(), cur.currentStep(),
             cur.currentImageIndex(), cur.currentImageTotal(), cur.newlyIndexedLive(),
             cur.skippedExistingLive(), cur.priceChangesDetectedLive(), cur.failedItemsLive(),

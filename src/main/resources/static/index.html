@@ -184,6 +184,37 @@
             </div>
         </div>
 
+        <!-- Pending / Failed Scrape Queue Strip (Resumable across restarts) -->
+        <div x-cloak x-show="!scrapeJob.running && (queueStats.queued > 0 || queueStats.failed > 0)"
+             x-transition
+             class="border-t border-slate-800 bg-slate-950 text-slate-200 px-3 sm:px-6 py-2 text-xs">
+            <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span>📋 Scrape queue:</span>
+                    <span x-show="queueStats.queued > 0"
+                          class="px-2 py-0.5 rounded bg-indigo-900/60 border border-indigo-400/40 text-indigo-200"
+                          x-text="queueStats.queued + ' pending'"></span>
+                    <span x-show="queueStats.failed > 0"
+                          class="px-2 py-0.5 rounded bg-amber-900/70 border border-amber-500/50 text-amber-200"
+                          x-text="queueStats.failed + ' failed'"></span>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button x-show="queueStats.queued > 0"
+                            :disabled="resumingQueue || scrapeJob.running"
+                            @click="resumeQueue(false)"
+                            class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold text-[11px] transition">
+                        ▶ Resume Queue
+                    </button>
+                    <button x-show="queueStats.failed > 0"
+                            :disabled="resumingQueue || scrapeJob.running"
+                            @click="resumeQueue(true)"
+                            class="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-semibold text-[11px] transition">
+                        ↻ Retry Failed
+                    </button>
+                </div>
+            </div>
+        </div>
+
     </header>
 
     <!-- Collapsible Live Server Log Drawer (outside sticky header so viewport remains scrollable) -->

@@ -50,6 +50,14 @@ spring:
       lifecycle-management: start-only
 
 property-agent:
+  ai:
+    chat-provider: ${AI_CHAT_PROVIDER:llamacpp}           # llamacpp | ollama
+    embedding-provider: ${AI_EMBEDDING_PROVIDER:llamacpp} # llamacpp | ollama
+    llamacpp:
+      chat-base-url: ${LLAMACPP_CHAT_URL:http://127.0.0.1:8081}
+      embedding-base-url: ${LLAMACPP_EMBED_URL:http://127.0.0.1:8082}
+      api-key: ${LLAMACPP_API_KEY:}
+      timeout-seconds: ${LLAMACPP_TIMEOUT_SECONDS:120}
   ollama:
     base-url: http://127.0.0.1:11434
     vision-model: gemma4:e2b
@@ -82,6 +90,8 @@ property-agent:
       - "Detached"
       - "Semi-Detached"
       - "Bungalow"
+  scrape:
+    auto-resume-queue: ${SCRAPE_AUTO_RESUME_QUEUE:true}
   geocoding:
     postcodes-io:
       enabled: true

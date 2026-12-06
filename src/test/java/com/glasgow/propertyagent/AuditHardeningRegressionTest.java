@@ -335,4 +335,117 @@ class AuditHardeningRegressionTest {
         assertFalse(WebSearchClient.isAllowedContentType("image/png"));
         assertFalse(WebSearchClient.isAllowedContentType("application/octet-stream"));
     }
+
+    @Test
+    void reconcileRescuesUtilityAndGroundFloorWcFalseNegativesWithoutOverfiringUpstairsOrNegatedWc() {
+        HeuristicMetadataExtractor extractor = new HeuristicMetadataExtractor();
+        ExtractedPropertyMetadata llmFalseWc = new ExtractedPropertyMetadata(
+            false, true, 2, "Front", false, "Partial via Kitchen/Diner", "Open plan", false,
+            true, false, "None", false, "Unknown", 0, "Walk-in / Modern", "Unknown", "Unknown", List.of()
+        );
+
+        ExtractedPropertyMetadata utilityWc = extractor.reconcileLlmMetadata(
+            llmFalseWc,
+            "A modern dining kitchen with French Doors. Off the kitchen is a handy utility room and spacious WC.",
+            ""
+        );
+        assertTrue(utilityWc.hasDownstairsWc(), "'utility room and spacious WC' should rescue hasDownstairsWc=true");
+
+        ExtractedPropertyMetadata completesGround = extractor.reconcileLlmMetadata(
+            llmFalseWc,
+            "Separate utility room for laundry appliances. A convenient WC completes the ground floor.",
+            ""
+        );
+        assertTrue(completesGround.hasDownstairsWc(), "'convenient WC completes the ground floor' should rescue hasDownstairsWc=true");
+
+        ExtractedPropertyMetadata upstairsOnly = extractor.reconcileLlmMetadata(
+            llmFalseWc,
+            "Upstairs three bedrooms and a family bathroom with WC upstairs and wash hand basin.",
+            ""
+        );
+        assertFalse(upstairsOnly.hasDownstairsWc(), "Upstairs bathroom WC must keep hasDownstairsWc=false");
+
+        ExtractedPropertyMetadata negatedWc = extractor.reconcileLlmMetadata(
+            llmFalseWc,
+            "Detached villa with utility room. No downstairs WC or ground floor cloakroom.",
+            ""
+        );
+        assertFalse(negatedWc.hasDownstairsWc(), "Negated downstairs WC must keep hasDownstairsWc=false");
+    }
+
+    @Test
+    void rightmoveResolveCorridorsUsesVerifiedCouncilCodesAndCleanSecondaryRadii() {
+        StationCommuteService stationService = new StationCommuteService(
+            new OsmOverpassTransitClient(objectMapper), objectMapper
+        );
+        RightmovePortalClient client = new RightmovePortalClient(null, stationService, objectMapper, "TestAgent");
+
+        List<RightmovePortalClient.RightmoveCorridor> corridors = client.resolveCorridors("Glasgow Central", 15.0);
+        RightmovePortalClient.RightmoveCorridor central = corridors.stream()
+            .filter(c -> "REGION^550".equals(c.code()))
+            .findFirst()
+            .orElseThrow();
+        assertEquals(15.0, central.queryRadiusMiles(), 0.001);
+
+        for (String councilCode : List.of("REGION^61265", "REGION^61263", "REGION^61463", "REGION^61259")) {
+            RightmovePortalClient.RightmoveCorridor council = corridors.stream()
+                .filter(c -> councilCode.equals(c.code()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing corridor " + councilCode));
+            assertEquals(0.0, council.queryRadiusMiles(), 0.001,
+                councilCode + " boundary corridor should use queryRadiusMiles=0.0");
+        }
+        assertTrue(corridors.stream().noneMatch(c -> "REGION^61412".equals(c.code()) || "REGION^61413".equals(c.code())));
+    }
+
+    @Test
+    void bungalowSatisfiesDownstairsWcMustHaveWithoutSeparateCloakroomFlag() {
+        ScottishOfferAndLbttService lbttService = new ScottishOfferAndLbttService();
+        GlasgowSchoolAndAreaService schoolService = new GlasgowSchoolAndAreaService(objectMapper);
+        PropertyScoringEngine scoringEngine = new PropertyScoringEngine(objectMapper, null, schoolService, lbttService);
+        StationCommuteService stationService = new StationCommuteService(
+            new OsmOverpassTransitClient(objectMapper), objectMapper
+        );
+        StationProfile station = stationService.resolveStation("Giffnock");
+
+        IndexedPropertyEntity bungalow = new IndexedPropertyEntity();
+        bungalow.setListingId("BUNG-1");
+        bungalow.setTitle("3 Bed Detached Bungalow");
+        bungalow.setAddress("12 Main Rd, Giffnock, G46");
+        bungalow.setPropertyType("Bungalow");
+        bungalow.setPriceGbp(320_000);
+        bungalow.setPriceQualifier("Offers Over");
+        bungalow.setBedrooms(3);
+        bungalow.setLatitude(55.8035);
+        bungalow.setLongitude(-4.2940);
+        bungalow.setNearestStationName("Giffnock");
+        bungalow.setRawDescription("Charming single-storey bungalow with shower room and private garden.");
+
+        ExtractedPropertyMetadata metaNoSeparateWc = new ExtractedPropertyMetadata(
+            false, false, 1, "Rear", true, "Direct", "Open-plan", false,
+            false, false, "Detached", true, "South", 1, "Walk-in / Modern", "C", "Gas", List.of()
+        );
+        SearchFilterRequest wcReq = new SearchFilterRequest(
+            "Glasgow Central", 15.0, List.of("Detached", "Bungalow"), List.of("Train"), 2, 500_000, 1, 45,
+            false, false, List.of(new SearchFilterRequest.CriterionWeight("Downstairs WC present on ground floor", "MUST_HAVE")),
+            "all", false
+        );
+        StationCommuteService.TransitEvaluation transit =
+            stationService.evaluateBestPublicTransport(bungalow, station, "Glasgow Central", List.of("Train"));
+
+        RankedPropertyResponse bungalowScore = scoringEngine.evaluateAndScoreProperty(
+            bungalow, metaNoSeparateWc, station, transit, wcReq
+        );
+        assertTrue(bungalowScore.matchedCriteria().stream().anyMatch(s -> s.contains("main bathroom/WC is on the ground floor")),
+            "Bungalow should satisfy Downstairs WC rule cleanly: " + bungalowScore.matchedCriteria());
+        assertTrue(bungalowScore.compromisedCriteria().stream().noneMatch(s -> s.contains("[MUST_HAVE Missing]")),
+            "Bungalow must not be penalized with [MUST_HAVE Missing] for downstairs WC");
+
+        bungalow.setPropertyType("Detached");
+        RankedPropertyResponse twoStoreyScore = scoringEngine.evaluateAndScoreProperty(
+            bungalow, metaNoSeparateWc, station, transit, wcReq
+        );
+        assertTrue(twoStoreyScore.compromisedCriteria().stream().anyMatch(s -> s.contains("[MUST_HAVE Missing]")),
+            "Two-storey Detached without downstairs WC should still report [MUST_HAVE Missing]");
+    }
 }

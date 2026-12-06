@@ -81,6 +81,9 @@ public class OllamaApiClient {
     private volatile ExecutorService httpExecutor;
     private volatile RestClient restClient;
     private volatile RestClient metadataRestClient;
+    private volatile String chatProvider = "ollama";
+    private volatile String embeddingProvider = "ollama";
+    private volatile LlamaCppApiClient llamaCppClient;
 
     public OllamaApiClient(ObjectMapper objectMapper, String ollamaBaseUrl) {
         this(objectMapper, ollamaBaseUrl, 90, 8192, 0, 99);
@@ -117,8 +120,46 @@ public class OllamaApiClient {
         this.modelNumGpu = Math.max(-1, modelNumGpu);
     }
 
+    @Autowired(required = false)
+    public void configureAiProviders(
+            @Value("${property-agent.ai.chat-provider:ollama}") String chatProvider,
+            @Value("${property-agent.ai.embedding-provider:ollama}") String embeddingProvider,
+            LlamaCppApiClient llamaCppClient) {
+        this.chatProvider = normalizeProvider(chatProvider);
+        this.embeddingProvider = normalizeProvider(embeddingProvider);
+        this.llamaCppClient = llamaCppClient;
+        invalidateModelCache();
+    }
+
+    private static String normalizeProvider(String provider) {
+        if (provider == null || provider.isBlank()) {
+            return "ollama";
+        }
+        String p = provider.trim().toLowerCase(Locale.ROOT);
+        if ("llama.cpp".equals(p) || "llama-server".equals(p) || "openai".equals(p)) {
+            return "llamacpp";
+        }
+        return p;
+    }
+
+    private boolean useLlamaCppForChat() {
+        return "llamacpp".equals(chatProvider) && llamaCppClient != null;
+    }
+
+    private boolean useLlamaCppForEmbeddings() {
+        return "llamacpp".equals(embeddingProvider) && llamaCppClient != null;
+    }
+
+    public boolean isLlamaCppChatActive() {
+        return useLlamaCppForChat();
+    }
+
+    public String getActiveChatProviderLabel() {
+        return useLlamaCppForChat() ? "llama.cpp" : "Ollama";
+    }
+
     public String getBaseUrl() {
-        return ollamaBaseUrl;
+        return useLlamaCppForChat() ? llamaCppClient.getChatBaseUrl() : ollamaBaseUrl;
     }
 
     public int getDefaultNumCtx() {
@@ -209,9 +250,31 @@ public class OllamaApiClient {
 
     public void invalidateModelCache() {
         installedModelsCache.set(null);
+        LlamaCppApiClient lc = this.llamaCppClient;
+        if (lc != null) {
+            lc.invalidateModelCache();
+        }
     }
 
     public List<String> fetchInstalledModels() {
+        List<String> chatModels = useLlamaCppForChat()
+            ? llamaCppClient.fetchChatModels()
+            : fetchNativeOllamaInstalledModels();
+        if (chatModels == null) {
+            return null;
+        }
+        if (useLlamaCppForEmbeddings()) {
+            List<String> embedModels = llamaCppClient.fetchEmbeddingModels();
+            if (embedModels != null && !embedModels.isEmpty()) {
+                java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>(chatModels);
+                merged.addAll(embedModels);
+                return List.copyOf(merged);
+            }
+        }
+        return chatModels;
+    }
+
+    private List<String> fetchNativeOllamaInstalledModels() {
         long now = System.currentTimeMillis();
         CachedModels cached = installedModelsCache.get();
         if (cached != null) {
@@ -248,6 +311,10 @@ public class OllamaApiClient {
     }
 
     public List<String> fetchRunningModels() {
+        if (useLlamaCppForChat()) {
+            List<String> chatModels = llamaCppClient.fetchChatModels();
+            return chatModels != null ? chatModels : List.of();
+        }
         try {
             String raw = getMetadataRestClient().get()
                 .uri("/api/ps")
@@ -272,7 +339,19 @@ public class OllamaApiClient {
     public boolean isModelInstalled(String modelPrefix) {
         if (modelPrefix == null || modelPrefix.isBlank()) return false;
         List<String> models = fetchInstalledModels();
-        if (models == null) return false;
+        if (matchesModelPrefix(models, modelPrefix)) {
+            return true;
+        }
+        if (useLlamaCppForEmbeddings()) {
+            return matchesModelPrefix(llamaCppClient.fetchEmbeddingModels(), modelPrefix);
+        }
+        return false;
+    }
+
+    private static boolean matchesModelPrefix(List<String> models, String modelPrefix) {
+        if (models == null || models.isEmpty() || modelPrefix == null || modelPrefix.isBlank()) {
+            return false;
+        }
         String lower = modelPrefix.trim().toLowerCase(Locale.ROOT);
         if (lower.contains(":")) {
             return models.stream().anyMatch(m -> m.toLowerCase(Locale.ROOT).equals(lower)
@@ -306,6 +385,9 @@ public class OllamaApiClient {
 
     public String postChatRaw(Map<String, Object> requestBody) {
         Map<String, Object> effectiveBody = sanitizeThinkOption(requestBody);
+        if (useLlamaCppForChat()) {
+            return llamaCppClient.postChatRaw(effectiveBody);
+        }
         try {
             return withTransientRetry(() -> getRestClient().post()
                 .uri("/api/chat")
@@ -342,6 +424,9 @@ public class OllamaApiClient {
     }
 
     public JsonNode postChatJson(Map<String, Object> requestBody) {
+        if (useLlamaCppForChat()) {
+            return llamaCppClient.postChatJson(sanitizeThinkOption(requestBody));
+        }
         String raw = postChatRaw(requestBody);
         if (raw == null || raw.isBlank()) {
             throw new IllegalStateException("Ollama /api/chat returned an empty response body.");
@@ -357,6 +442,9 @@ public class OllamaApiClient {
             Map<String, Object> requestBody,
             StreamTokenConsumer consumer,
             BooleanSupplier cancelledCheck) {
+        if (useLlamaCppForChat()) {
+            return llamaCppClient.postChatStream(sanitizeThinkOption(requestBody), consumer, cancelledCheck);
+        }
         ensureClientsInitialized();
         Map<String, Object> streamingBody = new LinkedHashMap<>(sanitizeThinkOption(requestBody != null ? requestBody : Map.of()));
         streamingBody.put("stream", true);
@@ -519,6 +607,9 @@ public class OllamaApiClient {
 
     public List<float[]> embedBatch(String embeddingModel, List<String> sanitizedInputs) {
         if (sanitizedInputs == null || sanitizedInputs.isEmpty()) return List.of();
+        if (useLlamaCppForEmbeddings()) {
+            return llamaCppClient.embedBatch(embeddingModel, sanitizedInputs);
+        }
         try {
             Map<String, Object> req = buildEmbedRequest(embeddingModel, sanitizedInputs);
             String responseBody = withTransientRetry(() -> getRestClient().post()
@@ -591,6 +682,10 @@ public class OllamaApiClient {
 
     public void warmupModel(String model, boolean warmVisionProjector) {
         if (model == null || model.isBlank()) return;
+        if (useLlamaCppForChat()) {
+            llamaCppClient.warmupChat(model);
+            return;
+        }
         if (warmVisionProjector) {
             try {
                 java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(8, 8, java.awt.image.BufferedImage.TYPE_INT_RGB);
@@ -623,7 +718,7 @@ public class OllamaApiClient {
     }
 
     public void unloadModel(String model) {
-        if (model == null || model.isBlank()) return;
+        if (model == null || model.isBlank() || useLlamaCppForChat()) return;
         try {
             Map<String, Object> req = Map.of(
                 "model", model,
@@ -642,6 +737,9 @@ public class OllamaApiClient {
     }
 
     public void tryAutoStartLocalOllama() {
+        if (useLlamaCppForChat()) {
+            return;
+        }
         if (!isLocalOllamaEndpoint()) {
             log.debug("Skipping local Ollama auto-start because configured base URL '{}' is non-local.", ollamaBaseUrl);
             return;

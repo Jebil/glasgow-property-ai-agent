@@ -134,6 +134,18 @@ window.PropertyAgentApi = (function () {
         cancelJob: function () {
             return fetchJson('/api/properties/cancel-job', { method: 'POST' });
         },
+        getScrapeQueueStats: function () {
+            return fetchJson('/api/properties/scrape/queue-stats');
+        },
+        resumeScrapeQueue: async function (includeFailed) {
+            const url = '/api/properties/scrape/resume?includeFailed=' + (includeFailed ? 'true' : 'false');
+            const res = await fetch(url, { method: 'POST' });
+            const data = await res.json().catch(function () { return {}; });
+            if (!res.ok && res.status !== 409) {
+                throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
+            }
+            return data;
+        },
         chat: function (payload, abortSignal) {
             return fetchJson('/api/chat', {
                 method: 'POST',

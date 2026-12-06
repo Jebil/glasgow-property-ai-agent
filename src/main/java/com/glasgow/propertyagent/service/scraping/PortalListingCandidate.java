@@ -45,8 +45,13 @@ public record PortalListingCandidate(
     public record PageCards(
         int totalResults,
         int pageSize,
-        List<PortalListingCandidate> candidates
-    ) {}
+        List<PortalListingCandidate> candidates,
+        int exactTotalPages
+    ) {
+        public PageCards(int totalResults, int pageSize, List<PortalListingCandidate> candidates) {
+            this(totalResults, pageSize, candidates, 0);
+        }
+    }
 
     private static final Pattern FIRST_NUMBER_PATTERN = Pattern.compile("(\\d[\\d,]*(?:\\.\\d+)?)\\s*([kKmM])?");
 

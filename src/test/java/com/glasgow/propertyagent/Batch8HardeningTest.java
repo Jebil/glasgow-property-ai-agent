@@ -431,7 +431,15 @@ class Batch8HardeningTest {
             }
         };
         List<RightmovePortalClient.RightmoveCorridor> corridors = offlineClient.resolveCorridors("Glasgow Central", 15.0);
-        assertTrue(corridors.stream().anyMatch(c -> "REGION^61412".equals(c.code())),
-            "North Lanarkshire (REGION^61412) should be included without needing live typeahead");
+        assertTrue(corridors.stream().anyMatch(c -> "REGION^61263".equals(c.code())),
+            "North Lanarkshire (REGION^61263) should be included without needing live typeahead");
+        assertTrue(corridors.stream().anyMatch(c -> "REGION^61265".equals(c.code())),
+            "South Lanarkshire (REGION^61265) should be included without needing live typeahead");
+        assertTrue(corridors.stream().anyMatch(c -> "REGION^61463".equals(c.code())),
+            "East Dunbartonshire (REGION^61463) should be included without needing live typeahead");
+        assertTrue(corridors.stream().anyMatch(c -> "REGION^61259".equals(c.code())),
+            "East Renfrewshire (REGION^61259) should be included without needing live typeahead");
+        assertTrue(corridors.stream().noneMatch(c -> "REGION^61412".equals(c.code()) || "REGION^61413".equals(c.code())),
+            "Broken region codes REGION^61412 / REGION^61413 must not be present");
     }
 }

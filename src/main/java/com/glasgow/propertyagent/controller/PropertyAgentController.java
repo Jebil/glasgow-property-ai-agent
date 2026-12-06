@@ -4,6 +4,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
 import com.glasgow.propertyagent.service.schedule.PropertyDailyFetchScheduler;
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
+import com.glasgow.propertyagent.service.scraping.ScrapeQueueService;
 import com.glasgow.propertyagent.service.app.HomeReportAnalyzerService;
 import com.glasgow.propertyagent.service.app.GlasgowSchoolAndAreaService;
 import com.glasgow.propertyagent.service.app.PropertyMetadataCache;
@@ -26,6 +27,7 @@ import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -117,6 +119,12 @@ public class PropertyAgentController {
     private volatile UkPostcodeGeocodingClient postcodeGeocodingClient;
     private volatile PriceHistoryService priceHistoryService;
     private volatile TransactionTemplate transactionTemplate;
+    private volatile boolean autoResumeQueue = true;
+
+    @Value("${property-agent.scrape.auto-resume-queue:true}")
+    public void setAutoResumeQueue(boolean autoResumeQueue) {
+        this.autoResumeQueue = autoResumeQueue;
+    }
 
     @Autowired(required = false)
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
@@ -374,6 +382,17 @@ public class PropertyAgentController {
                 } finally {
                     if (scraperService != null) {
                         scraperService.releaseMaintenanceLock();
+                        try {
+                            int recovered = scraperService.recoverStaleQueueItems();
+                            ScrapeQueueService.QueueStats qStats = scraperService.getQueueStats();
+                            if (autoResumeQueue && qStats.queued() > 0) {
+                                log.info("Detected {} pending scrape_queue entries on startup ({} stale reset from IN_PROGRESS); auto-resuming Phase 2 queue...",
+                                    qStats.queued(), recovered);
+                                scraperService.startBackgroundResumeQueue(false);
+                            }
+                        } catch (Exception qEx) {
+                            log.warn("Startup scrape_queue resume check skipped: {}", qEx.getMessage());
+                        }
                     }
                 }
             });
@@ -962,6 +981,24 @@ public class PropertyAgentController {
         return ResponseEntity.status(code).body(status);
     }
 
+    @GetMapping("/scrape/queue-stats")
+    public ScrapeQueueService.QueueStats getScrapeQueueStats() {
+        return scraperService.getQueueStats();
+    }
+
+    @PostMapping("/scrape/resume")
+    public ResponseEntity<RightmoveScraperService.ScrapeJobStatus> resumeScrapeQueue(
+            @RequestParam(defaultValue = "false") boolean includeFailed) {
+        metadataCache.invalidateSuggestions();
+        RightmoveScraperService.ScrapeJobStatus status = scraperService.startBackgroundResumeQueue(includeFailed);
+        if (!status.accepted()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(status);
+        }
+        return status.running()
+            ? ResponseEntity.status(HttpStatus.ACCEPTED).body(status)
+            : ResponseEntity.ok(status);
+    }
+
     @GetMapping("/scrape/schedule")
     public ResponseEntity<?> getScheduleInfo() {
         if (scheduler == null) {
@@ -1021,6 +1058,7 @@ public class PropertyAgentController {
                 priceHistoryService.clearAll();
             }
             scraperService.clearAllDownloadedMedia();
+            scraperService.clearScrapeQueue();
             scraperService.resetStateOnDatabaseClear();
 
             String msg = "Cleared " + countBefore + " properties and local downloaded images from PostgreSQL & disk (shortlist & Home Report notes preserved by listing ID).";

@@ -219,40 +219,80 @@ if ($dockerCmd) {
     Write-WarnMsg "Docker CLI not found in PATH; Spring Boot docker compose starter will attempt to manage it."
 }
 
-# 4. Check Ollama
-Write-Step "Checking Ollama LLM service..."
-$ollamaRunning = $false
-try {
-    $ollamaCheck = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -Method Get -TimeoutSec 2 -ErrorAction SilentlyContinue
-    if ($ollamaCheck) {
-        $ollamaRunning = $true
-        Write-Success "Ollama service is online on http://127.0.0.1:11434"
-        $models = @($ollamaCheck.models | ForEach-Object { $_.name })
-        $hasVisionOrGemma = $models | Where-Object { $_ -match "gemma4" -or $_ -match "vision" -or $_ -match "llama3" }
-        $hasEmbed = $models | Where-Object { $_ -match "nomic-embed" -or $_ -match "embed" }
-        if ($hasVisionOrGemma) {
-            Write-Host "  Found vision/ranking model: $($hasVisionOrGemma -join ', ')" -ForegroundColor DarkGray
-        } else {
-            Write-WarnMsg "Recommended model 'gemma4:e4b' or 'llama3.2-vision' not detected. Ollama will fall back to heuristic extraction."
-        }
-        if ($hasEmbed) {
-            Write-Host "  Found embedding model: $($hasEmbed -join ', ')" -ForegroundColor DarkGray
-        } else {
-            Write-WarnMsg "Recommended embedding model 'nomic-embed-text' not found. Vector search requires 'ollama pull nomic-embed-text'."
-        }
+# 4. Check AI LLM Runtime (llama.cpp servers or Ollama)
+$useLlamaCppChat = $false
+if (-not [string]::IsNullOrWhiteSpace($env:AI_CHAT_PROVIDER)) {
+    $useLlamaCppChat = ($env:AI_CHAT_PROVIDER.Trim().ToLower() -match "^(llamacpp|llama\.cpp|llama-server|openai)$")
+} elseif (Test-Path "$AppDir\src\main\resources\application.yml") {
+    $ymlLines = Get-Content "$AppDir\src\main\resources\application.yml" -ErrorAction SilentlyContinue
+    $chatLine = ($ymlLines | Where-Object { $_ -match "^\s*chat-provider:" } | Select-Object -First 1)
+    if ($chatLine -and ($chatLine -match ":\s*(\$\{[^:]+:)?(llamacpp|llama\.cpp|llama-server|openai)")) {
+        $useLlamaCppChat = $true
     }
-} catch {
-    Write-WarnMsg "Ollama is not running on http://127.0.0.1:11434."
-    $ollamaBin = Find-CommandPath "ollama"
-    if (-not $ollamaBin -and (Test-Path "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe")) {
-        $ollamaBin = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
-    }
-    if ($ollamaBin) {
-        Write-Host "  Attempting to start Ollama in background ($ollamaBin serve)..." -ForegroundColor DarkGray
-        Start-Process -FilePath $ollamaBin -ArgumentList "serve" -WindowStyle Hidden
-        Start-Sleep -Seconds 3
+}
+
+if ($useLlamaCppChat) {
+    Write-Step "Checking llama.cpp dual servers (GPU :8081 + CPU Embeddings :8082)..."
+    $chatOk = $false
+    $embedOk = $false
+    try {
+        $r1 = Invoke-WebRequest -Uri "http://127.0.0.1:8081/health" -Method Get -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
+        if ($r1 -and $r1.StatusCode -eq 200) { $chatOk = $true }
+    } catch {}
+    try {
+        $r2 = Invoke-WebRequest -Uri "http://127.0.0.1:8082/health" -Method Get -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
+        if ($r2 -and $r2.StatusCode -eq 200) { $embedOk = $true }
+    } catch {}
+
+    if ($chatOk -and $embedOk) {
+        Write-Success "llama.cpp GPU Vision/Chat (:8081) and CPU Embedding (:8082) servers are online."
     } else {
-        Write-WarnMsg "Could not auto-start Ollama. The app will use deterministic heuristic scoring."
+        $llamaStartScript = Join-Path $AppDir "start-llama-servers.ps1"
+        $hasLlamaBin = (Get-ChildItem -Path (Join-Path $AppDir "tools\llama-cpp") -Filter "llama-server.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $hasGemmaGguf = Test-Path (Join-Path $AppDir "models\gemma-4-E2B-it-Q4_K_M.gguf")
+        if ((Test-Path $llamaStartScript) -and $hasLlamaBin -and $hasGemmaGguf) {
+            Write-Host "  Starting local llama.cpp dual servers via start-llama-servers.ps1 -SkipDownload..." -ForegroundColor DarkGray
+            & $llamaStartScript -SkipDownload
+        } else {
+            Write-WarnMsg "llama.cpp servers are offline (and local GGUF binaries/models were not found yet)."
+            Write-WarnMsg "Run '.\start-llama-servers.ps1' once to download llama-server + GGUF models, or set AI_CHAT_PROVIDER=ollama."
+        }
+    }
+} else {
+    Write-Step "Checking Ollama LLM service..."
+    $ollamaRunning = $false
+    try {
+        $ollamaCheck = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -Method Get -TimeoutSec 2 -ErrorAction SilentlyContinue
+        if ($ollamaCheck) {
+            $ollamaRunning = $true
+            Write-Success "Ollama service is online on http://127.0.0.1:11434"
+            $models = @($ollamaCheck.models | ForEach-Object { $_.name })
+            $hasVisionOrGemma = $models | Where-Object { $_ -match "gemma4" -or $_ -match "vision" -or $_ -match "llama3" }
+            $hasEmbed = $models | Where-Object { $_ -match "nomic-embed" -or $_ -match "embed" }
+            if ($hasVisionOrGemma) {
+                Write-Host "  Found vision/ranking model: $($hasVisionOrGemma -join ', ')" -ForegroundColor DarkGray
+            } else {
+                Write-WarnMsg "Recommended model 'gemma4:e4b' or 'llama3.2-vision' not detected. Ollama will fall back to heuristic extraction."
+            }
+            if ($hasEmbed) {
+                Write-Host "  Found embedding model: $($hasEmbed -join ', ')" -ForegroundColor DarkGray
+            } else {
+                Write-WarnMsg "Recommended embedding model 'nomic-embed-text' not found. Vector search requires 'ollama pull nomic-embed-text'."
+            }
+        }
+    } catch {
+        Write-WarnMsg "Ollama is not running on http://127.0.0.1:11434."
+        $ollamaBin = Find-CommandPath "ollama"
+        if (-not $ollamaBin -and (Test-Path "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe")) {
+            $ollamaBin = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
+        }
+        if ($ollamaBin) {
+            Write-Host "  Attempting to start Ollama in background ($ollamaBin serve)..." -ForegroundColor DarkGray
+            Start-Process -FilePath $ollamaBin -ArgumentList "serve" -WindowStyle Hidden
+            Start-Sleep -Seconds 3
+        } else {
+            Write-WarnMsg "Could not auto-start Ollama. The app will use deterministic heuristic scoring."
+        }
     }
 }
 

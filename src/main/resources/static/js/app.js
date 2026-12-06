@@ -52,6 +52,8 @@ window.propertyAgentApp = function propertyAgentApp() {
         scrapePollTimer: null,
         pollingInFlight: false,
         scrapeJob: State.createDefaultScrapeJob(),
+        queueStats: State.createDefaultQueueStats(),
+        resumingQueue: false,
         llmStatus: {},
         ranking: false,
         rankStatus: '',
@@ -285,7 +287,8 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.loadStations(),
                 this.loadSuggestions(),
                 this.fetchEmbeddingStats(),
-                this.loadWorkflowSummary()
+                this.loadWorkflowSummary(),
+                this.loadQueueStats()
             ]);
             if (this.embeddingInProgress) {
                 this.startEmbeddingPoll();
@@ -690,6 +693,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                             await this.loadSuggestions();
                             await this.fetchEmbeddingStats();
                             await this.loadWorkflowSummary();
+                            await this.loadQueueStats();
                             await this.runRanker();
                             if (this.showLogs) await this.loadLogs();
                         }
@@ -760,6 +764,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                         await this.loadSuggestions();
                         await this.fetchEmbeddingStats();
                         await this.loadWorkflowSummary();
+                        await this.loadQueueStats();
                         await this.runRanker();
                         await this.loadLogs();
                     }
@@ -1264,6 +1269,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                     currentStep: 'Idle — database cleared',
                     statusMessage: (data && data.status) || 'Database cleared.'
                 });
+                this.queueStats = State.createDefaultQueueStats();
                 this.scrapeStatus = (data && data.status) || 'Database cleared.';
                 this.rankStatus = 'Database cleared — 0 properties indexed';
                 this.refreshMap(false);
@@ -1273,6 +1279,44 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.scrapeStatus = 'Failed to clear database: ' + (e.message || 'error');
             } finally {
                 this.clearingDb = false;
+            }
+        },
+
+        async loadQueueStats() {
+            try {
+                const stats = await Api.getScrapeQueueStats();
+                this.queueStats = State.createDefaultQueueStats(stats);
+            } catch (e) {}
+        },
+
+        async resumeQueue(includeFailed = false) {
+            if ((this.scrapeJob && this.scrapeJob.running) || this.resumingQueue) {
+                this.scrapeBannerDismissed = false;
+                return;
+            }
+            this.resumingQueue = true;
+            this.cancellingJob = false;
+            this.scrapeBannerDismissed = false;
+            this.scrapeStatus = '';
+            try {
+                const data = await Api.resumeScrapeQueue(includeFailed);
+                this.scrapeJob = State.createDefaultScrapeJob(data);
+                this.scraping = !!data.running;
+                if (typeof data.totalIndexedCount === 'number') {
+                    this.totalIndexedCount = data.totalIndexedCount;
+                }
+                this.scrapeStatus = data.statusMessage || '';
+                if (data.running) {
+                    this.startFallbackPollingIfNeeded();
+                } else {
+                    await this.loadQueueStats();
+                    await this.loadSuggestions();
+                    await this.runRanker();
+                }
+            } catch (e) {
+                this.scrapeStatus = 'Failed to resume scrape queue: ' + (e.message || 'error');
+            } finally {
+                this.resumingQueue = false;
             }
         },
 
@@ -1687,8 +1731,14 @@ window.propertyAgentApp = function propertyAgentApp() {
 
         activeFilterChips() {
             const f = this.filters || {};
+            const propTypesKey = Array.isArray(f.propertyTypes)
+                ? f.propertyTypes.map(t => String(t)).sort().join(',')
+                : '';
             const chipKey = JSON.stringify([
                 !!f.bypassHardFilters,
+                Number(f.maxPrice || 0),
+                propTypesKey,
+                Number(f.minBedrooms || 0),
                 Number(f.maxUpfrontCashGbp || 0),
                 !!f.requireFreeStationParking,
                 !!f.requireStepFreeCategoryA,
@@ -1709,6 +1759,31 @@ window.propertyAgentApp = function propertyAgentApp() {
                     id: 'bypass',
                     label: '🔓 Cutoff Bypass Active',
                     clear: () => { this.filters.bypassHardFilters = false; this.runRanker(); }
+                });
+            }
+            if (Number(f.maxPrice || 0) > 0 && Number(f.maxPrice) !== 500000) {
+                chips.push({
+                    id: 'maxprice',
+                    label: 'Max £' + Number(f.maxPrice).toLocaleString(),
+                    clear: () => { this.filters.maxPrice = 500000; this.runRanker(); }
+                });
+            }
+            const normalizedTypes = Array.isArray(f.propertyTypes)
+                ? f.propertyTypes.map(t => String(t).toLowerCase()).sort().join(',')
+                : '';
+            if (Array.isArray(f.propertyTypes) && f.propertyTypes.length > 0
+                    && normalizedTypes !== 'bungalow,detached,semi-detached') {
+                chips.push({
+                    id: 'proptypes',
+                    label: 'Types: ' + f.propertyTypes.join(', '),
+                    clear: () => { this.filters.propertyTypes = ['Detached', 'Semi-Detached', 'Bungalow']; this.runRanker(); }
+                });
+            }
+            if (Number(f.minBedrooms || 0) > 1) {
+                chips.push({
+                    id: 'minbeds',
+                    label: '≥' + Number(f.minBedrooms) + ' Beds',
+                    clear: () => { this.filters.minBedrooms = 1; this.runRanker(); }
                 });
             }
             if (Number(f.maxUpfrontCashGbp || 0) > 0) {

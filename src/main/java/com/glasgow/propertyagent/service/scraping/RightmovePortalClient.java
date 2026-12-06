@@ -132,6 +132,10 @@ public class RightmovePortalClient {
     }
 
     public String buildRightmoveQueryParams(List<String> propertyTypes, int maxPrice, int minBedrooms) {
+        return buildRightmoveQueryParams(propertyTypes, 0, maxPrice, minBedrooms);
+    }
+
+    public String buildRightmoveQueryParams(List<String> propertyTypes, int minPrice, int maxPrice, int minBedrooms) {
         StringBuilder sb = new StringBuilder();
         if (propertyTypes != null && !propertyTypes.isEmpty()) {
             Set<String> tokens = new LinkedHashSet<>();
@@ -153,6 +157,9 @@ public class RightmovePortalClient {
             if (!tokens.isEmpty() && tokens.size() < 5) {
                 sb.append("&propertyTypes=").append(String.join("%2C", tokens));
             }
+        }
+        if (minPrice > 0) {
+            sb.append("&minPrice=").append(minPrice);
         }
         if (maxPrice > 0 && maxPrice < 5_000_000) {
             sb.append("&maxPrice=").append(maxPrice);
@@ -203,45 +210,25 @@ public class RightmovePortalClient {
 
         List<RightmoveCorridor> regionalDefaults = new ArrayList<>(List.of(
             new RightmoveCorridor("REGION^550", "Greater Glasgow", 55.8609, -4.2514, 7.5, baseRmRadius),
-            new RightmoveCorridor("REGION^1021", "Paisley & Renfrewshire", 55.8456, -4.4239, 7.5, baseRmRadius),
-            new RightmoveCorridor("REGION^61413", "South Lanarkshire", 55.7780, -4.1100, 12.0, baseRmRadius),
-            new RightmoveCorridor("REGION^61412", "North Lanarkshire", 55.8650, -3.9800, 10.0, baseRmRadius),
-            new RightmoveCorridor("REGION^462", "East Kilbride", 55.7644, -4.1769, 4.5, baseRmRadius)
+            new RightmoveCorridor("REGION^61265", "South Lanarkshire", 55.7780, -4.1100, 12.0, 0.0),
+            new RightmoveCorridor("REGION^61263", "North Lanarkshire", 55.8650, -3.9800, 10.0, 0.0),
+            new RightmoveCorridor("REGION^61463", "East Dunbartonshire", 55.9350, -4.2300, 6.5, 0.0),
+            new RightmoveCorridor("REGION^61259", "East Renfrewshire", 55.7850, -4.3350, 6.0, 0.0),
+            new RightmoveCorridor("REGION^1021", "Paisley & Renfrewshire", 55.8456, -4.4239, 7.5, 3.0),
+            new RightmoveCorridor("REGION^462", "East Kilbride", 55.7644, -4.1769, 4.5, 3.0),
+            new RightmoveCorridor("REGION^61527", "West Dunbartonshire", 55.9450, -4.5300, 7.5, 0.0),
+            new RightmoveCorridor("REGION^621", "Helensburgh", 56.0026, -4.7331, 5.0, 3.0),
+            new RightmoveCorridor("REGION^61556", "Inverclyde", 55.9450, -4.7600, 7.0, 0.0),
+            new RightmoveCorridor("REGION^61467", "North Ayrshire", 55.6550, -4.6950, 10.0, 0.0),
+            new RightmoveCorridor("REGION^61470", "South Ayrshire", 55.4650, -4.6150, 10.0, 0.0)
         ));
-
-        record OuterHub(String queryName, double lat, double lon, double spanMiles) {}
-        List<OuterHub> outerHubs = List.of(
-            new OuterHub("East Dunbartonshire", 55.9350, -4.2300, 6.5),
-            new OuterHub("East Renfrewshire", 55.7850, -4.3350, 6.0),
-            new OuterHub("West Dunbartonshire", 55.9450, -4.5300, 7.5),
-            new OuterHub("Helensburgh", 56.0026, -4.7331, 5.0),
-            new OuterHub("Inverclyde", 55.9450, -4.7600, 7.0),
-            new OuterHub("North Ayrshire", 55.6550, -4.6950, 10.0),
-            new OuterHub("South Ayrshire", 55.4650, -4.6150, 10.0)
-        );
-        for (OuterHub hub : outerHubs) {
-            double dist = stationService.calculateDistanceFromCenterMiles(locTrimmed, hub.lat(), hub.lon());
-            if (dist - hub.spanMiles() <= radiusMiles) {
-                boolean wasNegativeCached = typeaheadNegativeCache.getIfPresent(hub.queryName().toLowerCase(Locale.ROOT)) != null;
-                RightmoveCorridor resolved = lookupRightmoveTypeahead(hub.queryName(), baseRmRadius);
-                if (resolved != null) {
-                    regionalDefaults.add(new RightmoveCorridor(
-                        resolved.code(), resolved.displayName(), hub.lat(), hub.lon(), hub.spanMiles(), baseRmRadius
-                    ));
-                } else if (wasNegativeCached) {
-                    log.debug("Skipping outer corridor hub '{}' (cached typeahead miss)", hub.queryName());
-                } else {
-                    log.warn("Rightmove typeahead resolution returned null for corridor hub '{}'", hub.queryName());
-                }
-            }
-        }
 
         for (RightmoveCorridor reg : regionalDefaults) {
             double distFromCenter = stationService.calculateDistanceFromCenterMiles(locTrimmed, reg.approxLat(), reg.approxLon());
             if (distFromCenter - reg.spanMiles() <= radiusMiles && seenCodes.add(reg.code())) {
                 double effectiveQueryRadius = selected.isEmpty() && !isCentralGlasgow
                     ? normalizeRightmoveRadius(Math.min(40.0, Math.max(radiusMiles, distFromCenter - reg.spanMiles() * 0.5 + radiusMiles)))
-                    : baseRmRadius;
+                    : reg.queryRadiusMiles();
                 selected.add(new RightmoveCorridor(
                     reg.code(), reg.displayName(), reg.approxLat(), reg.approxLon(), reg.spanMiles(), effectiveQueryRadius
                 ));
@@ -269,7 +256,7 @@ public class RightmovePortalClient {
         }
 
         boolean looksLikePostcode = clean.matches("(?i)^(G|PA|ML|KA|FK|EH)\\d.*");
-        List<String> queries = looksLikePostcode ? List.of(clean) : List.of(clean + " Scotland", clean);
+        List<String> queries = looksLikePostcode ? List.of(clean) : List.of(clean, clean + " Scotland");
         Set<String> scottishHints = Set.of(
             "scotland", "glasgow", "lanarkshire", "renfrewshire", "dunbartonshire",
             "ayrshire", "inverclyde", "argyll", "stirling", "falkirk", "edinburgh", "lothian", "clyde"
@@ -278,7 +265,7 @@ public class RightmovePortalClient {
         for (String q : queries) {
             try {
                 String url = "https://los.rightmove.co.uk/typeahead?query="
-                    + URLEncoder.encode(q, StandardCharsets.UTF_8) + "&limit=6";
+                    + URLEncoder.encode(q, StandardCharsets.UTF_8).replace("+", "%20") + "&limit=6";
                 HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                     .header("User-Agent", userAgent)
                     .header("Accept", "application/json")
@@ -390,19 +377,23 @@ public class RightmovePortalClient {
     }
 
     public String buildSearchUrl(RightmoveCorridor corridor, int pageIdx, String queryFilters) {
+        return buildSearchUrl(corridor, pageIdx, queryFilters, 6);
+    }
+
+    public String buildSearchUrl(RightmoveCorridor corridor, int pageIdx, String queryFilters, int sortType) {
         String encodedIdentifier = URLEncoder.encode(corridor.code(), StandardCharsets.UTF_8);
         int indexOffset = pageIdx * 24;
+        int effectiveSortType = sortType > 0 ? sortType : 6;
         return String.format(Locale.ROOT,
-            "https://www.rightmove.co.uk/property-for-sale/find.html?searchType=SALE&locationIdentifier=%s&radius=%.1f&sortType=6&index=%d%s",
-            encodedIdentifier, corridor.queryRadiusMiles(), indexOffset, queryFilters
+            "https://www.rightmove.co.uk/property-for-sale/find.html?searchType=SALE&locationIdentifier=%s&radius=%.1f&sortType=%d&index=%d%s",
+            encodedIdentifier, corridor.queryRadiusMiles(), effectiveSortType, indexOffset, queryFilters
         );
     }
 
     public String fetchSearchPageNextData(String url, String corridorName) throws Exception {
         String html = headlessChromeService.fetchRenderedDom(url, 30);
         if (html == null || html.isBlank()) {
-            log.warn("Empty DOM from Rightmove {} — stopping corridor '{}'", url, corridorName);
-            return null;
+            throw new java.io.IOException("Empty DOM from Rightmove for " + corridorName);
         }
         String nextData = extractNextDataJson(html);
         if (nextData == null || nextData.isBlank()) {
@@ -576,7 +567,8 @@ public class RightmovePortalClient {
             ));
         }
 
-        return new PortalListingCandidate.PageCards(totalResults, 24, candidates);
+        int exactTotalPages = searchResults.path("pagination").path("total").asInt(0);
+        return new PortalListingCandidate.PageCards(totalResults, 24, candidates, exactTotalPages);
     }
 
     public PortalListingCandidate.DetailEnrichment fetchDetail(PortalListingCandidate candidate) {

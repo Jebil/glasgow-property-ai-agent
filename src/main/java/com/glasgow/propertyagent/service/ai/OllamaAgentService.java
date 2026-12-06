@@ -243,14 +243,18 @@ public class OllamaAgentService {
         }
 
         if (models == null) {
+            String providerLabel = ollamaClient.getActiveChatProviderLabel();
+            String setupHint = ollamaClient.isLlamaCppChatActive()
+                ? "Run '.\\start-llama-servers.ps1' to start llama-server on :8081/:8082."
+                : "Run 'ollama serve' and 'ollama pull gemma4:e2b' to enable multimodal floorplan & photo vision.";
             return new LlmStatusReport(
                 false,
                 false,
                 visionModel,
                 rankingModel,
                 List.of(),
-                "Heuristic Fallback Active (Ollama daemon offline at " + ollamaClient.getBaseUrl() + ")",
-                "Run 'ollama serve' and 'ollama pull gemma4:e2b' to enable multimodal floorplan & photo vision."
+                "Heuristic Fallback Active (" + providerLabel + " daemon offline at " + ollamaClient.getBaseUrl() + ")",
+                setupHint
             );
         }
 
