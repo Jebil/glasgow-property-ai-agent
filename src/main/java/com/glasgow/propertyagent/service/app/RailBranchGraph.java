@@ -119,7 +119,7 @@ public final class RailBranchGraph {
 
         boolean crossHub = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(oKey))
             != Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(tKey));
-        int cityInterchangeWait = crossHub ? 10 : 6;
+        int cityInterchangeWait = crossHub ? 15 : 6;
         int cityHubMins = origin.typicalTrainToGlasgowCentralMins() + cityInterchangeWait + target.typicalTrainToGlasgowCentralMins();
         int cityFreq = Math.max(2, Math.min(origin.trainsPerHourPeak(), target.trainsPerHourPeak()));
         RailJourney cityHubJourney = new RailJourney(cityHubMins, cityFreq, false, cityHubName, null);

@@ -125,8 +125,11 @@ class P3BacklogTest {
             milngavie, 0.2, null, "Motherwell", "motherwell", motherwellCoords
         );
         assertTrue(crossThrough.inVehicleMins() >= 30,
-            "Milngavie -> Motherwell through-train should be >= 30m, got " + crossThrough.inVehicleMins() + "m");
-        assertTrue(crossThrough.routeSummary().contains("Direct ScotRail"), crossThrough.routeSummary());
+            "Milngavie -> Motherwell cross-city trip should be >= 30m, got " + crossThrough.inVehicleMins() + "m");
+        assertTrue(crossThrough.routeSummary().contains("Milngavie") && crossThrough.routeSummary().contains("Motherwell"),
+            crossThrough.routeSummary());
+        assertTrue(scs.getScotRailRouter().findDirectEdge("MLN", "MTH").isPresent(),
+            "Evening Milngavie -> Motherwell direct through-trains remain recorded in NTROD edges");
 
         // 1-hop junction interchange (Bearsden -> Dalmuir via Hyndland/Partick faster than going into Central + back)
         StationProfile bearsden = scs.resolveStation("Bearsden");

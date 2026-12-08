@@ -14,6 +14,8 @@ import tools.jackson.databind.ObjectMapper;
 import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -34,8 +36,11 @@ public class StationCommuteService {
     public static final double GLASGOW_QUEEN_ST_LON = -4.2512;
     public static final double MAX_PAID_PARKING_MILES = 2.0;
     public static final double WALKABLE_STATION_MAX_MILES = 0.65;
+    public static final Path RUNTIME_TIMETABLE_PATH = Path.of("data", "rail-schedule", "scotrail-timetable.json");
     private static final int MAX_TARGET_ANCHOR_CACHE_SIZE = 256;
+    private static final int QUEEN_ST_CENTRAL_WALK_MINS = 12;
     private static final Pattern UK_OUTWARD_CODE_PATTERN = Pattern.compile("\\b([a-z]{1,2}\\d{1,2}[a-z]?)(?:\\s*\\d[a-z]{2})?\\b");
+    private static final Pattern CRS_CODE_PATTERN = Pattern.compile("CRS:\\s*([A-Z]{3})");
     public static final String NO_MAPPED_PAID_PARKING_FALLBACK =
         "No mapped public paid car park within 2.0 mi — use nearby free Park & Ride hub or local on-street/Google Maps search";
 
@@ -60,6 +65,8 @@ public class StationCommuteService {
     private final Map<String, String> stationCorridorGroup = new LinkedHashMap<>();
     private final Map<String, Set<String>> stationServedLines = new LinkedHashMap<>();
     private final Map<String, Boolean> stationTerminatesQueenStHigh = new LinkedHashMap<>();
+    private final Map<String, String> stationKeyToCrs = new LinkedHashMap<>();
+    private final Map<String, String> crsToStationKey = new LinkedHashMap<>();
     private final Map<String, double[]> centerLocationCoordinates = new LinkedHashMap<>();
     private final Map<String, SubwayHub> subwayRegistry = new LinkedHashMap<>();
     private final Cache<String, TargetTransitAnchor> targetAnchorCache = Caffeine.newBuilder()
@@ -71,6 +78,8 @@ public class StationCommuteService {
     private List<StationCoord> freeParkingStations = List.of();
     private List<StationCoord> categoryAStations = List.of();
     private DatasetMetadata datasetMetadata;
+    private volatile ScotRailJourneyRouter scotRailRouter;
+    private volatile boolean runtimeTimetableActive = false;
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record DatasetMetadata(
@@ -267,12 +276,52 @@ public class StationCommuteService {
             populateNearestFreeParkAndRides();
             populateNearestPaidParkings();
             rebuildPartitionedStationLists();
+            registerCoreTerminusCrsMappings();
+            ScotRailJourneyRouter loadedRouter = null;
+            if (Files.isRegularFile(RUNTIME_TIMETABLE_PATH)) {
+                try {
+                    loadedRouter = ScotRailJourneyRouter.loadFromFile(mapper, RUNTIME_TIMETABLE_PATH);
+                    this.runtimeTimetableActive = true;
+                    log.info("Loaded runtime ScotRail timetable override from {} ({} stations, {} direct links)",
+                        RUNTIME_TIMETABLE_PATH, loadedRouter.getStationCount(), loadedRouter.getDirectEdgeCount());
+                } catch (Exception rtEx) {
+                    log.warn("Failed loading runtime timetable {} (falling back to bundled classpath): {}",
+                        RUNTIME_TIMETABLE_PATH, rtEx.getMessage());
+                }
+            }
+            if (loadedRouter == null) {
+                loadedRouter = ScotRailJourneyRouter.loadFromClasspath(mapper);
+                this.runtimeTimetableActive = false;
+            }
+            this.scotRailRouter = loadedRouter;
             log.info("Loaded Strathclyde transit network dataset: {} ScotRail stations ({} free P&R, {} Cat A), {} Subway hubs, {} paid car parks, {} total destination aliases",
                 stationRegistry.size(), freeParkingStations.size(), categoryAStations.size(),
                 subwayRegistry.size(), publicPaidCarParks.size(), centerLocationCoordinates.size());
         } catch (Exception e) {
             throw new IllegalStateException("Failed to load " + TRANSIT_NETWORK_RESOURCE + ": " + e.getMessage(), e);
         }
+    }
+
+    private void registerCoreTerminusCrsMappings() {
+        stationKeyToCrs.put("glasgow central", "GLC");
+        stationKeyToCrs.put("glasgow central station", "GLC");
+        stationKeyToCrs.put("glasgow central low level", "GCL");
+        stationKeyToCrs.put("glasgow queen street", "GLQ");
+        stationKeyToCrs.put("glasgow queen st", "GLQ");
+        stationKeyToCrs.put("glasgow queen street low level", "GQL");
+        stationKeyToCrs.put("edinburgh", "EDB");
+        stationKeyToCrs.put("edinburgh waverley", "EDB");
+        stationKeyToCrs.put("stirling", "STG");
+        stationKeyToCrs.put("falkirk high", "FKK");
+        stationKeyToCrs.put("falkirk grahamston", "FKG");
+        crsToStationKey.putIfAbsent("GLC", "glasgow central");
+        crsToStationKey.putIfAbsent("GCL", "glasgow central low level");
+        crsToStationKey.putIfAbsent("GLQ", "glasgow queen street");
+        crsToStationKey.putIfAbsent("GQL", "glasgow queen street low level");
+        crsToStationKey.putIfAbsent("EDB", "edinburgh waverley");
+        crsToStationKey.putIfAbsent("STG", "stirling");
+        crsToStationKey.putIfAbsent("FKK", "falkirk high");
+        crsToStationKey.putIfAbsent("FKG", "falkirk grahamston");
     }
 
     private void rebuildPartitionedStationLists() {
@@ -443,6 +492,12 @@ public class StationCommuteService {
             : Set.of());
         stationTerminatesQueenStHigh.put(key, queenStPrimary);
         centerLocationCoordinates.put(key, new double[]{lat, lon});
+        Matcher crsMatcher = CRS_CODE_PATTERN.matcher(effectiveFacilities);
+        if (crsMatcher.find()) {
+            String crs = crsMatcher.group(1).toUpperCase(Locale.ROOT);
+            stationKeyToCrs.put(key, crs);
+            crsToStationKey.putIfAbsent(crs, key);
+        }
     }
 
     private void registerSubway(SubwayHub hub) {
@@ -474,6 +529,90 @@ public class StationCommuteService {
 
     public List<PublicPaidCarPark> getPublicPaidCarParks() {
         return publicPaidCarParks;
+    }
+
+    public ScotRailJourneyRouter getScotRailRouter() {
+        return scotRailRouter;
+    }
+
+    public synchronized void reloadScotRailTimetable(ScotRailJourneyRouter.TimetableData data, boolean fromRuntimeFile) {
+        if (data == null) {
+            return;
+        }
+        this.scotRailRouter = new ScotRailJourneyRouter(data);
+        this.runtimeTimetableActive = fromRuntimeFile;
+        this.targetAnchorCache.invalidateAll();
+        log.info("Hot-reloaded ScotRail timetable ({} stations, {} direct links, runtimeOverride={})",
+            this.scotRailRouter.getStationCount(), this.scotRailRouter.getDirectEdgeCount(), fromRuntimeFile);
+    }
+
+    public Map<String, Object> getScotRailTimetableSummary() {
+        ScotRailJourneyRouter router = this.scotRailRouter;
+        ScotRailJourneyRouter.TimetableMetadata meta = router != null ? router.getMetadata() : null;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("loaded", router != null && router.isAvailable());
+        out.put("runtimeOverrideActive", runtimeTimetableActive);
+        out.put("source", meta != null && meta.source() != null ? meta.source() : "Bundled fallback");
+        out.put("ntrodSequence", meta != null && meta.ntrodSequence() != null ? meta.ntrodSequence() : "");
+        out.put("referenceDate", meta != null && meta.referenceDate() != null ? meta.referenceDate() : "");
+        out.put("stationCount", router != null ? router.getStationCount() : 0);
+        out.put("directEdgeCount", router != null ? router.getDirectEdgeCount() : 0);
+        out.put("activeTrainCount", meta != null ? meta.activeTrainCount() : 0);
+        return out;
+    }
+
+    public Optional<ScotRailJourneyRouter.RoutedJourney> routeScotRail(String originStationOrCrs, String targetLocationOrCrs) {
+        String originCrs = resolveStationCrs(originStationOrCrs);
+        Set<String> targetCrsSet = resolveTargetCrsSet(targetLocationOrCrs);
+        if (originCrs == null || targetCrsSet.isEmpty() || scotRailRouter == null) {
+            return Optional.empty();
+        }
+        return scotRailRouter.route(originCrs, targetCrsSet);
+    }
+
+    String resolveStationCrs(String stationOrCrs) {
+        if (stationOrCrs == null || stationOrCrs.isBlank()) {
+            return null;
+        }
+        String clean = stationOrCrs.trim();
+        String lower = clean.toLowerCase(Locale.ROOT);
+        String direct = stationKeyToCrs.get(lower);
+        if (direct != null) {
+            return direct;
+        }
+        if (clean.length() == 3 && clean.chars().allMatch(Character::isLetter)) {
+            String upper = clean.toUpperCase(Locale.ROOT);
+            if (crsToStationKey.containsKey(upper)) {
+                return upper;
+            }
+        }
+        StationProfile matched = resolveStation(clean);
+        if (matched != null && matched.stationName() != null) {
+            return stationKeyToCrs.get(matched.stationName().toLowerCase(Locale.ROOT));
+        }
+        return null;
+    }
+
+    Set<String> resolveTargetCrsSet(String targetLocationOrCrs) {
+        if (targetLocationOrCrs == null || targetLocationOrCrs.isBlank()) {
+            return Set.of();
+        }
+        String lower = targetLocationOrCrs.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("glasgow central") || "glasgow".equals(lower)
+                || lower.contains("st enoch") || lower.contains("argyle")) {
+            return Set.of("GLC", "GCL");
+        }
+        if (lower.contains("queen street") || lower.contains("queen st") || lower.contains("buchanan")) {
+            return Set.of("GLQ", "GQL");
+        }
+        if (lower.contains("edinburgh") || "edb".equals(lower)) {
+            return Set.of("EDB");
+        }
+        if (lower.contains("stirling") || "stg".equals(lower)) {
+            return Set.of("STG");
+        }
+        String direct = resolveStationCrs(targetLocationOrCrs);
+        return direct != null ? Set.of(direct) : Set.of();
     }
 
     public StationProfile resolveStation(String rawStationName) {
@@ -1244,34 +1383,97 @@ public class StationCommuteService {
         String normTargetLower = targetLower != null ? targetLower.toLowerCase(Locale.ROOT) : "";
         boolean targetIsCentral = normTargetLower.contains("glasgow central") || "glasgow".equals(normTargetLower)
             || normTargetLower.contains("st enoch") || normTargetLower.contains("argyle");
-        boolean targetIsQueenSt = normTargetLower.contains("queen street") || normTargetLower.contains("buchanan");
+        boolean targetIsQueenSt = normTargetLower.contains("queen street") || normTargetLower.contains("queen st")
+            || normTargetLower.contains("buchanan");
+        boolean targetIsIntercity = normTargetLower.contains("edinburgh") || normTargetLower.contains("stirling");
 
         int trainMins;
         int freq = railStation.trainsPerHourPeak();
         String routeDesc;
 
+        String originCrs = resolveStationCrs(railStation.stationName());
+        Set<String> routerTargetCrs = Set.of();
+        String targetDisplayName = targetStation.stationName();
         if (targetIsCentral) {
-            int hubTransfer = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(originKey)) ? 6 : 0; // Queen St -> Central walk/link
-            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
-            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
-                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
-                : 0;
+            routerTargetCrs = Set.of("GLC", "GCL");
+            targetDisplayName = "Glasgow Central";
             targetEgressMins = 0;
-            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Central (%s + %s, %d/hr peak)",
-                railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "train"), accessDesc, freq);
         } else if (targetIsQueenSt) {
-            int hubTransfer = isQueenStLine ? 0 : 6; // Central -> Queen St walk/Subway
-            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
-            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
-                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
-                : 0;
+            routerTargetCrs = Set.of("GLQ", "GQL");
+            targetDisplayName = "Glasgow Queen St";
             targetEgressMins = 0;
-            routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Queen St (%s + %s, %d/hr peak)",
-                railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "rail"), accessDesc, freq);
-        } else if (originKey.equals(targetStationKey) && targetEgressMiles <= 1.2) {
+        } else if (targetIsIntercity) {
+            routerTargetCrs = resolveTargetCrsSet(normTargetLower);
+            targetDisplayName = normTargetLower.contains("edinburgh") ? "Edinburgh Waverley" : "Stirling";
+            targetEgressMins = 3;
+        } else if (!(originKey.equals(targetStationKey) && targetEgressMiles <= 1.2)) {
+            String tCrs = resolveStationCrs(targetStation.stationName());
+            if (tCrs != null) {
+                routerTargetCrs = Set.of(tCrs);
+            }
+        }
+
+        Optional<ScotRailJourneyRouter.RoutedJourney> timetableRoute =
+            (originCrs != null && !routerTargetCrs.isEmpty() && scotRailRouter != null)
+                ? scotRailRouter.route(originCrs, routerTargetCrs)
+                : Optional.empty();
+
+        if (!targetIsCentral && !targetIsQueenSt && !targetIsIntercity
+                && originKey.equals(targetStationKey) && targetEgressMiles <= 1.2) {
             trainMins = 0;
             freq = Math.max(freq, 6);
             routeDesc = String.format(Locale.ROOT, "🚆 Local station %s (%s, %.1f mi)", railStation.stationName(), accessDesc, distToStation);
+        } else if (timetableRoute.isPresent()) {
+            ScotRailJourneyRouter.RoutedJourney j = timetableRoute.get();
+            trainMins = j.totalMins();
+            freq = j.peakTph();
+            if (j.transferWalkMins() > 0 && j.changes() == 0) {
+                routeDesc = String.format(Locale.ROOT,
+                    "🚆 ScotRail %s → %s (%s) + %dm walk to %s + %s (%d/hr peak)",
+                    railStation.stationName(), j.viaStationName(),
+                    formatRailLegMins(j.railMins(), j.fastestRailMins(), "train"),
+                    j.transferWalkMins(), targetDisplayName, accessDesc, freq);
+            } else if (j.changes() == 0) {
+                String prefix = (targetIsCentral || targetIsQueenSt || targetIsIntercity) ? "🚆 ScotRail " : "🚆 Direct ScotRail ";
+                routeDesc = String.format(Locale.ROOT, "%s%s → %s (%s + %s, %d/hr peak)",
+                    prefix, railStation.stationName(), targetDisplayName,
+                    formatRailLegMins(j.railMins(), j.fastestRailMins(), "train"), accessDesc, freq);
+            } else {
+                routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → %s → %s (%dm rail incl. change + %s, %d/hr)",
+                    railStation.stationName(), j.viaStationName(), targetDisplayName, trainMins, accessDesc, freq);
+            }
+        } else if (targetIsCentral) {
+            int hubTransfer = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(originKey)) ? QUEEN_ST_CENTRAL_WALK_MINS : 0;
+            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
+            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
+                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
+                : 0;
+            if (hubTransfer > 0) {
+                routeDesc = String.format(Locale.ROOT,
+                    "🚆 ScotRail %s → Glasgow Queen Street (%s) + %dm walk to Glasgow Central + %s (%d/hr peak)",
+                    railStation.stationName(),
+                    formatRailLegMins(railStation.typicalTrainToGlasgowCentralMins(), railStation.fastestTrainToGlasgowCentralMins(), "train"),
+                    hubTransfer, accessDesc, freq);
+            } else {
+                routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Central (%s + %s, %d/hr peak)",
+                    railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "train"), accessDesc, freq);
+            }
+        } else if (targetIsQueenSt) {
+            int hubTransfer = isQueenStLine ? 0 : QUEEN_ST_CENTRAL_WALK_MINS;
+            trainMins = railStation.typicalTrainToGlasgowCentralMins() + hubTransfer;
+            int fastestWithTransfer = railStation.fastestTrainToGlasgowCentralMins() > 0
+                ? railStation.fastestTrainToGlasgowCentralMins() + hubTransfer
+                : 0;
+            if (hubTransfer > 0) {
+                routeDesc = String.format(Locale.ROOT,
+                    "🚆 ScotRail %s → Glasgow Central (%s) + %dm walk to Glasgow Queen St + %s (%d/hr peak)",
+                    railStation.stationName(),
+                    formatRailLegMins(railStation.typicalTrainToGlasgowCentralMins(), railStation.fastestTrainToGlasgowCentralMins(), "train"),
+                    hubTransfer, accessDesc, freq);
+            } else {
+                routeDesc = String.format(Locale.ROOT, "🚆 ScotRail %s → Glasgow Queen St (%s + %s, %d/hr peak)",
+                    railStation.stationName(), formatRailLegMins(trainMins, fastestWithTransfer, "rail"), accessDesc, freq);
+            }
         } else {
             RailBranchGraph.RailJourney journey = RailBranchGraph.computeJourney(
                 originKey, railStation, originStationCoords,
@@ -1725,7 +1927,20 @@ public class StationCommuteService {
     }
 
     public int calculateDoorToCentralMins(double distanceToStationMiles, StationProfile station) {
-        return estimateStationAccessMins(distanceToStationMiles) + station.typicalTrainToGlasgowCentralMins();
+        int accessMins = estimateStationAccessMins(distanceToStationMiles);
+        if (station == null) {
+            return accessMins;
+        }
+        String originCrs = resolveStationCrs(station.stationName());
+        if (originCrs != null && scotRailRouter != null) {
+            Optional<ScotRailJourneyRouter.RoutedJourney> routed = scotRailRouter.route(originCrs, Set.of("GLC", "GCL"));
+            if (routed.isPresent()) {
+                return accessMins + routed.get().totalMins();
+            }
+        }
+        String originKey = station.stationName() != null ? station.stationName().toLowerCase(Locale.ROOT) : "";
+        int fallbackTransfer = Boolean.TRUE.equals(stationTerminatesQueenStHigh.get(originKey)) ? QUEEN_ST_CENTRAL_WALK_MINS : 0;
+        return accessMins + station.typicalTrainToGlasgowCentralMins() + fallbackTransfer;
     }
 
     /**

@@ -308,6 +308,7 @@ html.dark .hover\:text-rose-700:hover {
 
 /* Form controls */
 html.dark input[type="text"],
+html.dark input[type="password"],
 html.dark input[type="number"],
 html.dark select,
 html.dark textarea {
@@ -316,10 +317,12 @@ html.dark textarea {
     border-color: #334155;
 }
 html.dark input[type="text"]:focus,
+html.dark input[type="password"]:focus,
 html.dark input[type="number"]:focus,
 html.dark select:focus,
 html.dark textarea:focus,
 html.dark input[type="text"]:focus-visible,
+html.dark input[type="password"]:focus-visible,
 html.dark input[type="number"]:focus-visible,
 html.dark select:focus-visible,
 html.dark textarea:focus-visible {
@@ -329,6 +332,7 @@ html.dark textarea:focus-visible {
 }
 
 html.dark input[type="text"]:disabled,
+html.dark input[type="password"]:disabled,
 html.dark input[type="number"]:disabled,
 html.dark select:disabled,
 html.dark textarea:disabled,

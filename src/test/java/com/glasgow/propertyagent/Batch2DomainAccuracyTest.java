@@ -515,13 +515,13 @@ class Batch2DomainAccuracyTest {
         StationCommuteService.ModeOption opt = stationService.evaluateSingleStationTrainOption(
             motherwell, 0.70, "Glasgow Central", "glasgow central", centralCoords
         );
-        assertEquals(25, opt.inVehicleMins());
-        assertEquals(33, opt.doorToTargetMins(), "0.70 mi drive (8m) + 25m avg ScotRail = 33m");
-        assertEquals(4, opt.servicesPerHourPeak());
-        assertTrue(opt.routeSummary().contains("25m train (16m fastest)"), opt.routeSummary());
+        assertEquals(24, opt.inVehicleMins());
+        assertEquals(32, opt.doorToTargetMins(), "0.70 mi drive (8m) + 24m typical NTROD ScotRail = 32m");
+        assertEquals(6, opt.servicesPerHourPeak());
+        assertTrue(opt.routeSummary().contains("24m train (18m fastest)"), opt.routeSummary());
         assertTrue(opt.routeSummary().contains("8m drive"), opt.routeSummary());
 
-        assertEquals(33, stationService.calculateDoorToCentralMins(0.70, motherwell));
+        assertEquals(32, stationService.calculateDoorToCentralMins(0.70, motherwell));
 
         assertEquals(2, stationService.resolveStation("Wishaw").trainsPerHourPeak());
         assertEquals(2, stationService.resolveStation("Shieldmuir").trainsPerHourPeak());

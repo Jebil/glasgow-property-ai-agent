@@ -68,6 +68,20 @@ window.propertyAgentApp = function propertyAgentApp() {
         loggingIn: false,
         currentUser: State.createDefaultCurrentUser(),
         resumingQueue: false,
+        showAdminPage: false,
+        adminRailStatus: null,
+        adminRailLoading: false,
+        adminRailError: '',
+        adminRailSuccess: '',
+        adminRailForm: {
+            username: '',
+            password: '',
+            feedType: 'CIF_HA_TOC_FULL_DAILY',
+            refreshPropertyCommutes: true
+        },
+        adminRailPollTimer: null,
+        adminActionBusy: false,
+        adminActionStatus: '',
         llmStatus: {},
         ranking: false,
         rankStatus: '',
@@ -212,7 +226,9 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         handleEscapeKey() {
-            if (this.showCompareModal) {
+            if (this.showAdminPage) {
+                this.closeAdminPage();
+            } else if (this.showCompareModal) {
                 this.showCompareModal = false;
             } else if (this.selectedProperty !== null) {
                 this.selectedProperty = null;
@@ -222,6 +238,10 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         cleanupResources() {
+            if (this.adminRailPollTimer) {
+                clearTimeout(this.adminRailPollTimer);
+                this.adminRailPollTimer = null;
+            }
             if (this.rankDebounceTimer) {
                 clearTimeout(this.rankDebounceTimer);
                 this.rankDebounceTimer = null;
@@ -298,7 +318,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                             this._bodyOverflowBeforeModal = document.body.style.overflow || '';
                             document.body.style.overflow = 'hidden';
                         }
-                    } else if (!isOpen && !this.selectedProperty && !this.showCompareModal) {
+                    } else if (!isOpen && !this.selectedProperty && !this.showCompareModal && !this.showAdminPage) {
                         if (this._bodyOverflowBeforeModal !== null && document.body) {
                             document.body.style.overflow = this._bodyOverflowBeforeModal;
                             this._bodyOverflowBeforeModal = null;
@@ -312,6 +332,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 };
                 this.$watch('selectedProperty', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
                 this.$watch('showCompareModal', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
+                this.$watch('showAdminPage', (val, oldVal) => syncModalUiState(!!val, !!oldVal));
             }
             try {
                 const authStatus = await Api.getAuthStatus();
@@ -359,6 +380,12 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.skipNextPrefSave = true;
             await this.runRanker();
             await this.loadLogs();
+            try {
+                const params = new URLSearchParams(window.location.search || '');
+                if (params.get('view') === 'admin' && this.isAdmin()) {
+                    await this.openAdminPage();
+                }
+            } catch (ignored) {}
         },
 
         async submitLocalLogin() {
@@ -765,6 +792,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async triggerEmbedAll() {
+            if (!this.isAdmin()) return;
             if (this.embeddingInProgress) return;
             this.embeddingInProgress = true;
             try {
@@ -1277,6 +1305,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async reanalyzeLlm(onlyFailed = false) {
+            if (!this.isAdmin()) return;
             if (this.scrapeJob && this.scrapeJob.running) {
                 this.scrapeBannerDismissed = false;
                 return;
@@ -1546,6 +1575,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async clearDatabase() {
+            if (!this.isAdmin()) return;
             if (this.scrapeJob && this.scrapeJob.running) {
                 return;
             }
@@ -1800,6 +1830,7 @@ window.propertyAgentApp = function propertyAgentApp() {
         },
 
         async resumeQueue(includeFailed = false) {
+            if (!this.isAdmin()) return;
             if ((this.scrapeJob && this.scrapeJob.running) || this.resumingQueue) {
                 this.scrapeBannerDismissed = false;
                 return;
@@ -2363,6 +2394,154 @@ window.propertyAgentApp = function propertyAgentApp() {
             }
             this._activeFilterChipsCache = { key: chipKey, value: chips };
             return chips;
+        },
+
+        async openAdminPage() {
+            if (!this.isAdmin()) return;
+            this.showAdminPage = true;
+            this.mobileToolsOpen = false;
+            this.adminRailError = '';
+            this.adminRailSuccess = '';
+            this.adminActionStatus = '';
+            await this.loadAdminRailStatus();
+        },
+
+        closeAdminPage() {
+            this.showAdminPage = false;
+            if (this.adminRailForm) {
+                this.adminRailForm.password = '';
+            }
+            if (this.adminRailPollTimer) {
+                clearTimeout(this.adminRailPollTimer);
+                this.adminRailPollTimer = null;
+            }
+        },
+
+        async loadAdminRailStatus() {
+            if (!this.isAdmin()) return;
+            try {
+                const prevRunning = Boolean(this.adminRailStatus && this.adminRailStatus.running);
+                const status = await Api.getAdminRailScheduleStatus();
+                this.adminRailStatus = status;
+                if (status && status.running) {
+                    if (this.adminRailPollTimer) clearTimeout(this.adminRailPollTimer);
+                    this.adminRailPollTimer = setTimeout(() => this.loadAdminRailStatus(), 2000);
+                } else {
+                    if (this.adminRailPollTimer) {
+                        clearTimeout(this.adminRailPollTimer);
+                        this.adminRailPollTimer = null;
+                    }
+                    if (status && status.state === 'FAILED' && prevRunning) {
+                        this.adminRailError = status.statusMessage || 'Network Rail schedule sync failed.';
+                    } else if (status && status.state === 'COMPLETED' && prevRunning) {
+                        this.adminRailSuccess = status.statusMessage || 'ScotRail schedule compiled and reloaded.';
+                        await this.loadStations();
+                        await this.runRanker();
+                    }
+                }
+            } catch (e) {
+                this.adminRailError = (e && e.message) ? e.message : 'Failed loading Network Rail status.';
+            }
+        },
+
+        async submitNetworkRailSync() {
+            if (!this.isAdmin() || this.adminRailLoading) return;
+            const user = (this.adminRailForm.username || '').trim();
+            const pass = this.adminRailForm.password || '';
+            if (!user || !pass.trim()) {
+                this.adminRailError = 'Network Rail username/email and password are required.';
+                return;
+            }
+            this.adminRailLoading = true;
+            this.adminRailError = '';
+            this.adminRailSuccess = '';
+            try {
+                const res = await Api.syncAdminRailSchedule({
+                    username: user,
+                    password: pass,
+                    feedType: this.adminRailForm.feedType || 'CIF_HA_TOC_FULL_DAILY',
+                    refreshPropertyCommutes: Boolean(this.adminRailForm.refreshPropertyCommutes)
+                });
+                this.adminRailForm.password = '';
+                this.adminRailStatus = res && res.status ? res.status : res;
+                if (res && res._httpStatus === 409) {
+                    this.adminRailError = res.message || 'A Network Rail schedule sync is already running.';
+                } else {
+                    this.adminRailSuccess = 'Download & compile started in background...';
+                }
+                if (this.adminRailPollTimer) clearTimeout(this.adminRailPollTimer);
+                this.adminRailPollTimer = setTimeout(() => this.loadAdminRailStatus(), 1500);
+            } catch (e) {
+                this.adminRailForm.password = '';
+                this.adminRailError = (e && e.message) ? e.message : 'Failed starting Network Rail feed sync.';
+            } finally {
+                this.adminRailLoading = false;
+            }
+        },
+
+        async recompileLocalRailFeed() {
+            if (!this.isAdmin() || this.adminRailLoading) return;
+            this.adminRailLoading = true;
+            this.adminRailError = '';
+            this.adminRailSuccess = '';
+            try {
+                const res = await Api.recompileAdminRailSchedule(Boolean(this.adminRailForm.refreshPropertyCommutes));
+                this.adminRailStatus = res && res.status ? res.status : res;
+                this.adminRailSuccess = 'Recompiling local NTROD toc-full.gz in background...';
+                if (this.adminRailPollTimer) clearTimeout(this.adminRailPollTimer);
+                this.adminRailPollTimer = setTimeout(() => this.loadAdminRailStatus(), 1500);
+            } catch (e) {
+                this.adminRailError = (e && e.message) ? e.message : 'Failed compiling local toc-full.gz.';
+            } finally {
+                this.adminRailLoading = false;
+            }
+        },
+
+        async recalculateRailCommutesNow() {
+            if (!this.isAdmin() || this.adminActionBusy) return;
+            this.adminActionBusy = true;
+            this.adminRailError = '';
+            this.adminRailSuccess = '';
+            try {
+                const res = await Api.recalculateAdminRailCommutes();
+                this.adminRailSuccess = (res && res.message) ? res.message : 'Recalculated stored commutes.';
+                await this.loadAdminRailStatus();
+                await this.runRanker();
+            } catch (e) {
+                this.adminRailError = (e && e.message) ? e.message : 'Failed recalculating stored commutes.';
+            } finally {
+                this.adminActionBusy = false;
+            }
+        },
+
+        async reconcileMetadataNow() {
+            if (!this.isAdmin() || this.adminActionBusy) return;
+            this.adminActionBusy = true;
+            this.adminActionStatus = '';
+            try {
+                const res = await Api.reconcileMetadata();
+                this.adminActionStatus = (res && res.message) ? res.message : 'Metadata reconciled.';
+                await this.runRanker();
+            } catch (e) {
+                this.adminActionStatus = 'Reconcile error: ' + ((e && e.message) ? e.message : 'failed');
+            } finally {
+                this.adminActionBusy = false;
+            }
+        },
+
+        async triggerDailyScheduleNow() {
+            if (!this.isAdmin() || this.adminActionBusy) return;
+            this.adminActionBusy = true;
+            this.adminActionStatus = '';
+            try {
+                const res = await Api.triggerDailyScheduleNow();
+                this.adminActionStatus = (res && (res.statusMessage || res.message)) || 'Daily consolidated scrape triggered.';
+                await this.loadScrapeStatus(true);
+            } catch (e) {
+                this.adminActionStatus = 'Daily schedule error: ' + ((e && e.message) ? e.message : 'failed');
+            } finally {
+                this.adminActionBusy = false;
+            }
         }
     };
 };

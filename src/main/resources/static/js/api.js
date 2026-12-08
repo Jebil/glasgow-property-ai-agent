@@ -244,6 +244,54 @@ window.PropertyAgentApi = (function () {
             }
             return data;
         },
+        reconcileMetadata: async function () {
+            const res = await fetch('/api/properties/reconcile-metadata', { method: 'POST' });
+            const data = await res.json().catch(function () { return {}; });
+            if (!res.ok) {
+                throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
+            }
+            return data;
+        },
+        triggerDailyScheduleNow: async function () {
+            const res = await fetch('/api/properties/scrape/schedule/trigger', { method: 'POST' });
+            const data = await res.json().catch(function () { return {}; });
+            if (!res.ok && res.status !== 409) {
+                throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
+            }
+            return data;
+        },
+        getAdminRailScheduleStatus: function () {
+            return fetchJson('/api/admin/rail-schedule/status');
+        },
+        syncAdminRailSchedule: async function (payload) {
+            const res = await fetch('/api/admin/rail-schedule/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json().catch(function () { return {}; });
+            if (!res.ok && res.status !== 409) {
+                throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
+            }
+            data._httpStatus = res.status;
+            return data;
+        },
+        recompileAdminRailSchedule: async function (refreshPropertyCommutes) {
+            const res = await fetch('/api/admin/rail-schedule/recompile', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ refreshPropertyCommutes: Boolean(refreshPropertyCommutes) })
+            });
+            const data = await res.json().catch(function () { return {}; });
+            if (!res.ok && res.status !== 409) {
+                throw new Error(data.message || data.status || data.error || ('HTTP ' + res.status));
+            }
+            data._httpStatus = res.status;
+            return data;
+        },
+        recalculateAdminRailCommutes: function () {
+            return fetchJson('/api/admin/rail-schedule/recalculate-db', { method: 'POST' });
+        },
         chat: function (payload, abortSignal) {
             return fetchJson('/api/chat', {
                 method: 'POST',
