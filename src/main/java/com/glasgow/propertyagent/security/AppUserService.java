@@ -2,8 +2,7 @@ package com.glasgow.propertyagent.security;
 
 import com.glasgow.propertyagent.entity.AppUserEntity;
 import com.glasgow.propertyagent.repository.AppUserRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -23,10 +22,10 @@ import java.util.stream.Collectors;
  * Resolves and auto-provisions Cloudflare Access users in {@code app_users}, deriving ADMIN vs USER
  * roles from configured admin email allowlists and throttling {@code last_seen_at} updates.
  */
+@Slf4j
 @Service
 public class AppUserService {
 
-    private static final Logger log = LoggerFactory.getLogger(AppUserService.class);
     private static final long LAST_SEEN_THROTTLE_MS = 300_000L; // 5 minutes
 
     private final AppUserRepository repository;

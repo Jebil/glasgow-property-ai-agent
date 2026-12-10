@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.ai;
 
+import com.appplatform.ai.VisionImagePreprocessor;
 import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.scraping.PropertyMediaService;
 import com.glasgow.propertyagent.service.app.PropertyScoringEngine;
@@ -11,8 +12,7 @@ import com.glasgow.propertyagent.model.RankedPropertyResponse;
 import com.glasgow.propertyagent.model.SearchFilterRequest;
 import com.glasgow.propertyagent.model.StationProfile;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -23,7 +23,6 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -39,10 +38,10 @@ import java.util.regex.Pattern;
  * VisionImagePreprocessor, regex fallback to HeuristicMetadataExtractor, and deterministic
  * Stage 2 CPU scoring to PropertyScoringEngine (zero circular @Lazy dependencies).
  */
+@Slf4j
 @Service
 public class OllamaAgentService {
 
-    private static final Logger log = LoggerFactory.getLogger(OllamaAgentService.class);
     private static final Pattern BATCH_LINE_PATTERN = Pattern.compile(
         "^(?:[-*•]\\s*)?(?:\\*\\*)?(?:\\[(\\d+)\\]|(?:Image|Photo)\\s+(\\d+)\\s*[.:\\-)]|(\\d+)[.:)])(?:\\*\\*)?\\s*(.*)$",
         Pattern.CASE_INSENSITIVE
@@ -569,9 +568,14 @@ public class OllamaAgentService {
             int totalFiles = media.floorplanFiles().size() + informativePhotos.size();
             int currentIdx = 0;
 
-            log.info("[{}] Starting Vision analysis across {} selected files ({} floorplans + {} filtered photos, skipped {} non-informative photos) with '{}'...",
-                listingId, totalFiles, media.floorplanFiles().size(), informativePhotos.size(),
-                Math.max(0, media.photoFiles().size() - informativePhotos.size()), activeVlm);
+            if (totalFiles > 0) {
+                log.info("[{}] Starting Vision analysis across {} selected files ({} floorplans + {} filtered photos, skipped {} non-informative photos) with '{}'...",
+                    listingId, totalFiles, media.floorplanFiles().size(), informativePhotos.size(),
+                    Math.max(0, media.photoFiles().size() - informativePhotos.size()), activeVlm);
+            } else {
+                log.info("[{}] Skipping Vision pass (0 floorplans + 0 photos available); running text-only synthesis with '{}'...",
+                    listingId, activeVlm);
+            }
 
             int batchSize = this.photoBatchSize;
             boolean canBatch = activeVlm != null
@@ -662,8 +666,17 @@ public class OllamaAgentService {
                 ? status.configuredRankingModel()
                 : activeVlm;
 
-            listener.onProgress(totalFiles, totalFiles,
-                "Synthesizing architectural JSON (" + synthesisModel + ", think=false) from " + visualNotes.size() + " inspected images...");
+            if (visualNotes.isEmpty()) {
+                listener.onProgress(totalFiles, totalFiles,
+                    "Synthesizing architectural JSON (" + synthesisModel + ", think=false) from listing description (0 images available)...");
+            } else {
+                listener.onProgress(totalFiles, totalFiles,
+                    "Synthesizing architectural JSON (" + synthesisModel + ", think=false) from " + visualNotes.size() + " inspected images...");
+            }
+
+            String verificationBadge = visualNotes.isEmpty()
+                ? "Verified by Ollama Text LLM (" + synthesisModel + "; 0 images available)"
+                : "Verified by Ollama Vision (" + visualNotes.size() + "/" + totalFiles + " images & floorplans analyzed)";
 
             return synthesizeStructuredMetadata(
                 listingId,
@@ -671,7 +684,7 @@ public class OllamaAgentService {
                 combinedEvidence,
                 description,
                 visualNotes,
-                "Verified by Ollama Vision (" + visualNotes.size() + "/" + totalFiles + " images & floorplans analyzed)"
+                verificationBadge
             );
         }
 

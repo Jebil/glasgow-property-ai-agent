@@ -8,7 +8,7 @@ import com.glasgow.propertyagent.service.app.PropertyMetadataCache;
 import com.glasgow.propertyagent.service.app.OsmOverpassTransitClient;
 import com.glasgow.propertyagent.service.scraping.RightmovePortalClient;
 import com.glasgow.propertyagent.service.scraping.OnTheMarketPortalClient;
-import com.glasgow.propertyagent.service.ai.VisionImagePreprocessor;
+import com.appplatform.ai.VisionImagePreprocessor;
 
 import com.glasgow.propertyagent.controller.PropertyAgentController;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;

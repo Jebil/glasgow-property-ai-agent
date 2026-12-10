@@ -37,7 +37,7 @@ class Phase2ImprovementsTest {
     private final StationCommuteService stationService =
         new StationCommuteService(new OsmOverpassTransitClient(objectMapper));
     private final OllamaAgentService ollamaService =
-        new OllamaAgentService(objectMapper, null, "http://127.0.0.1:11434", "gemma4:e4b", "gemma4:e4b", 1680, 896, 4);
+        new OllamaAgentService(objectMapper, null, "http://127.0.0.1:11434", "gemma4:E2B", "gemma4:E2B", 1680, 896, 4);
     private final PropertyEmbeddingService embeddingService =
         new PropertyEmbeddingService(null, null, objectMapper, "http://127.0.0.1:11434", "nomic-embed-text");
 
@@ -253,7 +253,7 @@ class Phase2ImprovementsTest {
         entity.setNearestStationName("Clarkston");
         entity.setEstimatedDoorToCentralMins(28);
         entity.setLlmResponseLog("""
-            === PER-IMAGE VISION LLM RESPONSES (gemma4:e4b, think=false) ===
+            === PER-IMAGE VISION LLM RESPONSES (gemma4:E2B, think=false) ===
             Floorplan [1/3] (floorplan-01.png): Ground floor features entrance hallway with downstairs WC, rear lounge with French doors, and dedicated utility room off kitchen.
             Photo [2/3] (photo-01.jpg): Bright modern open-plan kitchen diner with quartz island breakfast bar and integrated larder storage.
             Photo [3/3] (photo-02.jpg): Bright modern open-plan kitchen diner with quartz island breakfast bar and integrated larder storage.

@@ -11,7 +11,9 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -25,21 +27,27 @@ public class LocalSessionAuthService {
     public static final String COOKIE_NAME = "PA_LOCAL_SESSION";
     public static final Duration SESSION_TTL = Duration.ofHours(24);
     private static final int MAX_ACTIVE_SESSIONS = 128;
+    private static final int MAX_FAILED_ATTEMPTS = 8;
+    private static final int LOCKOUT_MINUTES = 5;
+    private static final int MAX_TRACKED_CLIENTS = 1024;
 
     private final boolean enabled;
+    private final String expectedUsername;
     private final byte[] expectedUsernameBytes;
     private final byte[] expectedPasswordBytes;
     private final SecureRandom secureRandom = new SecureRandom();
     private final Map<String, Instant> activeSessions = new ConcurrentHashMap<>();
+    private final Map<String, Deque<Instant>> failedAttempts = new ConcurrentHashMap<>();
 
     @Autowired
     public LocalSessionAuthService(
             @Value("${property-agent.security.local-auth.enabled:true}") boolean enabled,
-            @Value("${property-agent.security.local-auth.username:admin}") String username,
-            @Value("${property-agent.security.local-auth.password:N011KNWS}") String password) {
+            @Value("${property-agent.security.local-auth.username:${PLATFORM_ADMIN_USERNAME:admin}}") String username,
+            @Value("${property-agent.security.local-auth.password:${PLATFORM_ADMIN_PASSCODE:2026}}") String password) {
         this.enabled = enabled;
-        this.expectedUsernameBytes = (username != null ? username : "admin").getBytes(StandardCharsets.UTF_8);
-        this.expectedPasswordBytes = (password != null ? password : "").getBytes(StandardCharsets.UTF_8);
+        this.expectedUsername = (username != null && !username.isBlank()) ? username.trim() : "admin";
+        this.expectedUsernameBytes = this.expectedUsername.getBytes(StandardCharsets.UTF_8);
+        this.expectedPasswordBytes = (password != null ? password.trim() : "").getBytes(StandardCharsets.UTF_8);
     }
 
     public boolean isEnabled() {
@@ -47,11 +55,12 @@ public class LocalSessionAuthService {
     }
 
     public String authenticateCredentials(String username, String password) {
-        if (!enabled || username == null || password == null) {
+        if (!enabled || password == null) {
             return null;
         }
+        String candidateUser = (username == null || username.isBlank()) ? expectedUsername : username.trim();
         boolean userMatch = MessageDigest.isEqual(
-            username.getBytes(StandardCharsets.UTF_8),
+            candidateUser.getBytes(StandardCharsets.UTF_8),
             expectedUsernameBytes
         );
         boolean passMatch = MessageDigest.isEqual(
@@ -63,14 +72,77 @@ public class LocalSessionAuthService {
         }
 
         evictExpiredSessions();
-        if (activeSessions.size() >= MAX_ACTIVE_SESSIONS) {
-            activeSessions.clear();
+        while (activeSessions.size() >= MAX_ACTIVE_SESSIONS) {
+            String oldestKey = null;
+            Instant oldestExpiry = null;
+            for (Map.Entry<String, Instant> entry : activeSessions.entrySet()) {
+                if (oldestExpiry == null || entry.getValue().isBefore(oldestExpiry)) {
+                    oldestExpiry = entry.getValue();
+                    oldestKey = entry.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            activeSessions.remove(oldestKey);
         }
         byte[] bytes = new byte[32];
         secureRandom.nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         activeSessions.put(token, Instant.now().plus(SESSION_TTL));
         return token;
+    }
+
+    public boolean isRateLimited(String clientKey) {
+        String key = normalizeClientKey(clientKey);
+        Deque<Instant> attempts = failedAttempts.get(key);
+        if (attempts == null) return false;
+        Instant cutoff = Instant.now().minus(Duration.ofMinutes(LOCKOUT_MINUTES));
+        synchronized (attempts) {
+            pruneOldAttempts(attempts, cutoff);
+            return attempts.size() >= MAX_FAILED_ATTEMPTS;
+        }
+    }
+
+    public long remainingLockoutSeconds(String clientKey) {
+        String key = normalizeClientKey(clientKey);
+        Deque<Instant> attempts = failedAttempts.get(key);
+        if (attempts == null) return 0L;
+        Instant now = Instant.now();
+        Instant cutoff = now.minus(Duration.ofMinutes(LOCKOUT_MINUTES));
+        synchronized (attempts) {
+            pruneOldAttempts(attempts, cutoff);
+            if (attempts.size() < MAX_FAILED_ATTEMPTS || attempts.isEmpty()) return 0L;
+            Instant oldest = attempts.peekFirst();
+            if (oldest == null) return 0L;
+            return Math.max(1L, Duration.between(now, oldest.plus(Duration.ofMinutes(LOCKOUT_MINUTES))).getSeconds());
+        }
+    }
+
+    public void recordFailedAttempt(String clientKey) {
+        if (failedAttempts.size() >= MAX_TRACKED_CLIENTS) {
+            failedAttempts.clear();
+        }
+        String key = normalizeClientKey(clientKey);
+        Deque<Instant> attempts = failedAttempts.computeIfAbsent(key, ignored -> new ArrayDeque<>());
+        Instant now = Instant.now();
+        Instant cutoff = now.minus(Duration.ofMinutes(LOCKOUT_MINUTES));
+        synchronized (attempts) {
+            pruneOldAttempts(attempts, cutoff);
+            attempts.addLast(now);
+        }
+    }
+
+    public void clearFailedAttempts(String clientKey) {
+        failedAttempts.remove(normalizeClientKey(clientKey));
+    }
+
+    private static void pruneOldAttempts(Deque<Instant> attempts, Instant cutoff) {
+        while (!attempts.isEmpty() && !attempts.peekFirst().isAfter(cutoff)) {
+            attempts.pollFirst();
+        }
+    }
+
+    private static String normalizeClientKey(String clientKey) {
+        return (clientKey != null && !clientKey.isBlank()) ? clientKey.trim() : "unknown";
     }
 
     public boolean isValidSessionToken(String token) {

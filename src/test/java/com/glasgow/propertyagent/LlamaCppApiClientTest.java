@@ -1,6 +1,7 @@
 package com.glasgow.propertyagent;
 
-import com.glasgow.propertyagent.service.ai.LlamaCppApiClient;
+import com.appplatform.ai.LlamaCppClient;
+import com.appplatform.ai.PlatformAiProperties;
 import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
@@ -61,7 +62,7 @@ class LlamaCppApiClientTest {
         });
         server.start();
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
-        LlamaCppApiClient client = new LlamaCppApiClient(objectMapper, baseUrl, baseUrl);
+        LlamaCppClient client = new LlamaCppClient(objectMapper, baseUrl, baseUrl);
         try {
             Map<String, Object> req = new LinkedHashMap<>();
             req.put("model", "gemma4:e2b");
@@ -74,7 +75,7 @@ class LlamaCppApiClientTest {
                 "images", List.of("iVBORw0KGgo=", "/9j/4AAQSkZJRg==")
             )));
 
-            JsonNode normalized = client.postChatJson(req);
+            JsonNode normalized = client.postOllamaCompatChatJson(req);
             assertEquals("{\"hasDownstairsWc\":true}", normalized.path("message").path("content").asString());
             assertEquals("Saw ground floor WC on plan", normalized.path("message").path("thinking").asString());
             assertEquals("stop", normalized.path("done_reason").asString());
@@ -118,7 +119,7 @@ class LlamaCppApiClientTest {
         });
         server.start();
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
-        LlamaCppApiClient client = new LlamaCppApiClient(objectMapper, baseUrl, baseUrl);
+        LlamaCppClient client = new LlamaCppClient(objectMapper, baseUrl, baseUrl);
         try {
             List<String> contentChunks = new ArrayList<>();
             List<String> thinkingChunks = new ArrayList<>();
@@ -128,7 +129,7 @@ class LlamaCppApiClientTest {
                 "tools", List.of(Map.of("type", "function", "function", Map.of("name", "search_properties")))
             );
 
-            JsonNode agg = client.postChatStream(req, (c, t) -> {
+            JsonNode agg = client.postOllamaCompatChatStream(req, (c, t) -> {
                 if (c != null && !c.isEmpty()) contentChunks.add(c);
                 if (t != null && !t.isEmpty()) thinkingChunks.add(t);
             }, () -> false);
@@ -155,7 +156,6 @@ class LlamaCppApiClientTest {
     void translatesMultiTurnAssistantAndToolMessagesAndOrdersCpuEmbeddingsByIndex() throws Exception {
         HttpServer embedServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         embedServer.createContext("/v1/embeddings", exchange -> {
-            // Return out-of-order index=1 then index=0 to verify sorting by index
             String resp = """
                 {
                   "object": "list",
@@ -174,7 +174,7 @@ class LlamaCppApiClientTest {
         });
         embedServer.start();
         String embedUrl = "http://127.0.0.1:" + embedServer.getAddress().getPort();
-        LlamaCppApiClient client = new LlamaCppApiClient(objectMapper, "http://127.0.0.1:9", embedUrl);
+        LlamaCppClient client = new LlamaCppClient(objectMapper, "http://127.0.0.1:9", embedUrl);
         try {
             Map<String, Object> multiTurnReq = Map.of(
                 "model", "gemma4:e2b",
@@ -204,7 +204,7 @@ class LlamaCppApiClientTest {
     }
 
     @Test
-    void ollamaApiClientRoutesFullDualLlamaCppAndHybridConfigs() throws Exception {
+    void ollamaApiClientRoutesFullDualLlamaCppConfig() throws Exception {
         HttpServer chatServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         chatServer.createContext("/v1/models", exchange -> {
             byte[] out = "{\"data\":[{\"id\":\"gemma4:e2b\"}]}".getBytes(StandardCharsets.UTF_8);
@@ -245,7 +245,7 @@ class LlamaCppApiClientTest {
 
         String chatUrl = "http://127.0.0.1:" + chatServer.getAddress().getPort();
         String embedUrl = "http://127.0.0.1:" + embedServer.getAddress().getPort();
-        LlamaCppApiClient llamaClient = new LlamaCppApiClient(objectMapper, chatUrl, embedUrl);
+        LlamaCppClient llamaClient = new LlamaCppClient(objectMapper, chatUrl, embedUrl);
         OllamaApiClient routedClient = new OllamaApiClient(objectMapper, "http://127.0.0.1:9");
         routedClient.configureAiProviders("llamacpp", "llamacpp", llamaClient);
         try {
@@ -265,15 +265,6 @@ class LlamaCppApiClientTest {
             List<float[]> vecs = routedClient.embedBatch("nomic-embed-text", List.of("hello"));
             assertEquals(1, vecs.size());
             assertArrayEquals(new float[]{0.75f, 0.25f}, vecs.get(0), 0.0001f);
-
-            // Hybrid mode: chat on offline Ollama (:9), CPU embed on llama.cpp
-            routedClient.configureAiProviders("ollama", "llamacpp", llamaClient);
-            assertFalse(routedClient.isLlamaCppChatActive());
-            assertEquals("Ollama", routedClient.getActiveChatProviderLabel());
-            assertNull(routedClient.fetchInstalledModels());
-            assertTrue(routedClient.isModelInstalled("nomic-embed-text"),
-                "CPU embedding model must still be detected when chat server is separate");
-            assertEquals(1, routedClient.embedBatch("nomic-embed-text", List.of("hybrid")).size());
         } finally {
             routedClient.shutdown();
             llamaClient.shutdown();
@@ -328,20 +319,16 @@ class LlamaCppApiClientTest {
         server.start();
 
         String geminiBase = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1beta/openai";
-        LlamaCppApiClient client = new LlamaCppApiClient(
-            objectMapper,
-            geminiBase,
-            geminiBase,
-            "shared-unused",
-            "gemini-chat-key",
-            "gemini-embed-key",
-            60,
-            false,
-            768,
-            false,
-            "",
-            ""
-        );
+        PlatformAiProperties.LlamaCpp cfg = new PlatformAiProperties.LlamaCpp();
+        cfg.setChatBaseUrl(geminiBase);
+        cfg.setEmbeddingBaseUrl(geminiBase);
+        cfg.setApiKey("shared-unused");
+        cfg.setChatApiKey("gemini-chat-key");
+        cfg.setEmbeddingApiKey("gemini-embed-key");
+        cfg.setTimeoutSeconds(60);
+        cfg.setSendChatTemplateKwargs(false);
+        cfg.setEmbeddingDimensions(768);
+        LlamaCppClient client = new LlamaCppClient(objectMapper, cfg);
         OllamaApiClient routed = new OllamaApiClient(objectMapper, "http://127.0.0.1:9");
         routed.configureAiProviders("gemini", "gemini", client);
         try {
@@ -421,20 +408,17 @@ class LlamaCppApiClientTest {
         server.start();
 
         String bedrockBase = "http://127.0.0.1:" + server.getAddress().getPort() + "/openai/v1";
-        LlamaCppApiClient client = new LlamaCppApiClient(
-            objectMapper,
-            bedrockBase,
-            bedrockBase,
-            "bedrock-key",
-            "",
-            "",
-            60,
-            false,
-            768,
-            true,
-            "cf-id-123",
-            "cf-secret-xyz"
-        );
+        PlatformAiProperties.LlamaCpp cfg = new PlatformAiProperties.LlamaCpp();
+        cfg.setChatBaseUrl(bedrockBase);
+        cfg.setEmbeddingBaseUrl(bedrockBase);
+        cfg.setApiKey("bedrock-key");
+        cfg.setTimeoutSeconds(60);
+        cfg.setSendChatTemplateKwargs(false);
+        cfg.setEmbeddingDimensions(768);
+        cfg.setSkipModelDiscovery(true);
+        cfg.setCfAccessClientId("cf-id-123");
+        cfg.setCfAccessClientSecret("cf-secret-xyz");
+        LlamaCppClient client = new LlamaCppClient(objectMapper, cfg);
         OllamaApiClient routed = new OllamaApiClient(objectMapper, "http://127.0.0.1:9");
         routed.configureAiProviders("bedrock", "bedrock", client);
         OllamaAgentService agentService = new OllamaAgentService(
@@ -452,7 +436,7 @@ class LlamaCppApiClientTest {
             assertTrue(status.modeDescription().contains("Bedrock (OpenAI API)"));
             assertEquals(0, modelsHitCount.get(), "skipModelDiscovery=true must avoid calling /models");
 
-            JsonNode syncResp = client.postChatJson(Map.of(
+            JsonNode syncResp = client.postOllamaCompatChatJson(Map.of(
                 "model", "amazon.nova-pro",
                 "messages", List.of(Map.of("role", "user", "content", "sync check"))
             ));
@@ -462,7 +446,7 @@ class LlamaCppApiClientTest {
             assertEquals("cf-secret-xyz", capturedCfSecretSync.get());
 
             List<String> streamed = new ArrayList<>();
-            JsonNode streamResp = client.postChatStream(
+            JsonNode streamResp = client.postOllamaCompatChatStream(
                 Map.of("model", "amazon.nova-pro", "messages", List.of(Map.of("role", "user", "content", "stream check"))),
                 (c, t) -> { if (c != null && !c.isEmpty()) streamed.add(c); },
                 () -> false
@@ -500,7 +484,7 @@ class LlamaCppApiClientTest {
         embedServer.start();
 
         String embedUrl = "http://127.0.0.1:" + embedServer.getAddress().getPort();
-        LlamaCppApiClient llamaClient = new LlamaCppApiClient(objectMapper, embedUrl, embedUrl);
+        LlamaCppClient llamaClient = new LlamaCppClient(objectMapper, embedUrl, embedUrl);
         OllamaApiClient routed = new OllamaApiClient(objectMapper, "http://127.0.0.1:9");
         routed.configureAiProviders("llamacpp", "llamacpp", llamaClient);
 

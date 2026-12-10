@@ -1,11 +1,16 @@
 package com.glasgow.propertyagent.service.ai;
 
+import com.appplatform.ai.WebFetchResult;
+import com.appplatform.ai.WebFetchService;
+import com.appplatform.ai.WebSearchHit;
+import com.appplatform.ai.WebSearchResult;
+import com.appplatform.ai.WebSearchService;
 import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -26,17 +31,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Lightweight internet access for the chat assistant (web search + page fetch).
  * Enforces streaming 2 MB response size caps and SSRF protection across IPv4/IPv6 ULA/CGNAT/loopback/link-local ranges (B4-10).
  */
+@Slf4j
 @Component
 public class WebSearchClient {
 
-    private static final Logger log = LoggerFactory.getLogger(WebSearchClient.class);
     private static final int MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
     private static final int MAX_REDIRECTS = 3;
     private static final String USER_AGENT =
@@ -51,13 +55,24 @@ public class WebSearchClient {
 
     private final boolean enabled;
     private final int maxPageChars;
+    private final WebSearchService sharedSearchService;
+    private final WebFetchService sharedFetchService;
     private volatile HttpClient httpClient;
 
+    public WebSearchClient(boolean enabled, int maxPageChars) {
+        this(enabled, maxPageChars, null, null);
+    }
+
+    @Autowired
     public WebSearchClient(
             @Value("${property-agent.chat.web-search-enabled:true}") boolean enabled,
-            @Value("${property-agent.chat.max-page-chars:5000}") int maxPageChars) {
+            @Value("${property-agent.chat.max-page-chars:5000}") int maxPageChars,
+            @Autowired(required = false) WebSearchService sharedSearchService,
+            @Autowired(required = false) WebFetchService sharedFetchService) {
         this.enabled = enabled;
         this.maxPageChars = Math.max(500, maxPageChars);
+        this.sharedSearchService = sharedSearchService;
+        this.sharedFetchService = sharedFetchService;
     }
 
     @PreDestroy
@@ -72,7 +87,7 @@ public class WebSearchClient {
     }
 
     public boolean isEnabled() {
-        return enabled;
+        return enabled && (sharedSearchService == null || sharedSearchService.isEnabled());
     }
 
     private HttpClient client() {
@@ -93,7 +108,18 @@ public class WebSearchClient {
     }
 
     public List<WebResult> search(String query, int limit) throws Exception {
-        if (!enabled) throw new IllegalStateException("Web search is disabled");
+        if (!isEnabled()) throw new IllegalStateException("Web search is disabled");
+        if (sharedSearchService != null) {
+            WebSearchResult res = sharedSearchService.search(query, limit);
+            if (!res.success()) {
+                throw new IllegalStateException(res.error() != null ? res.error() : "Search provider unavailable");
+            }
+            List<WebResult> mapped = new ArrayList<>(res.hits().size());
+            for (WebSearchHit hit : res.hits()) {
+                mapped.add(new WebResult(hit.title(), hit.url(), hit.snippet()));
+            }
+            return mapped;
+        }
         String body = "q=" + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&kl=uk-en";
         HttpRequest req = HttpRequest.newBuilder(URI.create("https://html.duckduckgo.com/html/"))
             .timeout(Duration.ofSeconds(15))
@@ -172,8 +198,19 @@ public class WebSearchClient {
     }
 
     public String fetchPageText(String url) throws Exception {
-        if (!enabled) throw new IllegalStateException("Web access is disabled");
+        if (!enabled || (sharedFetchService != null && !sharedFetchService.isEnabled())) {
+            throw new IllegalStateException("Web access is disabled");
+        }
         URI currentUri = URI.create(url.trim());
+        if (sharedFetchService != null) {
+            assertPublicHttpUri(currentUri);
+            WebFetchResult res = sharedFetchService.fetch(currentUri.toString(), maxPageChars);
+            if (!res.success()) {
+                throw new IllegalStateException(res.error() != null ? res.error() : "Page fetch failed");
+            }
+            String title = res.title() != null ? res.title().trim() : "";
+            return title.isEmpty() ? res.text() : (title + "\n\n" + res.text());
+        }
         HttpResponse<InputStream> resp = null;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             assertPublicHttpUri(currentUri);

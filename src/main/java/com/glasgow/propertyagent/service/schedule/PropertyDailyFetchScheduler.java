@@ -6,8 +6,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
 import com.glasgow.propertyagent.service.scraping.ScrapeJobCoordinator;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -30,10 +29,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * Runs in Europe/London timezone with bound YAML properties, completion outcome tracking,
  * and bounded deferred retry if a manual scrape is currently holding the lock (B4-01).
  */
+@Slf4j
 @Service
 public class PropertyDailyFetchScheduler {
 
-    private static final Logger log = LoggerFactory.getLogger(PropertyDailyFetchScheduler.class);
     private static final int MAX_DEFERRED_RETRIES = 2;
 
     private final RightmoveScraperService scraperService;

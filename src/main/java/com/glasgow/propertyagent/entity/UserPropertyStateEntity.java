@@ -6,10 +6,14 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.IdClass;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
 @Entity
+@Getter
+@Setter
 @IdClass(UserPropertyStateId.class)
 @Table(name = "user_property_state")
 public class UserPropertyStateEntity {
@@ -64,55 +68,7 @@ public class UserPropertyStateEntity {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
 
-    public UserPropertyStateEntity() {}
-
-    public String getUserId() { return userId; }
     public void setUserId(String userId) {
         this.userId = (userId == null || userId.isBlank()) ? CurrentUser.LOCAL_ADMIN_ID : userId;
     }
-
-    public String getListingId() { return listingId; }
-    public void setListingId(String listingId) { this.listingId = listingId; }
-
-    public boolean isShortlisted() { return shortlisted; }
-    public void setShortlisted(boolean shortlisted) { this.shortlisted = shortlisted; }
-
-    public boolean isHidden() { return hidden; }
-    public void setHidden(boolean hidden) { this.hidden = hidden; }
-
-    public String getViewingStatus() { return viewingStatus; }
-    public void setViewingStatus(String viewingStatus) { this.viewingStatus = viewingStatus; }
-
-    public String getViewingNotes() { return viewingNotes; }
-    public void setViewingNotes(String viewingNotes) { this.viewingNotes = viewingNotes; }
-
-    public Integer getHomeReportValuationGbp() { return homeReportValuationGbp; }
-    public void setHomeReportValuationGbp(Integer homeReportValuationGbp) { this.homeReportValuationGbp = homeReportValuationGbp; }
-
-    public Double getFloorAreaSqm() { return floorAreaSqm; }
-    public void setFloorAreaSqm(Double floorAreaSqm) { this.floorAreaSqm = floorAreaSqm; }
-
-    public String getCouncilTaxBand() { return councilTaxBand; }
-    public void setCouncilTaxBand(String councilTaxBand) { this.councilTaxBand = councilTaxBand; }
-
-    public String getHrEnergyBand() { return hrEnergyBand; }
-    public void setHrEnergyBand(String hrEnergyBand) { this.hrEnergyBand = hrEnergyBand; }
-
-    public Integer getHrCategory1Count() { return hrCategory1Count; }
-    public void setHrCategory1Count(Integer hrCategory1Count) { this.hrCategory1Count = hrCategory1Count; }
-
-    public Integer getHrCategory2Count() { return hrCategory2Count; }
-    public void setHrCategory2Count(Integer hrCategory2Count) { this.hrCategory2Count = hrCategory2Count; }
-
-    public Integer getHrCategory3Count() { return hrCategory3Count; }
-    public void setHrCategory3Count(Integer hrCategory3Count) { this.hrCategory3Count = hrCategory3Count; }
-
-    public String getHrRepairWarningsJson() { return hrRepairWarningsJson; }
-    public void setHrRepairWarningsJson(String hrRepairWarningsJson) { this.hrRepairWarningsJson = hrRepairWarningsJson; }
-
-    public String getHrSummary() { return hrSummary; }
-    public void setHrSummary(String hrSummary) { this.hrSummary = hrSummary; }
-
-    public Instant getUpdatedAt() { return updatedAt; }
-    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

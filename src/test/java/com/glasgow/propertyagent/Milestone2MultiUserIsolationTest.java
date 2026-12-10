@@ -139,8 +139,8 @@ class Milestone2MultiUserIsolationTest {
 
         StationCommuteService stationService = new StationCommuteService(new OsmOverpassTransitClient(om), om);
         GlasgowSchoolAndAreaService schoolService = new GlasgowSchoolAndAreaService(om);
-        OllamaAgentService ollamaAgent = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:e4b", "gemma4:e4b");
-        HomeReportAnalyzerService hrService = new HomeReportAnalyzerService(om, null, "gemma4:e4b");
+        OllamaAgentService ollamaAgent = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:E2B", "gemma4:E2B");
+        HomeReportAnalyzerService hrService = new HomeReportAnalyzerService(om, null, "gemma4:E2B");
 
         PropertyAgentController propertyController = new PropertyAgentController(
             repoStub, stationService, ollamaAgent, null, null, new PropertyMetadataCache(),

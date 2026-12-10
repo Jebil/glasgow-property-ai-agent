@@ -1,8 +1,7 @@
 package com.glasgow.propertyagent.service.app;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
@@ -24,9 +23,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * Deterministic station-to-station ScotRail journey router backed by the compiled
  * Network Rail NTROD weekday schedule ({@code scotrail-timetable.json}).
  */
+@Slf4j
 public class ScotRailJourneyRouter {
 
-    private static final Logger log = LoggerFactory.getLogger(ScotRailJourneyRouter.class);
     public static final String DEFAULT_CLASSPATH_TIMETABLE = "/data/scotrail-timetable.json";
 
     @JsonIgnoreProperties(ignoreUnknown = true)

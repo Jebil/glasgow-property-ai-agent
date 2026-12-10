@@ -5,19 +5,15 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.StationProfile;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +23,7 @@ import java.util.regex.Pattern;
  *  - All 15 SPT Glasgow Subway stations (exact Inner/Outer Circle loop position 0..14 & 4-min peak headway)
  *  - Live OpenStreetMap Overpass / UK NaPTAN bus stop, walking distance & route number integration (cached locally)
  */
+@Slf4j
 @Service
 public class StationCommuteService {
 
@@ -174,7 +171,6 @@ public class StationCommuteService {
         double distanceToStationMiles
     ) {}
 
-    private static final Logger log = LoggerFactory.getLogger(StationCommuteService.class);
     private static final String TRANSIT_NETWORK_RESOURCE = "/data/glasgow-transit-network.json";
 
     @JsonIgnoreProperties(ignoreUnknown = true)

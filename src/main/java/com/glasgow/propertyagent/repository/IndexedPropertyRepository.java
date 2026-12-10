@@ -56,6 +56,8 @@ public interface IndexedPropertyRepository extends JpaRepository<IndexedProperty
         FROM IndexedPropertyEntity p
         WHERE p.metadataSource IS NULL
            OR UPPER(p.metadataSource) = 'HEURISTIC'
+           OR UPPER(p.metadataSource) = 'TEXT_LLM'
+           OR p.downloadedImageCount = 0
            OR p.llmResponseLog LIKE '%JSON SYNTHESIS FALLBACK%'
         """)
     List<String> findFailedReanalysisListingIds();

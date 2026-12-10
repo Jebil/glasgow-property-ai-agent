@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.app;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
@@ -34,10 +33,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * Zero-key OpenStreetMap Overpass & UK NaPTAN transit stop lookup with bounded Caffeine cache,
  * remark timeout detection, rate limiting, 429/504 backoff, and debounced atomic disk persistence (B4-02).
  */
+@Slf4j
 @Component
 public class OsmOverpassTransitClient {
 
-    private static final Logger log = LoggerFactory.getLogger(OsmOverpassTransitClient.class);
     private static final Path CACHE_FILE = Path.of("data", "transit-cache", "osm-bus-stops.json");
     private static final long MIN_REQUEST_INTERVAL_MS = 1_100L;
     private static final List<String> OVERPASS_ENDPOINTS = List.of(

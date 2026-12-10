@@ -7,7 +7,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.app.UkPostcodeGeocodingClient;
 import com.glasgow.propertyagent.service.schedule.DailyFetchScheduleProperties;
 import com.glasgow.propertyagent.service.schedule.PropertyDailyFetchScheduler;
-import com.glasgow.propertyagent.service.scraping.HeadlessChromeService;
+import com.appplatform.scraping.HeadlessChromeService;
 import com.glasgow.propertyagent.service.scraping.OnTheMarketPortalClient;
 import com.glasgow.propertyagent.service.scraping.PortalListingCandidate;
 import com.glasgow.propertyagent.service.scraping.RightmovePortalClient;

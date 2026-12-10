@@ -19,11 +19,12 @@ window.PropertyAgentApi = (function () {
         getAuthStatus: function () {
             return fetchJson('/api/auth/status');
         },
-        localLogin: function (username, password) {
+        localLogin: function (passcode, maybePassword) {
+            const code = arguments.length >= 2 ? maybePassword : passcode;
             return fetchJson('/api/auth/login', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: username, password: password })
+                body: JSON.stringify({ passcode: code })
             });
         },
         localLogout: function () {

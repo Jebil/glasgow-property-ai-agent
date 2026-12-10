@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.app;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -40,10 +39,10 @@ import java.util.regex.Pattern;
  * P3-02: Zero-key live UK postcode & outward code resolution via {@code api.postcodes.io}
  * backed by bounded Caffeine caches, negative caching, and an optional atomic disk cache.
  */
+@Slf4j
 @Service
 public class UkPostcodeGeocodingClient {
 
-    private static final Logger log = LoggerFactory.getLogger(UkPostcodeGeocodingClient.class);
 
     private static final Pattern FULL_UK_POSTCODE_PATTERN = Pattern.compile(
         "\\b([A-Z]{1,2}\\d[A-Z\\d]?)\\s*(\\d[A-Z]{2})\\b"

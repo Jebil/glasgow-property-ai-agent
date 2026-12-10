@@ -8,8 +8,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
 import com.glasgow.propertyagent.security.CurrentUser;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -39,10 +38,10 @@ import java.util.function.BooleanSupplier;
  * AI chat assistant for custom property search, dynamic database querying,
  * system log checking, buyer workflow automation, and background scrape control.
  */
+@Slf4j
 @Service
 public class ChatAssistantService {
 
-    private static final Logger log = LoggerFactory.getLogger(ChatAssistantService.class);
 
     static final int MAX_TOOL_ROUNDS = 5;
     static final int MAX_HISTORY_MESSAGES = 12;

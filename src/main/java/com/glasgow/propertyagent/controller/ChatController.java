@@ -6,8 +6,8 @@ import com.glasgow.propertyagent.service.ai.ChatAssistantService;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -28,11 +28,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * filters and top ranked results; the reply may carry UI actions (e.g. apply_filters) for the frontend to run.
  * Supports both synchronous JSON (POST /api/chat) and live tool/status SSE streaming (POST /api/chat/stream).
  */
+@Slf4j
 @RestController
+@RequiredArgsConstructor
 @RequestMapping("/api/chat")
 public class ChatController {
 
-    private static final Logger log = LoggerFactory.getLogger(ChatController.class);
     private static final int MAX_CONCURRENT_STREAMS = 4;
     private static final int MAX_CHAT_MESSAGES = 50;
     private static final int MAX_CHAT_MESSAGE_CHARS = 100_000;
@@ -40,10 +41,6 @@ public class ChatController {
     private final ChatAssistantService chatService;
     private final Semaphore streamPermits = new Semaphore(MAX_CONCURRENT_STREAMS);
     private final ConcurrentHashMap<String, Semaphore> userStreamPermits = new ConcurrentHashMap<>();
-
-    public ChatController(ChatAssistantService chatService) {
-        this.chatService = chatService;
-    }
 
     private Semaphore tryAcquireUserPermitIfBounded(CurrentUser user) {
         if (user == null || user.isAdmin()) {

@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.app;
 import com.glasgow.propertyagent.model.StationProfile;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -40,10 +39,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * redirect handling so credentials are never forwarded to pre-signed S3 storage URLs, then
  * compiles and hot-reloads {@link StationCommuteService}'s active ScotRail timetable.
  */
+@Slf4j
 @Service
 public class NetworkRailFeedSyncService {
 
-    private static final Logger log = LoggerFactory.getLogger(NetworkRailFeedSyncService.class);
 
     public static final String DEFAULT_AUTH_BASE_URL = "https://publicdatafeeds.networkrail.co.uk/ntrod/CifFileAuthenticate";
     public static final Set<String> ALLOWED_FEED_TYPES = Set.of("CIF_HA_TOC_FULL_DAILY", "CIF_ALL_FULL_DAILY");

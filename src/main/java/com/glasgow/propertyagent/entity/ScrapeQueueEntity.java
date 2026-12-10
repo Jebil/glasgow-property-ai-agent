@@ -4,6 +4,8 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
@@ -12,6 +14,8 @@ import java.time.Instant;
  * QUEUED -> IN_PROGRESS -> COMPLETED / FAILED across JVM restarts.
  */
 @Entity
+@Getter
+@Setter
 @Table(name = "scrape_queue")
 public class ScrapeQueueEntity {
 
@@ -80,64 +84,4 @@ public class ScrapeQueueEntity {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
-
-    public String getListingId() { return listingId; }
-    public void setListingId(String listingId) { this.listingId = listingId; }
-
-    public String getPortal() { return portal; }
-    public void setPortal(String portal) { this.portal = portal; }
-
-    public String getStatus() { return status; }
-    public void setStatus(String status) { this.status = status; }
-
-    public String getCorridorName() { return corridorName; }
-    public void setCorridorName(String corridorName) { this.corridorName = corridorName; }
-
-    public int getCorridorIdx() { return corridorIdx; }
-    public void setCorridorIdx(int corridorIdx) { this.corridorIdx = corridorIdx; }
-
-    public int getTotalCorridors() { return totalCorridors; }
-    public void setTotalCorridors(int totalCorridors) { this.totalCorridors = totalCorridors; }
-
-    public int getHumanPage() { return humanPage; }
-    public void setHumanPage(int humanPage) { this.humanPage = humanPage; }
-
-    public String getCenterLocation() { return centerLocation; }
-    public void setCenterLocation(String centerLocation) { this.centerLocation = centerLocation; }
-
-    public double getRadiusMiles() { return radiusMiles; }
-    public void setRadiusMiles(double radiusMiles) { this.radiusMiles = radiusMiles; }
-
-    public String getAddress() { return address; }
-    public void setAddress(String address) { this.address = address; }
-
-    public int getPriceGbp() { return priceGbp; }
-    public void setPriceGbp(int priceGbp) { this.priceGbp = priceGbp; }
-
-    public String getPropertyType() { return propertyType; }
-    public void setPropertyType(String propertyType) { this.propertyType = propertyType; }
-
-    public int getBedrooms() { return bedrooms; }
-    public void setBedrooms(int bedrooms) { this.bedrooms = bedrooms; }
-
-    public String getCandidateJson() { return candidateJson; }
-    public void setCandidateJson(String candidateJson) { this.candidateJson = candidateJson; }
-
-    public int getAttempts() { return attempts; }
-    public void setAttempts(int attempts) { this.attempts = attempts; }
-
-    public String getLastError() { return lastError; }
-    public void setLastError(String lastError) { this.lastError = lastError; }
-
-    public Instant getDiscoveredAt() { return discoveredAt; }
-    public void setDiscoveredAt(Instant discoveredAt) { this.discoveredAt = discoveredAt; }
-
-    public Instant getStartedAt() { return startedAt; }
-    public void setStartedAt(Instant startedAt) { this.startedAt = startedAt; }
-
-    public Instant getCompletedAt() { return completedAt; }
-    public void setCompletedAt(Instant completedAt) { this.completedAt = completedAt; }
-
-    public Instant getUpdatedAt() { return updatedAt; }
-    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

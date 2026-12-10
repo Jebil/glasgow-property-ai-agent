@@ -6,10 +6,14 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
 @Entity
+@Getter
+@Setter
 @Table(name = "property_price_history")
 public class PropertyPriceHistoryEntity {
 
@@ -34,25 +38,4 @@ public class PropertyPriceHistoryEntity {
 
     @Column(name = "recorded_at", nullable = false)
     private Instant recordedAt;
-
-    public Long getId() { return id; }
-    public void setId(Long id) { this.id = id; }
-
-    public String getListingId() { return listingId; }
-    public void setListingId(String listingId) { this.listingId = listingId; }
-
-    public int getPriceGbp() { return priceGbp; }
-    public void setPriceGbp(int priceGbp) { this.priceGbp = priceGbp; }
-
-    public Integer getPreviousPriceGbp() { return previousPriceGbp; }
-    public void setPreviousPriceGbp(Integer previousPriceGbp) { this.previousPriceGbp = previousPriceGbp; }
-
-    public String getPriceQualifier() { return priceQualifier; }
-    public void setPriceQualifier(String priceQualifier) { this.priceQualifier = priceQualifier; }
-
-    public String getEventType() { return eventType; }
-    public void setEventType(String eventType) { this.eventType = eventType; }
-
-    public Instant getRecordedAt() { return recordedAt; }
-    public void setRecordedAt(Instant recordedAt) { this.recordedAt = recordedAt; }
 }

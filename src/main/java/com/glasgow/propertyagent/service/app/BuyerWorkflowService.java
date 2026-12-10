@@ -13,8 +13,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,10 +29,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * FEAT-05 & FEAT-06 / Milestone 2: Manages strictly private per-user buyer shortlist, hide/dismiss,
  * viewing status/notes, timestamped comments, and Home Report fields in PostgreSQL.
  */
+@Slf4j
 @Service
 public class BuyerWorkflowService {
 
-    private static final Logger log = LoggerFactory.getLogger(BuyerWorkflowService.class);
     private static final Set<String> ALLOWED_VIEWING_STATUSES = Set.of("NONE", "BOOKED", "VISITED", "OFFER_PLACED");
 
     public record WorkflowUpdateRequest(

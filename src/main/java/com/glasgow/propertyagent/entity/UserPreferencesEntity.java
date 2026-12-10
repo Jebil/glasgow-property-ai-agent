@@ -4,10 +4,14 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
 @Entity
+@Getter
+@Setter
 @Table(name = "user_preferences")
 public class UserPreferencesEntity {
 
@@ -80,75 +84,4 @@ public class UserPreferencesEntity {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
-
-    public UserPreferencesEntity() {}
-
-    public String getUserId() { return userId; }
-    public void setUserId(String userId) { this.userId = userId; }
-
-    public String getCenterLocation() { return centerLocation; }
-    public void setCenterLocation(String centerLocation) { this.centerLocation = centerLocation; }
-
-    public double getRadiusMiles() { return radiusMiles; }
-    public void setRadiusMiles(double radiusMiles) { this.radiusMiles = radiusMiles; }
-
-    public int getMaxDoorCommuteMins() { return maxDoorCommuteMins; }
-    public void setMaxDoorCommuteMins(int maxDoorCommuteMins) { this.maxDoorCommuteMins = maxDoorCommuteMins; }
-
-    public String getTransportModesJson() { return transportModesJson; }
-    public void setTransportModesJson(String transportModesJson) { this.transportModesJson = transportModesJson; }
-
-    public int getMinServicesPerHour() { return minServicesPerHour; }
-    public void setMinServicesPerHour(int minServicesPerHour) { this.minServicesPerHour = minServicesPerHour; }
-
-    public String getSecondCenterLocation() { return secondCenterLocation; }
-    public void setSecondCenterLocation(String secondCenterLocation) { this.secondCenterLocation = secondCenterLocation; }
-
-    public int getMaxSecondCommuteMins() { return maxSecondCommuteMins; }
-    public void setMaxSecondCommuteMins(int maxSecondCommuteMins) { this.maxSecondCommuteMins = maxSecondCommuteMins; }
-
-    public String getSecondTransportModesJson() { return secondTransportModesJson; }
-    public void setSecondTransportModesJson(String secondTransportModesJson) { this.secondTransportModesJson = secondTransportModesJson; }
-
-    public int getMaxPrice() { return maxPrice; }
-    public void setMaxPrice(int maxPrice) { this.maxPrice = maxPrice; }
-
-    public int getMinBedrooms() { return minBedrooms; }
-    public void setMinBedrooms(int minBedrooms) { this.minBedrooms = minBedrooms; }
-
-    public String getPropertyTypesJson() { return propertyTypesJson; }
-    public void setPropertyTypesJson(String propertyTypesJson) { this.propertyTypesJson = propertyTypesJson; }
-
-    public String getPortalProvider() { return portalProvider; }
-    public void setPortalProvider(String portalProvider) { this.portalProvider = portalProvider; }
-
-    public boolean isRequireFreeStationParking() { return requireFreeStationParking; }
-    public void setRequireFreeStationParking(boolean requireFreeStationParking) { this.requireFreeStationParking = requireFreeStationParking; }
-
-    public boolean isRequireStepFreeCategoryA() { return requireStepFreeCategoryA; }
-    public void setRequireStepFreeCategoryA(boolean requireStepFreeCategoryA) { this.requireStepFreeCategoryA = requireStepFreeCategoryA; }
-
-    public Integer getOffersOverPremiumPct() { return offersOverPremiumPct; }
-    public void setOffersOverPremiumPct(Integer offersOverPremiumPct) { this.offersOverPremiumPct = offersOverPremiumPct; }
-
-    public int getDepositPct() { return depositPct; }
-    public void setDepositPct(int depositPct) { this.depositPct = depositPct; }
-
-    public boolean isFirstTimeBuyer() { return firstTimeBuyer; }
-    public void setFirstTimeBuyer(boolean firstTimeBuyer) { this.firstTimeBuyer = firstTimeBuyer; }
-
-    public boolean isAdditionalDwelling() { return additionalDwelling; }
-    public void setAdditionalDwelling(boolean additionalDwelling) { this.additionalDwelling = additionalDwelling; }
-
-    public int getMaxUpfrontCashGbp() { return maxUpfrontCashGbp; }
-    public void setMaxUpfrontCashGbp(int maxUpfrontCashGbp) { this.maxUpfrontCashGbp = maxUpfrontCashGbp; }
-
-    public String getDynamicCriteriaJson() { return dynamicCriteriaJson; }
-    public void setDynamicCriteriaJson(String dynamicCriteriaJson) { this.dynamicCriteriaJson = dynamicCriteriaJson; }
-
-    public String getTheme() { return theme; }
-    public void setTheme(String theme) { this.theme = theme; }
-
-    public Instant getUpdatedAt() { return updatedAt; }
-    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

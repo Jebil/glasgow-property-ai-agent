@@ -25,7 +25,11 @@ import java.util.Map;
 @RequestMapping("/api/auth")
 public class LocalAuthController {
 
-    public record LoginRequest(String username, String password) {}
+    public record LoginRequest(String username, String password, String passcode) {
+        public LoginRequest(String username, String password) {
+            this(username, password, null);
+        }
+    }
 
     private final LocalSessionAuthService localAuthService;
     private final boolean cloudflareEnabled;
@@ -66,13 +70,27 @@ public class LocalAuthController {
         if (localAuthService == null || !localAuthService.isEnabled()) {
             return ResponseEntity.ok(CurrentUser.localAdmin());
         }
+        String clientKey = (request != null && request.getRemoteAddr() != null) ? request.getRemoteAddr() : "unknown";
+        if (localAuthService.isRateLimited(clientKey)) {
+            long retryAfter = localAuthService.remainingLockoutSeconds(clientKey);
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(retryAfter))
+                .body(Map.of(
+                    "error", "Too many failed login attempts. Try again in " + retryAfter + "s.",
+                    "retryAfterSeconds", retryAfter
+                ));
+        }
         String username = req != null && req.username() != null ? req.username().trim() : "";
-        String password = req != null && req.password() != null ? req.password() : "";
+        String password = (req != null && req.passcode() != null && !req.passcode().isBlank())
+            ? req.passcode()
+            : (req != null && req.password() != null ? req.password() : "");
         String token = localAuthService.authenticateCredentials(username, password);
         if (token == null) {
+            localAuthService.recordFailedAttempt(clientKey);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                .body(Map.of("error", "Invalid username or password."));
+                .body(Map.of("error", "Invalid admin credentials."));
         }
+        localAuthService.clearFailedAttempts(clientKey);
         ResponseCookie cookie = ResponseCookie.from(LocalSessionAuthService.COOKIE_NAME, token)
             .httpOnly(true)
             .secure(isHttps(request))
@@ -102,9 +120,6 @@ public class LocalAuthController {
     }
 
     private static boolean isHttps(HttpServletRequest request) {
-        if (request == null) return false;
-        if (request.isSecure()) return true;
-        String proto = request.getHeader("X-Forwarded-Proto");
-        return proto != null && "https".equalsIgnoreCase(proto.trim());
+        return request != null && request.isSecure();
     }
 }

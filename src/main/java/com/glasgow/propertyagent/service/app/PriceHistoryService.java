@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.app;
 import com.glasgow.propertyagent.entity.PropertyPriceHistoryEntity;
 import com.glasgow.propertyagent.model.PriceHistoryEvent;
 import com.glasgow.propertyagent.repository.PropertyPriceHistoryRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -21,10 +20,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * P3-03: Records and queries chronological asking-price and qualifier history per listing,
  * backed by PostgreSQL {@code property_price_history} with an in-memory fallback for standalone tests.
  */
+@Slf4j
 @Service
 public class PriceHistoryService {
 
-    private static final Logger log = LoggerFactory.getLogger(PriceHistoryService.class);
 
     private final PropertyPriceHistoryRepository repository;
     private final Map<String, List<PriceHistoryEvent>> fallbackMemoryStore = new ConcurrentHashMap<>();

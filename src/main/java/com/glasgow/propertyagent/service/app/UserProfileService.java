@@ -14,8 +14,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,10 +30,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * Milestone 2: Manages per-user persisted search preferences and multiple saved target stations
  * (with one atomic default per user), plus in-memory fallbacks for unit tests without PostgreSQL.
  */
+@Slf4j
 @Service
 public class UserProfileService {
 
-    private static final Logger log = LoggerFactory.getLogger(UserProfileService.class);
     private static final int MAX_SAVED_STATIONS_PER_USER = 25;
     private static final Set<String> VALID_PROPERTY_TYPES = Set.of(
         "Detached", "Semi-Detached", "Terraced", "Bungalow", "Flat"

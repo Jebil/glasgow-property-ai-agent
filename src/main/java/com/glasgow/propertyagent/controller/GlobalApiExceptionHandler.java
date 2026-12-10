@@ -1,8 +1,7 @@
 package com.glasgow.propertyagent.controller;
 
 import jakarta.validation.ConstraintViolationException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -21,10 +20,10 @@ import java.util.Map;
  * Global REST exception handler converting validation failures, invalid arguments,
  * oversized uploads, and unexpected errors into safe structured JSON responses (B4-11).
  */
+@Slf4j
 @RestControllerAdvice
 public class GlobalApiExceptionHandler {
 
-    private static final Logger log = LoggerFactory.getLogger(GlobalApiExceptionHandler.class);
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<Map<String, Object>> handleValidation(MethodArgumentNotValidException ex) {

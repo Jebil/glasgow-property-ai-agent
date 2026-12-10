@@ -2,8 +2,7 @@ package com.glasgow.propertyagent.service.scraping;
 
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -23,10 +22,10 @@ import java.util.function.Consumer;
  * Thread-safe atomic single-flight job state tracker with event-driven status push listeners (REF-01, REF-05, B4-09).
  * Uses an immutable JobState inside an AtomicReference so status snapshots are tear-free across all fields.
  */
+@Slf4j
 @Component
 public class ScrapeJobStateTracker {
 
-    private static final Logger log = LoggerFactory.getLogger(ScrapeJobStateTracker.class);
     private static final long PROGRESS_THROTTLE_MS = 250L;
 
     public record JobState(

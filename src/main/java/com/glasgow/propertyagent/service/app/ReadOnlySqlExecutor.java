@@ -1,7 +1,6 @@
 package com.glasgow.propertyagent.service.app;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -30,10 +29,10 @@ import java.util.regex.Pattern;
  *     miss cannot modify data; the transaction is always rolled back.
  *  3. A statement timeout and a row cap bound the cost; large cell values are truncated.
  */
+@Slf4j
 @Component
 public class ReadOnlySqlExecutor {
 
-    private static final Logger log = LoggerFactory.getLogger(ReadOnlySqlExecutor.class);
 
     private static final Pattern FORBIDDEN = Pattern.compile(
         "\\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|execute|vacuum|analyze|"

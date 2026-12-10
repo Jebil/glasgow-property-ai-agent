@@ -1,7 +1,6 @@
 package com.glasgow.propertyagent.service.app;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.SerializationFeature;
@@ -37,9 +36,9 @@ import java.util.zip.GZIPInputStream;
  * deterministic weekday timetable resource ({@code scotrail-timetable.json}) covering Greater Glasgow &
  * Strathclyde stations and terminal footpath links.
  */
+@Slf4j
 public final class ScotRailScheduleImporter {
 
-    private static final Logger log = LoggerFactory.getLogger(ScotRailScheduleImporter.class);
     private static final Pattern CRS_PATTERN = Pattern.compile("CRS:\\s*([A-Z]{3})");
     private static final Set<String> PASSENGER_CATEGORIES = Set.of("OO", "XX");
     private static final Map<String, String> CORE_HUBS = Map.ofEntries(

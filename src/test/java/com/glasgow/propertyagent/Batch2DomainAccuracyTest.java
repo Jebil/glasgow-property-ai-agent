@@ -470,10 +470,10 @@ class Batch2DomainAccuracyTest {
         assertFalse(controllerSrc.contains("LEFT(raw_description, 1500)"),
             "SQL projection must return full raw_description for HR & floor area extraction");
 
-        OllamaAgentService ollamaAgent = new OllamaAgentService(objectMapper, null, "http://127.0.0.1:1", "gemma4:e4b", "gemma4:e4b");
+        OllamaAgentService ollamaAgent = new OllamaAgentService(objectMapper, null, "http://127.0.0.1:1", "gemma4:E2B", "gemma4:E2B");
         PropertyAgentController controller = new PropertyAgentController(
             null, stationService, ollamaAgent, null, null, new PropertyMetadataCache(),
-            new BuyerWorkflowService(), new HomeReportAnalyzerService(objectMapper, null, "gemma4:e4b"),
+            new BuyerWorkflowService(), new HomeReportAnalyzerService(objectMapper, null, "gemma4:E2B"),
             schoolService, objectMapper, null
         );
 

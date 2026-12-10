@@ -1,7 +1,6 @@
 package com.glasgow.propertyagent.security;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -31,10 +30,10 @@ import java.util.function.Supplier;
  * Verifies Cloudflare Zero Trust Access {@code Cf-Access-Jwt-Assertion} JWTs against the team's
  * {@code /cdn-cgi/access/certs} JWKS endpoint using pure JDK RSA/JWK primitives.
  */
+@Slf4j
 @Component
 public class CloudflareAccessJwtVerifier {
 
-    private static final Logger log = LoggerFactory.getLogger(CloudflareAccessJwtVerifier.class);
     private static final long JWKS_CACHE_TTL_MS = Duration.ofMinutes(10).toMillis();
     private static final long KID_REFRESH_COOLDOWN_MS = Duration.ofSeconds(30).toMillis();
     private static final long CLOCK_SKEW_SECONDS = 60L;

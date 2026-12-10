@@ -3,8 +3,8 @@ package com.glasgow.propertyagent.service.scraping;
 import com.glasgow.propertyagent.entity.ScrapeQueueEntity;
 import com.glasgow.propertyagent.repository.ScrapeQueueRepository;
 import com.glasgow.propertyagent.service.app.PropertyIngestionPipeline;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -18,20 +18,15 @@ import java.util.Map;
  * Coordinates durable PostgreSQL queue persistence and status transitions
  * (QUEUED -> IN_PROGRESS -> COMPLETED / FAILED) for discovered scrape candidates.
  */
+@Slf4j
 @Service
+@RequiredArgsConstructor
 public class ScrapeQueueService {
-
-    private static final Logger log = LoggerFactory.getLogger(ScrapeQueueService.class);
 
     public record QueueStats(long queued, long inProgress, long completed, long failed) {}
 
     private final ScrapeQueueRepository repository;
     private final ObjectMapper objectMapper;
-
-    public ScrapeQueueService(ScrapeQueueRepository repository, ObjectMapper objectMapper) {
-        this.repository = repository;
-        this.objectMapper = objectMapper;
-    }
 
     public int enqueueDiscovered(
             List<PropertyIngestionPipeline.DiscoveredCandidate> discovered,

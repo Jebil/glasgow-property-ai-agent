@@ -6,10 +6,14 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
 @Entity
+@Getter
+@Setter
 @Table(name = "scrape_job_requests")
 public class ScrapeJobRequestEntity {
 
@@ -81,63 +85,4 @@ public class ScrapeJobRequestEntity {
 
     @Column(name = "error_message", length = 1000)
     private String errorMessage;
-
-    public ScrapeJobRequestEntity() {}
-
-    public Long getJobId() { return jobId; }
-    public void setJobId(Long jobId) { this.jobId = jobId; }
-
-    public String getRequestedByUserId() { return requestedByUserId; }
-    public void setRequestedByUserId(String requestedByUserId) { this.requestedByUserId = requestedByUserId; }
-
-    public String getStatus() { return status; }
-    public void setStatus(String status) { this.status = status; }
-
-    public boolean isBypassUserLimit() { return bypassUserLimit; }
-    public void setBypassUserLimit(boolean bypassUserLimit) { this.bypassUserLimit = bypassUserLimit; }
-
-    public String getCenterLocation() { return centerLocation; }
-    public void setCenterLocation(String centerLocation) { this.centerLocation = centerLocation; }
-
-    public Double getCenterLat() { return centerLat; }
-    public void setCenterLat(Double centerLat) { this.centerLat = centerLat; }
-
-    public Double getCenterLon() { return centerLon; }
-    public void setCenterLon(Double centerLon) { this.centerLon = centerLon; }
-
-    public double getRadiusMiles() { return radiusMiles; }
-    public void setRadiusMiles(double radiusMiles) { this.radiusMiles = radiusMiles; }
-
-    public String getPortalProvider() { return portalProvider; }
-    public void setPortalProvider(String portalProvider) { this.portalProvider = portalProvider; }
-
-    public String getPropertyTypesJson() { return propertyTypesJson; }
-    public void setPropertyTypesJson(String propertyTypesJson) { this.propertyTypesJson = propertyTypesJson; }
-
-    public int getMaxPrice() { return maxPrice; }
-    public void setMaxPrice(int maxPrice) { this.maxPrice = maxPrice; }
-
-    public int getMinBedrooms() { return minBedrooms; }
-    public void setMinBedrooms(int minBedrooms) { this.minBedrooms = minBedrooms; }
-
-    public String getSource() { return source; }
-    public void setSource(String source) { this.source = source; }
-
-    public Instant getCreatedAt() { return createdAt; }
-    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
-
-    public Instant getStartedAt() { return startedAt; }
-    public void setStartedAt(Instant startedAt) { this.startedAt = startedAt; }
-
-    public Instant getFinishedAt() { return finishedAt; }
-    public void setFinishedAt(Instant finishedAt) { this.finishedAt = finishedAt; }
-
-    public int getNewlyIndexedCount() { return newlyIndexedCount; }
-    public void setNewlyIndexedCount(int newlyIndexedCount) { this.newlyIndexedCount = newlyIndexedCount; }
-
-    public String getResultSummary() { return resultSummary; }
-    public void setResultSummary(String resultSummary) { this.resultSummary = resultSummary; }
-
-    public String getErrorMessage() { return errorMessage; }
-    public void setErrorMessage(String errorMessage) { this.errorMessage = errorMessage; }
 }

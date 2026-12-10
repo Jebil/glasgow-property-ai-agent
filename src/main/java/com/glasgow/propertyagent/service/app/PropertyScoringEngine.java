@@ -11,8 +11,7 @@ import com.glasgow.propertyagent.model.ScottishCostBreakdown;
 import com.glasgow.propertyagent.model.SearchFilterRequest;
 import com.glasgow.propertyagent.model.SecondCommuteSummary;
 import com.glasgow.propertyagent.model.StationProfile;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.core.type.TypeReference;
@@ -27,10 +26,10 @@ import java.util.regex.Pattern;
  * Integrates Dual-Commuter Household scoring (FEAT-04), Scottish Offers-Over/LBTT/HR cash math (FEAT-01),
  * School Catchment & SIMD Neighbourhood profiles (FEAT-03/07), and Home Report Survey alerts (FEAT-06).
  */
+@Slf4j
 @Service
 public class PropertyScoringEngine {
 
-    private static final Logger log = LoggerFactory.getLogger(PropertyScoringEngine.class);
 
     private enum MatchOutcome { FULL_MATCH, PARTIAL_MATCH, NO_MATCH }
     private record RuleEvaluation(MatchOutcome outcome, String explanation) {}

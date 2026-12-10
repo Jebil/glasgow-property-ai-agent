@@ -1,13 +1,13 @@
 # Glasgow Commuter & Family Layout AI Property Agent
 
-A local **Spring Boot 4.1.2 (Java 25) + Ollama (`gemma4:e4b` & `nomic-embed-text`)** web application that scrapes Rightmove and OnTheMarket listings across Greater Glasgow and Lanarkshire, extracts rich architectural and floorplan metadata **once per property** using a local Multimodal Vision/Text LLM, indexes 768-dim vector embeddings in **PostgreSQL 17 + pgvector 0.8.7**, enriches listings with deterministic multi-modal commute routing (**143 ScotRail stations**, **15 Glasgow Subway stations**, and **NaPTAN bus stops**), models **Scottish Home Report valuations & Revenue Scotland LBTT/ADS upfront cash**, and provides an interactive web UI with a tool-augmented **AI Chat Assistant** and **Daily Scheduled Scraper**.
+A local **Spring Boot 4.1.2 (Java 25) + Ollama (`gemma4:E2B` & `nomic-embed-text`)** web application that scrapes Rightmove and OnTheMarket listings across Greater Glasgow and Lanarkshire, extracts rich architectural and floorplan metadata **once per property** using a local Multimodal Vision/Text LLM, indexes 768-dim vector embeddings in **PostgreSQL 17 + pgvector 0.8.7**, enriches listings with deterministic multi-modal commute routing (**143 ScotRail stations**, **15 Glasgow Subway stations**, and **NaPTAN bus stops**), models **Scottish Home Report valuations & Revenue Scotland LBTT/ADS upfront cash**, and provides an interactive web UI with a tool-augmented **AI Chat Assistant** and **Daily Scheduled Scraper**.
 
 ---
 
 ## Key Capabilities
 
 1. **Two-Stage Decoupled AI Pipeline:**
-   - **Stage 1 (Ingestion, Vision Inspection & Vector Indexing):** Scrapes Rightmove (headless Chrome) and OnTheMarket listings, downloads and deduplicates photos and floorplans, runs a local multimodal vision + text pass (`gemma4:e4b`), persists structured `ExtractedPropertyMetadata` JSON in **PostgreSQL 17**, and indexes 768-dim semantic chunks (`nomic-embed-text`) using **pgvector HNSW**.
+   - **Stage 1 (Ingestion, Vision Inspection & Vector Indexing):** Scrapes Rightmove (headless Chrome) and OnTheMarket listings, downloads and deduplicates photos and floorplans, runs a local multimodal vision + text pass (`gemma4:E2B`), persists structured `ExtractedPropertyMetadata` JSON in **PostgreSQL 17**, and indexes 768-dim semantic chunks (`nomic-embed-text`) using **pgvector HNSW**.
    - **Stage 2 (Dynamic Querying, Scottish Cash Reality & Hybrid Scoring):** Pre-filters properties deterministically (asking price, Scottish upfront cash cap, bedrooms, radius, property type, Partner A & Partner B commute limits, Park & Ride, step-free Category A) and scores surviving candidates from 0 to 100 across Commute (25 pts), Dynamic Family Layout & Semantic Criteria (60 pts), and Scottish Value/m² (15 pts).
 2. **Multi-Modal Greater Glasgow Transit Engine:**
    - **143 Greater Glasgow & West of Scotland ScotRail stations** (`scotrail-glasgow-stations.json`), **15 Glasgow Subway stations** (`glasgow-subway-stations.json`), and **NaPTAN bus stop densities** (`glasgow-bus-corridors.json`), including peak frequency, Park & Ride availability, Category A/B/C step-free accessibility, and **Dual-Commuter (Partner A + Partner B)** routing.
@@ -28,7 +28,7 @@ A local **Spring Boot 4.1.2 (Java 25) + Ollama (`gemma4:e4b` & `nomic-embed-text
 2. **Ollama** running locally on `http://localhost:11434`:
    ```bash
    # Pull the multimodal vision + text model used for floorplan/photo inspection, ranking & chat
-   ollama pull gemma4:e4b
+   ollama pull gemma4:E2B
 
    # Pull the 768-dim embedding model for pgvector semantic search
    ollama pull nomic-embed-text

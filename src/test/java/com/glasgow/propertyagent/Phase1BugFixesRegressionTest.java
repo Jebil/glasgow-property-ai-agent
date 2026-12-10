@@ -23,7 +23,7 @@ class Phase1BugFixesRegressionTest {
     private final StationCommuteService stationService =
         new StationCommuteService(new OsmOverpassTransitClient(objectMapper));
     private final OllamaAgentService ollamaService =
-        new OllamaAgentService(objectMapper, null, "http://127.0.0.1:11434", "gemma4:e4b", "gemma4:e4b");
+        new OllamaAgentService(objectMapper, null, "http://127.0.0.1:11434", "gemma4:E2B", "gemma4:E2B");
 
     public static void main(String[] args) {
         Phase1BugFixesRegressionTest suite = new Phase1BugFixesRegressionTest();

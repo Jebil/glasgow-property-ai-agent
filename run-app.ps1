@@ -272,7 +272,7 @@ if ($useLlamaCppChat) {
             if ($hasVisionOrGemma) {
                 Write-Host "  Found vision/ranking model: $($hasVisionOrGemma -join ', ')" -ForegroundColor DarkGray
             } else {
-                Write-WarnMsg "Recommended model 'gemma4:e4b' or 'llama3.2-vision' not detected. Ollama will fall back to heuristic extraction."
+                Write-WarnMsg "Recommended model 'gemma4:e2b' or 'llama3.2-vision' not detected. Ollama will fall back to heuristic extraction."
             }
             if ($hasEmbed) {
                 Write-Host "  Found embedding model: $($hasEmbed -join ', ')" -ForegroundColor DarkGray

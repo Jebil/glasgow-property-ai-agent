@@ -7,7 +7,7 @@ import com.glasgow.propertyagent.model.StationProfile;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
 import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
-import com.glasgow.propertyagent.service.ai.VisionImagePreprocessor;
+import com.appplatform.ai.VisionImagePreprocessor;
 import com.glasgow.propertyagent.service.scraping.OnTheMarketPortalClient;
 import com.glasgow.propertyagent.service.scraping.PortalListingCandidate;
 import com.glasgow.propertyagent.service.scraping.PropertyMediaService;
@@ -15,8 +15,7 @@ import com.glasgow.propertyagent.service.scraping.RightmovePortalClient;
 import com.glasgow.propertyagent.service.scraping.ScrapeJobStateTracker;
 import com.glasgow.propertyagent.service.scraping.ScrapeQueueService;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -56,10 +55,10 @@ import java.util.regex.Pattern;
  * Unified portal-agnostic ingestion, lookahead media prefetching, local LLM/Vision extraction,
  * asking-price delta sync, cross-portal deduplication, and DB persistence pipeline (REF-01, SIMP-03, B4-05).
  */
+@Slf4j
 @Service
 public class PropertyIngestionPipeline {
 
-    private static final Logger log = LoggerFactory.getLogger(PropertyIngestionPipeline.class);
     private static final Pattern POSTCODE_PATTERN = Pattern.compile("\\b([A-Z]{1,2}[0-9][0-9A-Z]?\\s*[0-9][A-Z]{2})\\b", Pattern.CASE_INSENSITIVE);
     private static final int PIPELINE_QUEUE_CAPACITY = 3;
 
@@ -1352,7 +1351,7 @@ public class PropertyIngestionPipeline {
             ? repository.findFailedReanalysisListingIds()
             : repository.findAllListingIds();
         if (onlyFailed) {
-            log.info("Filtering re-analysis to {} properties with fallback/heuristic metadata...", candidateIds.size());
+            log.info("Filtering re-analysis to {} properties with fallback/heuristic/text-only/0-image metadata...", candidateIds.size());
         }
         int limit = maxCount <= 0 ? candidateIds.size() : Math.min(candidateIds.size(), maxCount);
         int updated = 0;

@@ -1,13 +1,13 @@
 package com.glasgow.propertyagent.service.scraping;
 
+import com.appplatform.scraping.HeadlessChromeService;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.glasgow.propertyagent.service.app.StationCommuteService;
 import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
@@ -35,10 +35,10 @@ import java.util.regex.Pattern;
  * Portal client for Rightmove search corridors, typeahead location resolution,
  * Next.js card normalization, and Headless Chrome detail/floorplan enrichment (REF-01, SIMP-04, B4-08).
  */
+@Slf4j
 @Service
 public class RightmovePortalClient {
 
-    private static final Logger log = LoggerFactory.getLogger(RightmovePortalClient.class);
     private static final Pattern NEXT_DATA_PATTERN = Pattern.compile("<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>", Pattern.DOTALL);
     private static final Pattern TITLE_PATTERN = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern RM_FLOORPLAN_PATTERN = Pattern.compile(

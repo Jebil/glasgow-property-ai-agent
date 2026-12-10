@@ -10,8 +10,7 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.Size;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,10 +27,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * (`user_scrape_schedules`), enforcing USER <= 25 mi limits, unrestricted ADMIN bounds,
  * and automatic widening when a user triggers a broader scrape.
  */
+@Slf4j
 @Service
 public class UserScrapeScheduleService {
 
-    private static final Logger log = LoggerFactory.getLogger(UserScrapeScheduleService.class);
     private static final double GLASGOW_CENTRAL_LAT = 55.8591;
     private static final double GLASGOW_CENTRAL_LON = -4.2581;
     private static final List<String> DEFAULT_PROPERTY_TYPES = List.of("Detached", "Semi-Detached", "Bungalow");

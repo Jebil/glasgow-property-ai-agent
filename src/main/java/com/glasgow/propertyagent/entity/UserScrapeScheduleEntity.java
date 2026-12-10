@@ -4,11 +4,15 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 import java.time.LocalDate;
 
 @Entity
+@Getter
+@Setter
 @Table(name = "user_scrape_schedules")
 public class UserScrapeScheduleEntity {
 
@@ -51,45 +55,4 @@ public class UserScrapeScheduleEntity {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
-
-    public UserScrapeScheduleEntity() {}
-
-    public String getUserId() { return userId; }
-    public void setUserId(String userId) { this.userId = userId; }
-
-    public boolean isEnabled() { return enabled; }
-    public void setEnabled(boolean enabled) { this.enabled = enabled; }
-
-    public int getRunHourUk() { return runHourUk; }
-    public void setRunHourUk(int runHourUk) { this.runHourUk = runHourUk; }
-
-    public String getCenterLocation() { return centerLocation; }
-    public void setCenterLocation(String centerLocation) { this.centerLocation = centerLocation; }
-
-    public Double getCenterLat() { return centerLat; }
-    public void setCenterLat(Double centerLat) { this.centerLat = centerLat; }
-
-    public Double getCenterLon() { return centerLon; }
-    public void setCenterLon(Double centerLon) { this.centerLon = centerLon; }
-
-    public double getRadiusMiles() { return radiusMiles; }
-    public void setRadiusMiles(double radiusMiles) { this.radiusMiles = radiusMiles; }
-
-    public String getPortalProvider() { return portalProvider; }
-    public void setPortalProvider(String portalProvider) { this.portalProvider = portalProvider; }
-
-    public String getPropertyTypesJson() { return propertyTypesJson; }
-    public void setPropertyTypesJson(String propertyTypesJson) { this.propertyTypesJson = propertyTypesJson; }
-
-    public int getMaxPrice() { return maxPrice; }
-    public void setMaxPrice(int maxPrice) { this.maxPrice = maxPrice; }
-
-    public int getMinBedrooms() { return minBedrooms; }
-    public void setMinBedrooms(int minBedrooms) { this.minBedrooms = minBedrooms; }
-
-    public LocalDate getLastTriggeredOn() { return lastTriggeredOn; }
-    public void setLastTriggeredOn(LocalDate lastTriggeredOn) { this.lastTriggeredOn = lastTriggeredOn; }
-
-    public Instant getUpdatedAt() { return updatedAt; }
-    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

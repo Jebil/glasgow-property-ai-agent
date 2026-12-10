@@ -9,8 +9,7 @@ import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -45,10 +44,10 @@ import java.util.zip.Inflater;
  * Uses Apache PDFBox 3.x as primary PDF extractor (Type0/CIDFonts, /ToUnicode CMaps, /ObjStm, encrypted detection)
  * with a strictly memory-capped FlateDecode fallback for synthetic single-stream PDFs, plus optional local Ollama enrichment.
  */
+@Slf4j
 @Service
 public class HomeReportAnalyzerService {
 
-    private static final Logger log = LoggerFactory.getLogger(HomeReportAnalyzerService.class);
 
     private static final int MAX_PDF_INPUT_BYTES = 25 * 1024 * 1024;
     private static final int MAX_PDF_PAGES = 150;

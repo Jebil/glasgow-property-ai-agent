@@ -6,10 +6,14 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.Instant;
 
 @Entity
+@Getter
+@Setter
 @Table(name = "user_saved_stations")
 public class UserSavedStationEntity {
 
@@ -43,36 +47,4 @@ public class UserSavedStationEntity {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
-
-    public UserSavedStationEntity() {}
-
-    public Long getId() { return id; }
-    public void setId(Long id) { this.id = id; }
-
-    public String getUserId() { return userId; }
-    public void setUserId(String userId) { this.userId = userId; }
-
-    public String getLabel() { return label; }
-    public void setLabel(String label) { this.label = label; }
-
-    public String getStationName() { return stationName; }
-    public void setStationName(String stationName) { this.stationName = stationName; }
-
-    public String getTransportModes() { return transportModes; }
-    public void setTransportModes(String transportModes) { this.transportModes = transportModes; }
-
-    public int getMaxCommuteMins() { return maxCommuteMins; }
-    public void setMaxCommuteMins(int maxCommuteMins) { this.maxCommuteMins = maxCommuteMins; }
-
-    public boolean isDefaultStation() { return defaultStation; }
-    public void setDefaultStation(boolean defaultStation) { this.defaultStation = defaultStation; }
-
-    public int getSortOrder() { return sortOrder; }
-    public void setSortOrder(int sortOrder) { this.sortOrder = sortOrder; }
-
-    public Instant getCreatedAt() { return createdAt; }
-    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
-
-    public Instant getUpdatedAt() { return updatedAt; }
-    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

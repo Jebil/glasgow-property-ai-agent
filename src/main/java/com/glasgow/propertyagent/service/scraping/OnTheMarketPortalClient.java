@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.scraping;
 import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
@@ -26,10 +25,10 @@ import java.util.regex.Pattern;
  * Portal client for OnTheMarket search corridors, Next.js card normalization,
  * and detail page enrichment (REF-01, B4-03).
  */
+@Slf4j
 @Service
 public class OnTheMarketPortalClient {
 
-    private static final Logger log = LoggerFactory.getLogger(OnTheMarketPortalClient.class);
     private static final Pattern NEXT_DATA_PATTERN = Pattern.compile("<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>", Pattern.DOTALL);
     private static final Pattern BEDROOM_PATTERN = Pattern.compile("(\\d+)\\s*(?:bed|bedroom)", Pattern.CASE_INSENSITIVE);
     private static final Pattern BATHROOM_PATTERN = Pattern.compile("(\\d+)\\s*(?:bath|bathroom)", Pattern.CASE_INSENSITIVE);

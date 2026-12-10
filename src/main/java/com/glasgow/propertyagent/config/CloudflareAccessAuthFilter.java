@@ -10,8 +10,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.Ordered;
@@ -27,11 +26,11 @@ import java.util.Set;
  * Validates Cloudflare Zero Trust Access JWT assertions at the origin when enabled,
  * attaching a resolved {@link CurrentUser} (with optional loopback dev bypass on localhost).
  */
+@Slf4j
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 2)
 public class CloudflareAccessAuthFilter extends OncePerRequestFilter {
 
-    private static final Logger log = LoggerFactory.getLogger(CloudflareAccessAuthFilter.class);
     private static final String CF_JWT_HEADER = "Cf-Access-Jwt-Assertion";
     private static final String CF_AUTH_COOKIE = "CF_Authorization";
     private static final Set<String> LOOPBACK_LITERALS = Set.of("127.0.0.1", "::1", "0:0:0:0:0:0:0:1");

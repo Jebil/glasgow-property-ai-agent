@@ -10,7 +10,6 @@ import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
 import com.glasgow.propertyagent.service.ai.ChatAssistantService;
 import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
-import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 import com.glasgow.propertyagent.service.app.CommuteAdvisoryService;
 import com.glasgow.propertyagent.service.app.GlasgowSchoolAndAreaService;
@@ -274,7 +273,7 @@ class P3BacklogTest {
 
         PriceHistoryService historyService = new PriceHistoryService();
         StationCommuteService scs = new StationCommuteService(new OsmOverpassTransitClient(om), om);
-        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:e4b", "gemma4:e4b");
+        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:E2B", "gemma4:E2B");
         ScrapeJobStateTracker tracker = new ScrapeJobStateTracker(repoStub);
         PropertyIngestionPipeline pipeline = new PropertyIngestionPipeline(
             repoStub, scs, ollama, new PropertyMediaService(), null, new PropertyMetadataCache(),
@@ -352,7 +351,7 @@ class P3BacklogTest {
             scannedPdfBytes = baos.toByteArray();
         }
 
-        HomeReportAnalyzerService noOcrService = new HomeReportAnalyzerService(om, null, "gemma4:e4b");
+        HomeReportAnalyzerService noOcrService = new HomeReportAnalyzerService(om, null, "gemma4:E2B");
         assertTrue(noOcrService.extractTextFromPdfBytes(scannedPdfBytes).isBlank(),
             "Image-only scanned PDF must have zero embedded text");
         List<byte[]> renderedPages = noOcrService.renderPdfPagesForOcr(scannedPdfBytes, 2, 120f);
@@ -387,7 +386,7 @@ class P3BacklogTest {
             }
         };
 
-        HomeReportAnalyzerService ocrService = new HomeReportAnalyzerService(om, visionStub, "gemma4:e4b", "gemma4:e4b");
+        HomeReportAnalyzerService ocrService = new HomeReportAnalyzerService(om, visionStub, "gemma4:E2B", "gemma4:E2B");
         HomeReportAnalyzerService.HomeReportAnalysis analysis = ocrService.analyzePdfBytes(scannedPdfBytes, 355_000);
         assertTrue(sawImagesField.get(), "Vision OCR fallback must transmit rendered page JPEG images");
         assertTrue(analysis.llmEnriched());
@@ -401,58 +400,64 @@ class P3BacklogTest {
 
     @Test
     void p3_05_ollamaChatTokenStreamingEmitsToolTokenThinkingAndDoneEvents() throws Exception {
-        // 1. Direct NDJSON aggregation + mid-stream cancellation check
-        String sampleNdjson = """
-            {"model":"qwen3:8b","message":{"role":"assistant","content":"","thinking":"Checking "},"done":false}
-            {"model":"qwen3:8b","message":{"role":"assistant","content":"Hello ","thinking":"done."},"done":false}
-            {"model":"qwen3:8b","message":{"role":"assistant","content":"world!"},"done":true,"done_reason":"stop","prompt_eval_count":42,"eval_count":15}
+        // 1. Direct SSE aggregation + mid-stream cancellation check
+        String sampleSse = """
+            data: {"choices":[{"delta":{"content":"","reasoning_content":"Checking "}}]}
+
+            data: {"choices":[{"delta":{"content":"Hello ","reasoning_content":"done."}}]}
+
+            data: {"choices":[{"delta":{"content":"world!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":15}}
+
+            data: [DONE]
             """;
-        OllamaApiClient directClient = new OllamaApiClient(om, "http://127.0.0.1:1");
+        com.appplatform.ai.LlamaCppClient directClient = new com.appplatform.ai.LlamaCppClient(om, "http://127.0.0.1:1", "http://127.0.0.1:1");
         List<String> contentChunks = new ArrayList<>();
         List<String> thinkingChunks = new ArrayList<>();
-        JsonNode agg = directClient.aggregateNdjsonStream(
-            new ByteArrayInputStream(sampleNdjson.getBytes(StandardCharsets.UTF_8)),
+        JsonNode agg = directClient.aggregateSseStream(
+            new ByteArrayInputStream(sampleSse.getBytes(StandardCharsets.UTF_8)),
             (cDelta, tDelta) -> {
                 if (!cDelta.isEmpty()) contentChunks.add(cDelta);
                 if (!tDelta.isEmpty()) thinkingChunks.add(tDelta);
             },
             () -> false
         );
+        directClient.shutdown();
         assertEquals(List.of("Hello ", "world!"), contentChunks);
         assertEquals(List.of("Checking ", "done."), thinkingChunks);
         assertEquals("Hello world!", agg.path("message").path("content").asString());
         assertEquals("Checking done.", agg.path("message").path("thinking").asString());
         assertEquals(42, agg.path("prompt_eval_count").asInt());
 
-        // 2. End-to-end streaming round-trip through ChatAssistantService -> HTTP NDJSON server -> token SSE events
+        // 2. End-to-end streaming round-trip through ChatAssistantService -> OpenAI SSE server -> token SSE events
         AtomicInteger callNum = new AtomicInteger(0);
-        HttpServer ollamaServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        ollamaServer.createContext("/api/chat", exchange -> {
+        HttpServer llamaServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        llamaServer.createContext("/v1/chat/completions", exchange -> {
             String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             JsonNode reqJson = om.readTree(reqBody);
             assertTrue(reqJson.path("stream").asBoolean(false), "ChatAssistantService must request stream=true");
 
             int call = callNum.incrementAndGet();
-            String ndjson;
+            String sse;
             if (call == 1) {
-                ndjson = "{\"model\":\"qwen3:8b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc1\",\"function\":{\"name\":\"get_job_status\",\"arguments\":{}}}]},\"done\":true,\"done_reason\":\"tool_calls\",\"prompt_eval_count\":50,\"eval_count\":12}\n";
+                sse = "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"get_job_status\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":12}}\n\n"
+                    + "data: [DONE]\n\n";
             } else {
-                ndjson = """
-                    {"model":"qwen3:8b","message":{"role":"assistant","content":"<think>check "},"done":false}
-                    {"model":"qwen3:8b","message":{"role":"assistant","content":"ok</think>Recommended: "},"done":false}
-                    {"model":"qwen3:8b","message":{"role":"assistant","content":"24 Buchanan Drive."},"done":true,"done_reason":"stop","prompt_eval_count":80,"eval_count":10}
-                    """;
+                sse = ""
+                    + "data: {\"choices\":[{\"delta\":{\"content\":\"<think>check \"}}]}\n\n"
+                    + "data: {\"choices\":[{\"delta\":{\"content\":\"ok</think>Recommended: \"}}]}\n\n"
+                    + "data: {\"choices\":[{\"delta\":{\"content\":\"24 Buchanan Drive.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":10}}\n\n"
+                    + "data: [DONE]\n\n";
             }
-            byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+            byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
             exchange.close();
         });
-        ollamaServer.start();
+        llamaServer.start();
         try {
-            String ollamaUrl = "http://127.0.0.1:" + ollamaServer.getAddress().getPort();
-            OllamaApiClient streamingClient = new OllamaApiClient(om, ollamaUrl, 30, 8192);
+            String llamaUrl = "http://127.0.0.1:" + llamaServer.getAddress().getPort();
+            OllamaApiClient streamingClient = new OllamaApiClient(om, llamaUrl, 30, 8192);
             IndexedPropertyRepository repoStub = (IndexedPropertyRepository) Proxy.newProxyInstance(
                 IndexedPropertyRepository.class.getClassLoader(),
                 new Class<?>[]{IndexedPropertyRepository.class},
@@ -495,8 +500,9 @@ class P3BacklogTest {
             assertEquals("Recommended: 24 Buchanan Drive.", String.join("", streamedDeltas));
             assertEquals("Recommended: 24 Buchanan Drive.", response.reply());
             assertEquals("check ok", response.thinking());
+            streamingClient.shutdown();
         } finally {
-            ollamaServer.stop(0);
+            llamaServer.stop(0);
         }
     }
 }

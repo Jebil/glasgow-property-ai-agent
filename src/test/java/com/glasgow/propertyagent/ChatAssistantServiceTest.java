@@ -207,7 +207,7 @@ class ChatAssistantServiceTest {
     }
 
     private ChatAssistantService service(FakeOllama fake, boolean webEnabled) {
-        return new ChatAssistantService(fake, om, (JdbcTemplate) null, null, null, new WebSearchClient(webEnabled, 5000), "gemma4:e4b");
+        return new ChatAssistantService(fake, om, (JdbcTemplate) null, null, null, new WebSearchClient(webEnabled, 5000), "gemma4:E2B");
     }
 
     private ChatAssistantService.ChatRequest request(String userText) {
@@ -260,7 +260,7 @@ class ChatAssistantServiceTest {
         BuyerWorkflowService workflow = new BuyerWorkflowService();
         ChatAssistantService svc = new ChatAssistantService(
             new FakeOllama(om), om, (JdbcTemplate) null, null, null,
-            new WebSearchClient(true, 5000), scraper, workflow, "gemma4:e4b"
+            new WebSearchClient(true, 5000), scraper, workflow, "gemma4:E2B"
         );
         List<String> toolNames = svc.toolDefinitions().stream()
             .map(t -> (String) ((Map<?, ?>) t.get("function")).get("name")).toList();
@@ -419,7 +419,7 @@ class ChatAssistantServiceTest {
     void runSqlToolReturnsRowsAndFeedsErrorsBackToModel() {
         FakeOllama fake = new FakeOllama(om);
         FakeSql sql = new FakeSql();
-        ChatAssistantService svc = new ChatAssistantService(fake, om, null, null, sql, new WebSearchClient(false, 5000), "gemma4:e4b");
+        ChatAssistantService svc = new ChatAssistantService(fake, om, null, null, sql, new WebSearchClient(false, 5000), "gemma4:E2B");
 
         assertTrue(svc.toolDefinitions().stream().anyMatch(t -> "run_sql".equals(((Map<?, ?>) t.get("function")).get("name"))));
         assertTrue(svc.buildSystemPrompt(request("x")).contains("indexed_properties(listing_id text"));
@@ -482,7 +482,7 @@ class ChatAssistantServiceTest {
         fakeRow.put("property_type", "Semi-Detached");
         fakeRow.put("price_gbp", 340000);
         fakeRow.put("metadata_source", "VISION_LLM");
-        fakeRow.put("metadata_model", "gemma4:e4b");
+        fakeRow.put("metadata_model", "gemma4:E2B");
         fakeRow.put("analyzed_at", "2026-11-09T09:30:00Z");
         fakeRow.put("metadata_json", "{\"offStreetParking\":true,\"driveway\":true,\"downstairsWc\":true}");
         fakeRow.put("llm_response_log", "Photo 4 (front exterior) shows a private tarmac driveway for 2 cars with a dropped kerb. Floorplan shows ground floor cloakroom with WC.");
@@ -490,7 +490,7 @@ class ChatAssistantServiceTest {
 
         JdbcTemplate fakeJdbc = fakeJdbcTemplate(fakeRow);
         FakeOllama fake = new FakeOllama(om);
-        ChatAssistantService svc = new ChatAssistantService(fake, om, fakeJdbc, null, null, new WebSearchClient(false, 5000), "gemma4:e4b");
+        ChatAssistantService svc = new ChatAssistantService(fake, om, fakeJdbc, null, null, new WebSearchClient(false, 5000), "gemma4:E2B");
 
         // Direct tool invocation test
         String result = svc.executeTool("get_property_evidence", Map.of("listing_id", "RM-9901"), new ArrayList<>());
@@ -537,7 +537,7 @@ class ChatAssistantServiceTest {
         FakeScraperService fakeScraper = new FakeScraperService();
         ChatAssistantService svc = new ChatAssistantService(
             new FakeOllama(om), om, (JdbcTemplate) null, null, null,
-            new WebSearchClient(false, 5000), fakeScraper, null, "gemma4:e4b"
+            new WebSearchClient(false, 5000), fakeScraper, null, "gemma4:E2B"
         );
 
         List<Map<String, Object>> actions = new ArrayList<>();
@@ -579,7 +579,7 @@ class ChatAssistantServiceTest {
         BuyerWorkflowService workflow = new BuyerWorkflowService();
         ChatAssistantService svc = new ChatAssistantService(
             new FakeOllama(om), om, (JdbcTemplate) null, null, null,
-            new WebSearchClient(false, 5000), null, workflow, "gemma4:e4b"
+            new WebSearchClient(false, 5000), null, workflow, "gemma4:E2B"
         );
 
         List<Map<String, Object>> actions = new ArrayList<>();
@@ -708,7 +708,7 @@ class ChatAssistantServiceTest {
         fakeRow.put("station_free_parking", false);
         fakeRow.put("station_accessibility_category", "A");
         fakeRow.put("metadata_source", "VISION_LLM");
-        fakeRow.put("metadata_model", "gemma4:e4b");
+        fakeRow.put("metadata_model", "gemma4:E2B");
         fakeRow.put("analyzed_at", "2026-11-23T10:00:00Z");
         fakeRow.put("metadata_json", "{\"drivewayCarCapacity\":2}");
         fakeRow.put("llm_response_log", "Photo [1/1]: Modern detached house.");
@@ -716,7 +716,7 @@ class ChatAssistantServiceTest {
 
         ChatAssistantService svc = new ChatAssistantService(
             new FakeOllama(om), om, fakeJdbcTemplate(fakeRow), null, null,
-            new WebSearchClient(false, 5000), null, null, stationService, "gemma4:e4b", 8192
+            new WebSearchClient(false, 5000), null, null, stationService, "gemma4:E2B", 8192
         );
 
         assertTrue(svc.toolDefinitions().stream()
@@ -889,7 +889,7 @@ class ChatAssistantServiceTest {
     @Test
     void getPropertyEvidencePreservesTailDrivewayPhotoAndSynthesisJsonWhenTranscriptIsLong() {
         StringBuilder transcript = new StringBuilder();
-        transcript.append("=== PER-IMAGE VISION LLM RESPONSES (gemma4:e4b, think=false) ===\n");
+        transcript.append("=== PER-IMAGE VISION LLM RESPONSES (gemma4:E2B, think=false) ===\n");
         transcript.append("Floorplan [1/34] (floorplan-01.png): Ground floor hall, WC, lounge, kitchen/diner.\n");
         for (int i = 2; i <= 32; i++) {
             transcript.append("Photo [").append(i).append("/34] (photo-").append(i).append(".jpg): ")
@@ -898,7 +898,7 @@ class ChatAssistantServiceTest {
         }
         transcript.append("Photo [33/34] (photo-30.jpg): Rear and side exterior featuring a gravel driveway for 2 cars and timber boundary fence.\n");
         transcript.append("Photo [34/34] (photo-31.jpg): Slate-tiled roof extension.\n\n");
-        transcript.append("=== FINAL SYNTHESIZED LLM JSON (gemma4:e4b) ===\n");
+        transcript.append("=== FINAL SYNTHESIZED LLM JSON (gemma4:E2B) ===\n");
         transcript.append("{\"hasDownstairsWc\":true,\"drivewayCarCapacity\":2,\"garageType\":\"None\"}");
 
         assertTrue(transcript.length() > 8000);
@@ -910,7 +910,7 @@ class ChatAssistantServiceTest {
         fakeRow.put("property_type", "Detached");
         fakeRow.put("price_gbp", 410000);
         fakeRow.put("metadata_source", "VISION_LLM");
-        fakeRow.put("metadata_model", "gemma4:e4b");
+        fakeRow.put("metadata_model", "gemma4:E2B");
         fakeRow.put("analyzed_at", "2026-11-23T10:49:58Z");
         fakeRow.put("metadata_json", "{\"drivewayCarCapacity\":2}");
         fakeRow.put("llm_response_log", transcript.toString());
@@ -926,14 +926,14 @@ class ChatAssistantServiceTest {
             """);
 
         ChatAssistantService svc = new ChatAssistantService(
-            fake, om, fakeJdbcTemplate(fakeRow), null, null, new WebSearchClient(false, 5000), "gemma4:e4b"
+            fake, om, fakeJdbcTemplate(fakeRow), null, null, new WebSearchClient(false, 5000), "gemma4:E2B"
         );
 
         String focused = ChatAssistantService.extractFocusedTranscript(transcript.toString(), "why does it say driveway parking", 6000);
         assertTrue(focused.length() <= 6000);
         assertTrue(focused.contains("Photo [33/34]"));
         assertTrue(focused.contains("gravel driveway for 2 cars"));
-        assertTrue(focused.contains("=== FINAL SYNTHESIZED LLM JSON (gemma4:e4b) ==="));
+        assertTrue(focused.contains("=== FINAL SYNTHESIZED LLM JSON (gemma4:E2B) ==="));
         assertTrue(focused.contains("\"drivewayCarCapacity\":2"));
 
         ChatAssistantService.ChatResponse resp = svc.chat(new ChatAssistantService.ChatRequest(
@@ -964,7 +964,7 @@ class ChatAssistantServiceTest {
         ChatAssistantService customSvc = new ChatAssistantService(
             fakeCustom, om, (JdbcTemplate) null, null, new FakeSql(),
             new WebSearchClient(true, 5000), null, null, new StationCommuteService(null, om),
-            "gemma4:e4b", 12288
+            "gemma4:E2B", 12288
         );
         customSvc.chat(request("hi"));
         @SuppressWarnings("unchecked")

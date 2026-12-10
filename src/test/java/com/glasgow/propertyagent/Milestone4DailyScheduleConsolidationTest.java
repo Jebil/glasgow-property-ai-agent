@@ -299,10 +299,10 @@ class Milestone4DailyScheduleConsolidationTest {
         assertNotNull(scheduleService.getSchedule(USER_B).lastTriggeredOn());
 
         // Controller schedule endpoint exposes anonymized consolidatedSweeps
-        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:e4b", "gemma4:e4b");
+        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:E2B", "gemma4:E2B");
         PropertyAgentController controller = new PropertyAgentController(
             repoStub, stationService, ollama, scraper, null, new PropertyMetadataCache(),
-            new BuyerWorkflowService(), new HomeReportAnalyzerService(om, null, "gemma4:e4b"),
+            new BuyerWorkflowService(), new HomeReportAnalyzerService(om, null, "gemma4:E2B"),
             new GlasgowSchoolAndAreaService(om), new CommuteAdvisoryService(stationService, ollama), om, null
         );
         controller.setDailyFetchScheduler(scheduler);

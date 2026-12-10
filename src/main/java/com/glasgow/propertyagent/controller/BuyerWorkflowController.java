@@ -7,8 +7,7 @@ import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 import com.glasgow.propertyagent.service.app.HomeReportAnalyzerService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -32,11 +31,11 @@ import java.util.Map;
  * (shortlist, hidden/dismissed, viewing status & notes, timestamped comments)
  * and Scottish Home Report PDF / Single Survey text analysis (FEAT-05, FEAT-06).
  */
+@Slf4j
 @RestController
 @RequestMapping("/api/properties")
 public class BuyerWorkflowController {
 
-    private static final Logger log = LoggerFactory.getLogger(BuyerWorkflowController.class);
 
     private final BuyerWorkflowService buyerWorkflowService;
     private final HomeReportAnalyzerService homeReportAnalyzerService;

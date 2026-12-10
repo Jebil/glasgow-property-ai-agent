@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.scraping;
 
+import com.appplatform.scraping.HeadlessChromeService;
 import com.glasgow.propertyagent.entity.ScrapeQueueEntity;
 import com.glasgow.propertyagent.model.ExtractedPropertyMetadata;
 import com.glasgow.propertyagent.repository.IndexedPropertyRepository;
@@ -9,8 +10,7 @@ import com.glasgow.propertyagent.service.app.PropertyIngestionPipeline;
 import com.glasgow.propertyagent.service.app.PropertyMetadataCache;
 import com.glasgow.propertyagent.service.app.StationCommuteService;
 import jakarta.annotation.PostConstruct;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -32,10 +32,10 @@ import java.util.function.Consumer;
  * Orchestrates multi-portal radius scraping and local LLM/Vision re-analysis across Greater Glasgow
  * & South Lanarkshire (REF-01, REF-05, SIMP-03, B4-04).
  */
+@Slf4j
 @Service
 public class RightmoveScraperService {
 
-    private static final Logger log = LoggerFactory.getLogger(RightmoveScraperService.class);
     private static final int MAX_PAGES_PER_CORRIDOR_RIGHTMOVE = 45;
     private static final int MAX_PAGES_PER_CORRIDOR_OTM = 60;
     private static final int RIGHTMOVE_SATURATION_PAGE_THRESHOLD = 40;

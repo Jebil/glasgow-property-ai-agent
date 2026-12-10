@@ -30,7 +30,6 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.validation.beanvalidation.LocalValidatorFactoryBean;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.lang.reflect.Proxy;
@@ -125,7 +124,7 @@ class Milestone3ScrapeQueueAndCoverageTest {
     }
 
     private MockMvc buildMockMvc(IndexedPropertyRepository repoStub, RightmoveScraperService scraper, ScrapeJobCoordinator coord) {
-        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:e4b", "gemma4:e4b");
+        OllamaAgentService ollama = new OllamaAgentService(om, null, "http://127.0.0.1:1", "gemma4:e2b", "gemma4:e2b");
         PropertyAgentController controller = new PropertyAgentController(
             repoStub,
             stationService,
@@ -134,7 +133,7 @@ class Milestone3ScrapeQueueAndCoverageTest {
             null,
             new PropertyMetadataCache(),
             new BuyerWorkflowService(),
-            new HomeReportAnalyzerService(om, null, "gemma4:e4b"),
+            new HomeReportAnalyzerService(om, null, "gemma4:e2b"),
             new GlasgowSchoolAndAreaService(om),
             new CommuteAdvisoryService(stationService, ollama),
             om,

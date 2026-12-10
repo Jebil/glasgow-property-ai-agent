@@ -393,7 +393,7 @@ window.propertyAgentApp = function propertyAgentApp() {
             this.loggingIn = true;
             this.loginError = '';
             try {
-                const user = await Api.localLogin((this.loginUsername || '').trim(), this.loginPassword || '');
+                const user = await Api.localLogin(this.loginPassword || '');
                 if (user && user.userId) {
                     this.currentUser = State.createDefaultCurrentUser(user);
                 }
@@ -401,7 +401,7 @@ window.propertyAgentApp = function propertyAgentApp() {
                 this.authRequired = false;
                 await this.bootstrapAuthenticatedApp();
             } catch (e) {
-                this.loginError = (e && e.message) ? e.message : 'Invalid username or password.';
+                this.loginError = (e && e.message) ? e.message : 'Invalid passcode.';
             } finally {
                 this.loggingIn = false;
             }

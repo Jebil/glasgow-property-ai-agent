@@ -41,8 +41,6 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -329,7 +327,7 @@ class Batch8HardeningTest {
     void ollamaApiClientDoesNotDisableThinkWhenToolsAreUnsupported() throws Exception {
         List<String> requestBodies = new ArrayList<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/api/chat", exchange -> {
+        server.createContext("/v1/chat/completions", exchange -> {
             byte[] reqBytes = exchange.getRequestBody().readAllBytes();
             String reqStr = new String(reqBytes, StandardCharsets.UTF_8);
             requestBodies.add(reqStr);
@@ -341,7 +339,8 @@ class Batch8HardeningTest {
                 exchange.close();
                 return;
             }
-            byte[] ok = "{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}".getBytes(StandardCharsets.UTF_8);
+            byte[] ok = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}"
+                .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, ok.length);
             exchange.getResponseBody().write(ok);
@@ -366,8 +365,8 @@ class Batch8HardeningTest {
                 "messages", List.of(Map.of("role", "user", "content", "hi"))
             ));
             assertEquals(2, requestBodies.size());
-            assertTrue(requestBodies.get(1).contains("\"think\":false"),
-                "noThinkModels must not be poisoned by an unrelated 'does not support tools' 400");
+            assertTrue(requestBodies.get(1).contains("\"enable_thinking\":false"),
+                "enable_thinking=false must remain active after an unrelated 'does not support tools' 400");
         } finally {
             client.shutdown();
             server.stop(0);

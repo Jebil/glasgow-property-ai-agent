@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.service.ai.OllamaAgentService;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -19,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * with bounded Caffeine caching and single-flight request deduplication (REF-07 / SIMP-04).
  */
 @Service
+@RequiredArgsConstructor
 public class CommuteAdvisoryService {
 
     private final StationCommuteService stationService;
@@ -30,11 +32,6 @@ public class CommuteAdvisoryService {
         .build();
     private final ConcurrentHashMap<String, CompletableFuture<OllamaAgentService.CommuteResearchReport>> inFlight =
         new ConcurrentHashMap<>();
-
-    public CommuteAdvisoryService(StationCommuteService stationService, OllamaAgentService ollamaAgent) {
-        this.stationService = stationService;
-        this.ollamaAgent = ollamaAgent;
-    }
 
     public OllamaAgentService.CommuteResearchReport researchCommute(
             IndexedPropertyEntity entity,

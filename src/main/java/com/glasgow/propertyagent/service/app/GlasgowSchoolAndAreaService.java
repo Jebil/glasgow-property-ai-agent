@@ -3,8 +3,7 @@ package com.glasgow.propertyagent.service.app;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.SchoolAndAreaProfile;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.core.type.TypeReference;
@@ -25,10 +24,10 @@ import java.util.regex.Pattern;
  * likely non-denominational & denominational secondary school catchments, S5/S6 attainment tier,
  * SIMD neighbourhood decile, Council Tax band guide, and typical area Offers-Over closing uplift.
  */
+@Slf4j
 @Service
 public class GlasgowSchoolAndAreaService {
 
-    private static final Logger log = LoggerFactory.getLogger(GlasgowSchoolAndAreaService.class);
     private static final String DATASET_RESOURCE = "/data/glasgow-schools-and-areas.json";
     private static final Pattern POSTCODE_SECTOR_PATTERN = Pattern.compile(
         "\\b((?:G|ML|PA|KA|FK)\\d{1,2})(?:\\s*(\\d)[A-Z]{2}|\\s+(\\d)[A-Z]{0,2})\\b"

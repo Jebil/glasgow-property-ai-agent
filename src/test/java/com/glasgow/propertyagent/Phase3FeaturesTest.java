@@ -39,7 +39,7 @@ class Phase3FeaturesTest {
     private final ScottishOfferAndLbttService lbttService =
         new ScottishOfferAndLbttService();
     private final HomeReportAnalyzerService homeReportService =
-        new HomeReportAnalyzerService(objectMapper, null, "gemma4:e4b");
+        new HomeReportAnalyzerService(objectMapper, null, "gemma4:E2B");
     private final PropertyScoringEngine scoringEngine =
         new PropertyScoringEngine(objectMapper, null, schoolService, lbttService);
 

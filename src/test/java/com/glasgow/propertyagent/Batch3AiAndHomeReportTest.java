@@ -10,7 +10,7 @@ import com.glasgow.propertyagent.service.ai.OllamaAgentService;
 import com.glasgow.propertyagent.service.ai.OllamaApiClient;
 import com.glasgow.propertyagent.service.ai.OllamaPromptTemplates;
 import com.glasgow.propertyagent.service.ai.PropertyEmbeddingService;
-import com.glasgow.propertyagent.service.ai.VisionImagePreprocessor;
+import com.appplatform.ai.VisionImagePreprocessor;
 import com.glasgow.propertyagent.service.ai.WebSearchClient;
 import com.glasgow.propertyagent.service.app.BuyerWorkflowService;
 import com.glasgow.propertyagent.service.app.CommuteAdvisoryService;
@@ -19,8 +19,6 @@ import com.glasgow.propertyagent.service.app.OsmOverpassTransitClient;
 import com.glasgow.propertyagent.service.app.PropertyMetadataCache;
 import com.glasgow.propertyagent.service.app.PropertyScoringEngine;
 import com.glasgow.propertyagent.service.app.StationCommuteService;
-import com.glasgow.propertyagent.service.scraping.RightmoveScraperService;
-import com.glasgow.propertyagent.service.scraping.ScrapeJobStateTracker;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
@@ -57,7 +55,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class Batch3AiAndHomeReportTest {
 
     private final ObjectMapper om = new ObjectMapper();
-    private final HomeReportAnalyzerService homeReportService = new HomeReportAnalyzerService(om, null, "gemma4:e4b");
+    private final HomeReportAnalyzerService homeReportService = new HomeReportAnalyzerService(om, null, "gemma4:E2B");
     private final HeuristicMetadataExtractor heuristicExtractor = new HeuristicMetadataExtractor();
     private final PropertyEmbeddingService embeddingService =
         new PropertyEmbeddingService(null, null, om, "http://127.0.0.1:11434", "nomic-embed-text");
@@ -235,7 +233,7 @@ class Batch3AiAndHomeReportTest {
         OllamaApiClient retryingClient = new OllamaApiClient(om, "http://127.0.0.1:1") {
             @Override
             public List<String> fetchInstalledModels() {
-                return List.of("nomic-embed-text:latest", "gemma4:e4b");
+                return List.of("nomic-embed-text:latest", "gemma4:E2B");
             }
 
             @Override
@@ -249,7 +247,7 @@ class Batch3AiAndHomeReportTest {
 
         OllamaAgentService agent = new OllamaAgentService(
             om, retryingClient, heuristicExtractor, new PropertyScoringEngine(om, embeddingService),
-            "gemma4:e4b", "gemma4:e4b", 1280, 768, 3
+            "gemma4:E2B", "gemma4:E2B", 1280, 768, 3
         );
 
         assertNull(agent.findBestTextModel(List.of("nomic-embed-text:latest", "bge-m3")),
@@ -331,14 +329,14 @@ class Batch3AiAndHomeReportTest {
         AtomicInteger calls = new AtomicInteger(0);
         OllamaAgentService stubAgent = new OllamaAgentService(
             om, new OllamaApiClient(om, "http://127.0.0.1:1"), heuristicExtractor,
-            new PropertyScoringEngine(om, embeddingService), "gemma4:e4b", "gemma4:e4b", 1280, 768, 3
+            new PropertyScoringEngine(om, embeddingService), "gemma4:E2B", "gemma4:E2B", 1280, 768, 3
         ) {
             @Override
             public CommuteResearchReport researchCommuteWithLlm(String listingId, String targetLocation, String groundedDossier) {
                 int c = calls.incrementAndGet();
                 boolean online = c >= 2;
                 return new CommuteResearchReport(
-                    listingId, targetLocation, online ? "gemma4:e4b" : "Offline", online,
+                    listingId, targetLocation, online ? "gemma4:E2B" : "Offline", online,
                     "", online ? "Live LLM synthesis" : "Offline fallback", groundedDossier
                 );
             }
@@ -384,7 +382,7 @@ class Batch3AiAndHomeReportTest {
 
         ChatAssistantService chatSvc = new ChatAssistantService(
             fake, om, (JdbcTemplate) null, null, null, new WebSearchClient(false, 5000),
-            rejectedScraper, wf, "gemma4:e4b"
+            rejectedScraper, wf, "gemma4:E2B"
         );
 
         // History starting with assistant must drop leading assistant & stringified tool args must work
@@ -427,7 +425,7 @@ class Batch3AiAndHomeReportTest {
         // PropertyAgentController SSE emitter removal when send & complete throw
         OllamaAgentService minimalOllama = new OllamaAgentService(
             om, new OllamaApiClient(om, "http://127.0.0.1:1"), heuristicExtractor,
-            new PropertyScoringEngine(om, embeddingService), "gemma4:e4b", "gemma4:e4b", 1280, 768, 3
+            new PropertyScoringEngine(om, embeddingService), "gemma4:E2B", "gemma4:E2B", 1280, 768, 3
         );
         PropertyAgentController controller = new PropertyAgentController(
             null, stationService, minimalOllama, rejectedScraper, embeddingService,

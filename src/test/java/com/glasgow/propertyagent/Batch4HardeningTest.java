@@ -18,7 +18,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.app.StationParkingDirectory;
 import com.glasgow.propertyagent.service.schedule.DailyFetchScheduleProperties;
 import com.glasgow.propertyagent.service.schedule.PropertyDailyFetchScheduler;
-import com.glasgow.propertyagent.service.scraping.HeadlessChromeService;
+import com.appplatform.scraping.HeadlessChromeService;
 import com.glasgow.propertyagent.service.scraping.OnTheMarketPortalClient;
 import com.glasgow.propertyagent.service.scraping.PortalListingCandidate;
 import com.glasgow.propertyagent.service.scraping.PropertyMediaService;
@@ -360,14 +360,9 @@ class Batch4HardeningTest {
         assertTrue(appYml.contains("model-num-gpu: 99"), "Expected model-num-gpu: 99 in application.yml");
         assertTrue(appYml.contains("embedding-num-gpu: 0"), "Expected embedding-num-gpu: 0 in application.yml");
         assertTrue(appYml.contains("photo-batch-size: 4"), "Expected photo-batch-size: 4 in application.yml");
+        assertTrue(appYml.contains("llamacpp:"), "Expected platform.ai.llamacpp config in application.yml");
 
         OllamaApiClient cpuEmbedClient = new OllamaApiClient(om, "http://127.0.0.1:11434");
-        Map<String, Object> cpuReq = cpuEmbedClient.buildEmbedRequest("nomic-embed-text", List.of("test"));
-        assertTrue(cpuReq.containsKey("options"));
-        @SuppressWarnings("unchecked")
-        Map<String, Object> opts = (Map<String, Object>) cpuReq.get("options");
-        assertEquals(0, opts.get("num_gpu"));
-
         Map<String, Object> gpuChatOpts = cpuEmbedClient.buildChatOptions(0.2, 450, 8192);
         assertEquals(99, gpuChatOpts.get("num_gpu"));
         assertEquals(8192, gpuChatOpts.get("num_ctx"));
@@ -375,8 +370,6 @@ class Batch4HardeningTest {
         assertEquals(0.2, gpuChatOpts.get("temperature"));
 
         OllamaApiClient autoClient = new OllamaApiClient(om, "http://127.0.0.1:11434", 90, 8192, -1, -1);
-        Map<String, Object> autoReq = autoClient.buildEmbedRequest("nomic-embed-text", List.of("test"));
-        assertFalse(autoReq.containsKey("options"));
         Map<String, Object> autoChatOpts = autoClient.buildChatOptions(null, 1, 8192);
         assertFalse(autoChatOpts.containsKey("num_gpu"));
         assertFalse(autoChatOpts.containsKey("temperature"));
@@ -386,9 +379,9 @@ class Batch4HardeningTest {
     void textModelSelectionPrefersExactConfiguredTagAndDetectsVisionRefusal() {
         OllamaAgentService agent = new OllamaAgentService(om, null, "http://127.0.0.1:11434", "gemma4:e2b", "gemma4:e2b");
         assertEquals("gemma4:e2b", agent.findBestTextModel(
-            List.of("moondream:latest", "gemma4:e4b", "nomic-embed-text:latest", "gemma4:e2b", "gemma:2b")));
-        assertEquals("gemma4:e4b", agent.findBestTextModel(
-            List.of("moondream:latest", "gemma4:e4b", "nomic-embed-text:latest")));
+            List.of("moondream:latest", "gemma4:latest", "nomic-embed-text:latest", "gemma4:e2b", "gemma:2b")));
+        assertEquals("gemma4:latest", agent.findBestTextModel(
+            List.of("moondream:latest", "gemma4:latest", "nomic-embed-text:latest")));
 
         assertTrue(OllamaAgentService.isVisionRefusal(
             "I am an AI and do not have the capability to view or process images that are not directly provided to me in the prompt."));

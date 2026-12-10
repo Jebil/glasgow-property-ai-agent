@@ -3,6 +3,7 @@ package com.glasgow.propertyagent.controller;
 import com.glasgow.propertyagent.security.RequestUserContext;
 import com.glasgow.propertyagent.service.app.NetworkRailFeedSyncService;
 import jakarta.servlet.http.HttpServletRequest;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -15,6 +16,7 @@ import java.util.Map;
 import java.util.Optional;
 
 @RestController
+@RequiredArgsConstructor
 @RequestMapping("/api/admin")
 public class AdminController {
 
@@ -30,10 +32,6 @@ public class AdminController {
     ) {}
 
     private final NetworkRailFeedSyncService railFeedSyncService;
-
-    public AdminController(NetworkRailFeedSyncService railFeedSyncService) {
-        this.railFeedSyncService = railFeedSyncService;
-    }
 
     @GetMapping("/rail-schedule/status")
     public NetworkRailFeedSyncService.RailSyncStatus getRailScheduleStatus(HttpServletRequest httpRequest) {

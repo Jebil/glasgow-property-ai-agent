@@ -9,8 +9,7 @@ import com.glasgow.propertyagent.service.app.StationCommuteService;
 import com.glasgow.propertyagent.service.schedule.UserScrapeScheduleService;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -31,10 +30,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * enforces coverage-gated queueing and <= 25 mi radius caps for standard USER accounts,
  * and allows unrestricted queueing for ADMIN accounts.
  */
+@Slf4j
 @Service
 public class ScrapeJobCoordinator {
 
-    private static final Logger log = LoggerFactory.getLogger(ScrapeJobCoordinator.class);
 
     public static final double USER_MAX_RADIUS_MILES = 25.0;
     public static final double ADMIN_MAX_RADIUS_MILES = 50.0;

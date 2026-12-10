@@ -1,5 +1,6 @@
 package com.glasgow.propertyagent.service.app;
 
+import com.appplatform.finance.ScottishLbttCalculator;
 import com.glasgow.propertyagent.entity.IndexedPropertyEntity;
 import com.glasgow.propertyagent.model.BuyerWorkflowState;
 import com.glasgow.propertyagent.model.SchoolAndAreaProfile;
@@ -55,40 +56,11 @@ public class ScottishOfferAndLbttService {
     );
 
     public int calculateLbtt(int purchasePriceGbp, boolean firstTimeBuyer) {
-        if (purchasePriceGbp <= 0) return 0;
-
-        int nilThreshold = firstTimeBuyer ? 175_000 : 145_000;
-        if (purchasePriceGbp <= nilThreshold) {
-            return 0;
-        }
-
-        double tax = 0.0;
-        if (purchasePriceGbp > nilThreshold) {
-            int band2Taxable = Math.min(purchasePriceGbp, 250_000) - nilThreshold;
-            if (band2Taxable > 0) {
-                tax += band2Taxable * 0.02;
-            }
-        }
-        if (purchasePriceGbp > 250_000) {
-            int band3Taxable = Math.min(purchasePriceGbp, 325_000) - 250_000;
-            tax += band3Taxable * 0.05;
-        }
-        if (purchasePriceGbp > 325_000) {
-            int band4Taxable = Math.min(purchasePriceGbp, 750_000) - 325_000;
-            tax += band4Taxable * 0.10;
-        }
-        if (purchasePriceGbp > 750_000) {
-            int band5Taxable = purchasePriceGbp - 750_000;
-            tax += band5Taxable * 0.12;
-        }
-        return (int) Math.round(tax);
+        return ScottishLbttCalculator.calculateLbttInt(purchasePriceGbp, firstTimeBuyer);
     }
 
     public int calculateAds(int purchasePriceGbp, boolean additionalDwelling) {
-        if (!additionalDwelling || purchasePriceGbp < 40_000) {
-            return 0;
-        }
-        return (int) Math.round(purchasePriceGbp * 0.08);
+        return ScottishLbttCalculator.calculateAdsInt(purchasePriceGbp, additionalDwelling);
     }
 
     public ScottishCostBreakdown evaluateCostBreakdown(

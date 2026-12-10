@@ -1,7 +1,6 @@
 package com.glasgow.propertyagent.service.ai;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -13,9 +12,9 @@ import java.util.Map;
 /**
  * Registry of Ollama tool schemas and argument parsing helpers used by {@link ChatAssistantService}.
  */
+@Slf4j
 public final class ChatToolSchemaRegistry {
 
-    private static final Logger log = LoggerFactory.getLogger(ChatToolSchemaRegistry.class);
 
     private ChatToolSchemaRegistry() {}
 

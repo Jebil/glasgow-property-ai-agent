@@ -118,5 +118,43 @@ property-agent:
       admin-emails: ${ADMIN_EMAILS:}
     local-auth:
       enabled: ${LOCAL_AUTH_ENABLED:true}
-      username: ${LOCAL_ADMIN_USERNAME:admin}
-      password: ${LOCAL_ADMIN_PASSWORD:N011KNWS}
+      username: ${LOCAL_ADMIN_USERNAME:${PLATFORM_ADMIN_USERNAME:admin}}
+      password: ${LOCAL_ADMIN_PASSWORD:${PLATFORM_ADMIN_PASSCODE:2026}}
+
+platform:
+  web:
+    media-path-pattern: /property-media/**
+    media-directory: data/property-images
+    media-cache-private: true
+    vendor-immutable: false
+  security:
+    enabled: false
+    register-auth-controller: false
+    headers-enabled: false
+  ai:
+    llamacpp:
+      chat-base-url: ${LLAMACPP_CHAT_URL:http://127.0.0.1:8081}
+      embedding-base-url: ${LLAMACPP_EMBED_URL:http://127.0.0.1:8082}
+      vision-model: ${AI_VISION_MODEL:gemma4:e2b}
+      chat-model: ${AI_CHAT_MODEL:${AI_RANKING_MODEL:gemma4:e2b}}
+      embedding-model: ${AI_EMBEDDING_MODEL:nomic-embed-text}
+      api-key: ${LLAMACPP_API_KEY:}
+      chat-api-key: ${LLAMACPP_CHAT_API_KEY:}
+      embedding-api-key: ${LLAMACPP_EMBEDDING_API_KEY:}
+      timeout-seconds: ${LLAMACPP_TIMEOUT_SECONDS:120}
+      send-chat-template-kwargs: ${LLAMACPP_SEND_CHAT_TEMPLATE_KWARGS:true}
+      embedding-dimensions: ${LLAMACPP_EMBEDDING_DIMENSIONS:0}
+      skip-model-discovery: ${LLAMACPP_SKIP_MODEL_DISCOVERY:false}
+      cf-access-client-id: ${LLAMACPP_CF_ACCESS_CLIENT_ID:}
+      cf-access-client-secret: ${LLAMACPP_CF_ACCESS_CLIENT_SECRET:}
+      image-max-dimension: 1280
+    web-search:
+      enabled: ${WEB_SEARCH_ENABLED:true}
+      provider: ${WEB_SEARCH_PROVIDER:AUTO}
+      searxng-base-url: ${SEARXNG_BASE_URL:}
+      brave-api-key: ${BRAVE_SEARCH_API_KEY:}
+      tavily-api-key: ${TAVILY_API_KEY:}
+      max-results: ${WEB_SEARCH_MAX_RESULTS:5}
+    web-fetch:
+      enabled: ${WEB_FETCH_ENABLED:true}
+      max-content-chars: ${WEB_FETCH_MAX_CHARS:6000}
